@@ -232,6 +232,8 @@ std::function<void()> g_reload_certificates;
 
 int start_main(int argc,char *argv[]) {
     {
+
+        PrintD("--------------sw--------2");
         CMD_main cmd_main;
         try {
             cmd_main.operator()(argc, argv);
