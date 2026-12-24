@@ -24,31 +24,48 @@ AudioSRC::AudioSRC(AudioSRCDelegate *del) {
     _delegate = del;
 }
 
-AudioSRC::~AudioSRC() {}
+AudioSRC::~AudioSRC() {
+    if (_stream) {
+        SDL_FreeAudioStream(_stream);
+        _stream = nullptr;
+    }
+}
 
 void AudioSRC::setOutputAudioConfig(const SDL_AudioSpec &cfg) {
     // 输入参数：原始 PCM 的格式，由 Delegate 提供
     int freq = _delegate->getPCMSampleRate();
-    int format = _delegate->getPCMFormat();
+    SDL_AudioFormat format = _delegate->getPCMFormat();
     int channels = _delegate->getPCMChannel();
-    // 构建「输入格式 → 声卡输出格式」的转换器
-    // 返回值：-1 表示不支持该转换；0 表示无需转换；1 表示需要转换
-    if (-1 == SDL_BuildAudioCVT(&_audio_cvt, format, channels, freq, cfg.format, cfg.channels, cfg.freq)) {
+    InfoL << "audio src origin format, freq:" << freq << ", format:" << hex << format << dec << ", channels:" << channels
+          << " -> device format, freq:" << cfg.freq << ", format:" << hex << cfg.format << dec
+          << ", channels:" << (int)cfg.channels;
+
+    // 支持重复调用：先释放旧的转换流
+    if (_stream) {
+        SDL_FreeAudioStream(_stream);
+        _stream = nullptr;
+    }
+
+    // 一个输入采样帧的字节数：送入 AudioStream 的数据必须是它的整数倍，
+    // 否则 SDL 会报 "Can't add partial sample frames" 并拒收
+    _in_frame_bytes = channels * SDL_AUDIO_BITSIZE(format) / 8;
+    // 输入/输出每秒字节数之比：估算「要输出 N 字节，大约需要多少原始字节」
+    double in_bytes_per_sec = (double)freq * _in_frame_bytes;
+    double out_bytes_per_sec = (double)cfg.freq * cfg.channels * SDL_AUDIO_BITSIZE(cfg.format) / 8;
+    _in_out_ratio = in_bytes_per_sec / out_bytes_per_sec;
+
+    if (format == cfg.format && channels == cfg.channels && freq == cfg.freq) {
+        // 格式完全一致，直通不转换
+        InfoL << "audio src passthrough";
+        return;
+    }
+
+    // 创建格式转换流：可同时处理采样格式、声道数(上混/下混)和采样率的转换
+    _stream = SDL_NewAudioStream(format, channels, freq, cfg.format, cfg.channels, cfg.freq);
+    if (!_stream) {
         throw std::runtime_error("the format conversion is not supported, " + string(SDL_GetError()));
     }
-    // 打印转换参数，便于排查音调异常、杂音等问题：
-    //  - needed   ：是否需要转换(0/1)
-    //  - rate_incr：采样率变化比例(输出采样率 / 输入采样率)
-    //  - len_mult ：转换过程中缓冲区需要放大的倍数(工作缓冲区大小 = 输入长度 × len_mult)
-    //  - len_ratio：输出长度与输入长度之比(输出字节数 ≈ 输入字节数 × len_ratio)
-    InfoL << "audio cvt origin format, freq:" << freq << ", format:" << hex << format  << dec << ", channels:" << channels;
-    InfoL << "audio cvt info, "
-          << "needed:" << (int)_audio_cvt.needed
-          << ", src_format:" << hex << (SDL_AudioFormat)_audio_cvt.src_format
-          << ", dst_format:" << (SDL_AudioFormat)_audio_cvt.dst_format << dec
-          << ", rate_incr:" << (double)_audio_cvt.rate_incr
-          << ", len_mult:" << (int)_audio_cvt.len_mult
-          << ", len_ratio:" << (double)_audio_cvt.len_ratio;
+    InfoL << "audio src convert by SDL_AudioStream, in frame bytes:" << _in_frame_bytes << ", in/out ratio:" << _in_out_ratio;
 }
 
 void AudioSRC::setEnableMix(bool flag) {
@@ -60,63 +77,38 @@ int AudioSRC::getPCMData(char *buf, int size) {
         // 通道被禁用，不输出任何数据(声卡侧视为该通道无数据)
         return 0;
     }
-    if (!_audio_cvt.needed) {
+    if (!_stream) {
         //获取原始数据，不需要频率转换
         return _delegate->getPCMData(buf, size);
     }
 
-    // ---------- 需要转换：先根据输出长度反推所需的原始数据长度 ----------
-
-    //对应的未转换前pcm的长度
-    auto original_size = (int) (size / _audio_cvt.len_ratio);
-    if (original_size % 4 != 0) {
-        //必须为4byte的整数(双通道16bit一个采样就4个字节)
-        // 向上取整到 4 的倍数，保证不会切断一个完整的采样帧。
-        // 注意：这里按 S16 双声道(4 字节/帧)写死，对单声道 S16 同样成立，
-        // 但若输入是其它声道数/采样格式(如 S16 6 声道 = 12 字节/帧)，可能出现采样帧错位
-        original_size = 4 * (original_size / 4) + 4;
+    // ---------- 需要转换：从 Delegate 拉取原始 PCM 送入转换流，直到可输出 size 字节 ----------
+    // 重采样滤波器会暂扣少量尾部数据，所以一次送入不一定立刻得到足量输出，需要循环补数据
+    int available;
+    while ((available = SDL_AudioStreamAvailable(_stream)) < size) {
+        // 估算还缺多少原始数据，并向上取整到整帧
+        int need = (int)((size - available) * _in_out_ratio) + _in_frame_bytes;
+        need = (need + _in_frame_bytes - 1) / _in_frame_bytes * _in_frame_bytes;
+        if ((int)_raw_buf.size() < need) {
+            _raw_buf.resize(need);
+        }
+        // AudioPlayer 的实现是要么给满、要么返回 0；整帧请求、整帧返回，因此送入流的数据总是帧对齐的
+        int got = _delegate->getPCMData(_raw_buf.data(), need);
+        if (!got) {
+            // 原始数据不足(网络抖动/起播阶段)，已送入流的数据保留到下次回调
+            break;
+        }
+        if (0 != SDL_AudioStreamPut(_stream, _raw_buf.data(), got)) {
+            WarnL << "SDL_AudioStreamPut failed: " << SDL_GetError();
+            break;
+        }
     }
-
-    //需要准备这么长的buf用于重采样
-    // SDL_ConvertAudio 是原地转换，转换中间结果可能比输入更长，所以要按 len_mult 放大。
-    // 声卡每次回调的 size 固定，因此通常只会在第一次调用时分配
-    if ((int) (original_size * _audio_cvt.len_mult) != _buf_size) {
-        _buf_size = original_size * _audio_cvt.len_mult;
-        _buf.reset(new char[_buf_size], [](char *ptr) {
-            delete[] ptr;
-        });
-        InfoL << "origin pcm buffer size is:" << original_size << ", target pcm buffer size is:" << size;
-    }
-
-    // 从 Delegate 拉取原始 PCM 到工作缓冲区(AudioPlayer 的实现是要么给满、要么返回 0)
-    auto origin_size = _delegate->getPCMData(_buf.get(), original_size );
-    if (!origin_size) {
-        //获取数据失败
-        // 通常是解码数据还没到(网络抖动/起播阶段)，本次回调输出静音
-        TraceL << "get empty pcm data";
+    if (available < size) {
+        // 累积的转换结果还不够一次输出，本次返回 0(输出静音)
         return 0;
     }
-
-    // 执行转换：输入为 buf[0, len)，结果原地写回 buf，转换后长度保存在 len_cvt
-    _audio_cvt.buf = (Uint8 *) _buf.get();
-    _audio_cvt.len = origin_size;
-    if (0 != SDL_ConvertAudio(&_audio_cvt)) {
-        WarnL << "SDL_ConvertAudio failed!";
-        _audio_cvt.len_cvt = 0;
-    }
-    // 转换结果先追加到 _target_buf：由于 original_size 做了取整，
-    // 每次转换输出的长度不一定恰好等于 size，多余部分留给下一次回调
-    if (_audio_cvt.len_cvt) {
-        _target_buf.append(_buf.get(), _audio_cvt.len_cvt);
-    }
-    if (_target_buf.size() < (size_t)size) {
-        // 累积数据还不够一次输出，本次返回 0(输出静音)，数据保留到下次
-        return 0;
-    }
-    // 输出 size 字节，并从暂存区头部移除已输出的数据
-    memcpy(buf, _target_buf.data(), size);
-    _target_buf.erase(0, size);
-    return size;
+    // 取出 size 字节转换后的 PCM
+    return SDL_AudioStreamGet(_stream, buf, size) == size ? size : 0;
 }
 
 ////////////////////////////////////////////////////////////////////////

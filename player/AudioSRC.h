@@ -21,7 +21,7 @@
  *   SDL 音频回调线程 ──> SDLAudioDevice::onReqPCM()
  *                          └─> AudioSRC::getPCMData()        [消费者]
  *                                ├─ 格式一致: 直接透传 AudioPlayer::getPCMData()
- *                                └─ 格式不一致: 取原始 PCM → SDL_ConvertAudio 重采样 → 输出
+ *                                └─ 格式不一致: 取原始 PCM → SDL_AudioStream 转换(重采样/声道/位深) → 输出
  * @endcode
  *
  * - AudioSRCDelegate：数据源接口，描述「原始 PCM」的格式并提供原始数据；
@@ -35,6 +35,7 @@
 
 #include <memory>
 #include <string>
+#include <vector>
 
 #ifdef __cplusplus
 extern "C" {
@@ -95,11 +96,21 @@ public:
  *
  * 工作流程：
  *  1. SDLAudioDevice::addChannel() 时调用 setOutputAudioConfig()，
- *     根据「输入格式(来自 Delegate)」与「输出格式(声卡实际参数)」构建 SDL_AudioCVT；
- *  2. SDL 音频回调中 SDLAudioDevice::onReqPCM() 调用 getPCMData()，
- *     若无需转换则直接透传；否则按 len_ratio 反推需要的原始数据长度，
- *     取数后调用 SDL_ConvertAudio 转换，并在 _target_buf 中缓存多余的输出，
- *     凑够 size 字节才一次性输出。
+ *     比较「输入格式(来自 Delegate)」与「输出格式(声卡实际参数)」：
+ *     一致则直通；不一致则创建 SDL_AudioStream 负责转换；
+ *  2. SDL 音频回调中 SDLAudioDevice::onReqPCM() 调用 getPCMData()：
+ *     直通时直接从 Delegate 取数；否则不断从 Delegate 拉取「整帧」原始 PCM 送入 AudioStream，
+ *     直到流中已转换的数据够 size 字节(或 Delegate 暂时没数据)，再一次性取出 size 字节。
+ *
+ * 为什么用 SDL_AudioStream 而不是 SDL_AudioCVT：
+ *  - AudioStream 内部自带缓冲，只需按整帧送入，不需要手工反推长度、凑整帧、暂存多余输出；
+ *  - SDL_AudioCVT 对单次转换的输入长度有隐含要求，而「按声卡回调长度反推的输入长度」很难总是满足：
+ *    原生 SDL2 上长度不是整帧会切断采样帧，导致后续声道串位；
+ *    在 sdl2-compat(SDL3 上的 SDL2 兼容层，Homebrew 的 sdl2 已默认是它)上做声道下混时，
+ *    长度不满足其内部对齐(实测 6 声道 S16 需为 48 字节整数倍)会直接跳过转换，
+ *    原始 5.1 数据被原样当作立体声输出(如 5.1 @44.1kHz 播放时 2/3 的帧为静音)；
+ *    AudioStream 在原生 SDL2 与 sdl2-compat 上均工作正常。
+ *  - 要求 SDL >= 2.0.7。
  *
  * @note 本类不持有 Delegate 的所有权，调用方需保证 Delegate 生命周期长于本对象
  *       (AudioPlayer 把自己作为 Delegate 传入，天然满足)。
@@ -123,12 +134,13 @@ public:
     void setEnableMix(bool flag);
 
     /**
-     * @brief 设置声卡实际输出参数，并据此构建重采样转换器(SDL_AudioCVT)。
+     * @brief 设置声卡实际输出参数，并据此决定直通或创建转换流(SDL_AudioStream)。
      *
      * 由 SDLAudioDevice::addChannel() 调用，调用时机晚于 Delegate 的格式参数就绪。
+     * 重复调用会释放旧的转换流并按新参数重建。
      *
      * @param cfg 声卡打开后的实际参数(SDL_OpenAudioDevice 返回的 obtained spec)。
-     * @throw std::runtime_error SDL 不支持该格式转换时抛出。
+     * @throw std::runtime_error SDL 不支持该格式转换(创建 AudioStream 失败)时抛出。
      */
     void setOutputAudioConfig(const SDL_AudioSpec &cfg);
 
@@ -143,17 +155,16 @@ public:
 private:
     /// 是否启用本通道，见 setEnableMix()
     bool _enabled = true;
-    /// _buf 当前分配的字节数，用于判断是否需要重新分配
-    int _buf_size = 0;
-    /// 重采样工作缓冲区：先存放原始 PCM，SDL_ConvertAudio 原地转换后存放转换结果，
-    /// 因此大小为「原始长度 × len_mult」
-    std::shared_ptr<char> _buf;
+    /// 原始 PCM 一个采样帧的字节数(声道数 × 每采样字节数)，送入 AudioStream 时必须按它对齐
+    int _in_frame_bytes = 0;
+    /// 输入/输出每秒字节数之比，用于估算凑够一次输出需要拉取多少原始数据
+    double _in_out_ratio = 1.0;
+    /// 从 Delegate 拉取原始 PCM 的临时缓冲区
+    std::vector<char> _raw_buf;
     /// 原始 PCM 数据源(不持有所有权)
     AudioSRCDelegate *_delegate = nullptr;
-    /// 转换后的 PCM 暂存区：每次转换的输出长度不一定恰好等于 size，多余部分留到下次输出
-    toolkit::BufferLikeString _target_buf;
-    /// SDL 音频格式转换器，由 setOutputAudioConfig() 构建
-    SDL_AudioCVT _audio_cvt;
+    /// 格式转换流；为 nullptr 表示输入输出格式一致，直通不转换
+    SDL_AudioStream *_stream = nullptr;
 };
 
 /**
