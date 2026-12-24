@@ -86,22 +86,21 @@ API_EXPORT int API_CALL mk_recorder_stop(int type, const char *vhost, const char
 }
 
 API_EXPORT int API_CALL mk_recorder_start_task(const char *vhost, const char *app, const char *stream, const char *path, uint32_t back_ms, uint32_t forward_ms) {
-    assert(vhost && app && stream);
+    assert(vhost && app && stream && path);
     auto src = MediaSource::find(vhost, app, stream);
     if (!src) {
         WarnL << "未找到相关的MediaSource,startRecordTask失败:" << vhost << "/" << app << "/" << stream;
         return false;
     }
-    bool ret;
-    src->getOwnerPoller()->async([=]() mutable {
-        std::string err;
+    // 同步执行：既能拿到真实结果，也保证 path 等裸指针在使用期间有效
+    bool ret = false;
+    src->getOwnerPoller()->sync([&]() {
         try {
-             src->getMuxer()->startRecord(path, back_ms, forward_ms);
+            src->getMuxer()->startRecord(path, back_ms, forward_ms);
+            ret = true;
         } catch (std::exception &ex) {
-            err = ex.what();
-            WarnL << "MediaSource开启startRecordTask失败:" << vhost << "/" << app << "/" << stream << " what: " << err;
+            WarnL << "MediaSource开启startRecordTask失败:" << vhost << "/" << app << "/" << stream << " what: " << ex.what();
         }
-        ret = err.empty();
     });
     return ret;
 }

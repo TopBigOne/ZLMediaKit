@@ -16,7 +16,7 @@ using namespace toolkit;
 using namespace mediakit;
 
 API_EXPORT mk_pusher API_CALL mk_pusher_create(const char *schema,const char *vhost,const char *app, const char *stream){
-    assert(schema && vhost && app && schema);
+    assert(schema && vhost && app && stream);
     MediaPusher::Ptr *obj = new MediaPusher::Ptr(new MediaPusher(schema,vhost,app,stream));
     return (mk_pusher)obj;
 }

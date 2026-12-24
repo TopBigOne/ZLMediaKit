@@ -571,7 +571,13 @@ bool HttpSession::checkLiveStreamTS(const function<void()> &cb) {
 // http-flv 链接格式:http://vhost-url:port/app/streamid.live.flv?key1=value1&key2=value2  [AUTO-TRANSLATED:7e78aa20]
 // http-flv link format: http://vhost-url:port/app/streamid.live.flv?key1=value1&key2=value2
 bool HttpSession::checkLiveStreamFlv(const function<void()> &cb) {
-    auto start_pts = atoll(_parser.getUrlArgs()["starPts"].data());
+    // 参数名原本拼成了 starPts，保留它以兼容已有客户端
+    auto &args = _parser.getUrlArgs();
+    auto it = args.find("startPts");
+    if (it == args.end()) {
+        it = args.find("starPts");
+    }
+    auto start_pts = it == args.end() ? 0 : atoll(it->second.data());
     return checkLiveStream(RTMP_SCHEMA, ".live.flv", [this, cb, start_pts](const MediaSource::Ptr &src) {
         auto rtmp_src = dynamic_pointer_cast<RtmpMediaSource>(src);
         assert(rtmp_src);

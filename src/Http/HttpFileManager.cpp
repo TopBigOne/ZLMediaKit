@@ -825,11 +825,31 @@ void HttpResponseInvokerImp::responseFile(const StrCaseMap &requestHeader,
         // 分节下载  [AUTO-TRANSLATED:01920230]
         // Segmented download
         code = 206;
-        auto iRangeStart = atoll(findSubString(strRange.data(), "bytes=", "-").data());
-        auto iRangeEnd = atoll(findSubString(strRange.data(), "-", nullptr).data());
-        auto fileSize = fileBody->remainSize();
-        if (iRangeEnd == 0) {
-            iRangeEnd = fileSize - 1;
+        // 按 RFC 7233 解析 bytes=first-last / bytes=first- / bytes=-suffix
+        // 多段 Range 只取第一段；last 超过文件末尾时截到末尾
+        int64_t fileSize = fileBody->remainSize();
+        int64_t iRangeStart = -1, iRangeEnd = -1;
+        auto spec = findSubString(strRange.data(), "bytes=", nullptr);
+        spec = spec.substr(0, spec.find(','));
+        auto dash = spec.find('-');
+        if (dash != string::npos) {
+            auto first = trim(spec.substr(0, dash));
+            auto last = trim(spec.substr(dash + 1));
+            if (first.empty()) {
+                auto suffix = atoll(last.data());
+                if (suffix > 0) {
+                    iRangeStart = MAX(fileSize - suffix, (int64_t)0);
+                    iRangeEnd = fileSize - 1;
+                }
+            } else {
+                iRangeStart = atoll(first.data());
+                iRangeEnd = last.empty() ? fileSize - 1 : MIN(atoll(last.data()), fileSize - 1);
+            }
+        }
+        if (iRangeStart < 0 || iRangeStart >= fileSize || iRangeStart > iRangeEnd) {
+            httpHeader.emplace("Content-Range", StrPrinter << "bytes */" << fileSize << endl);
+            (*this)(416, httpHeader, "");
+            return;
         }
         // 设置文件范围  [AUTO-TRANSLATED:aa51fd28]
         // Set file range

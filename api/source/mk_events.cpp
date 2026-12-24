@@ -77,12 +77,13 @@ API_EXPORT void API_CALL mk_events_listen(const mk_events *events){
 
         NoticeCenter::Instance().addListener(&s_tag,Broadcast::kBroadcastHttpBeforeAccess,[](BroadcastHttpBeforeAccessArgs){
             if(s_events.on_mk_http_before_access){
-                char path_c[4 * 1024] = {0};
-                strcpy(path_c,path.c_str());
+                // 回调可改写 path，保证至少 4KB 可写空间；路径更长时按实际长度分配，避免溢出
+                std::vector<char> path_c(std::max<size_t>(4 * 1024, path.size() + 1), '\0');
+                memcpy(path_c.data(), path.data(), path.size());
                 s_events.on_mk_http_before_access((mk_parser) &parser,
-                                                  path_c,
+                                                  path_c.data(),
                                                   (mk_sock_info) &sender);
-                path = path_c;
+                path = path_c.data();
             }
         });
 

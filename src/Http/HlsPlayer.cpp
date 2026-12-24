@@ -156,7 +156,7 @@ void HlsPlayer::fetchSegment() {
             strong_self->onSegmentDownloadFailed(err);
             WarnL << "Download ts segment " << url << " failed:" << err;
             if (err.getErrCode() == Err_timeout) {
-                strong_self->_timeout_multiple = MAX(strong_self->_timeout_multiple + 1, MAX_TIMEOUT_MULTIPLE);
+                strong_self->_timeout_multiple = MIN(strong_self->_timeout_multiple + 1, MAX_TIMEOUT_MULTIPLE);
             } else {
                 strong_self->_timeout_multiple = MAX(strong_self->_timeout_multiple - 1, MIN_TIMEOUT_MULTIPLE);
             }
