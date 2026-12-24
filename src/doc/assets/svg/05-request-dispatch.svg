@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 470" width="960" height="470" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .t    { font-size: 13px; fill: #1f2328; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .life { stroke: #c4ccd4; stroke-width: 1; stroke-dasharray: 4 4; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="470" fill="#ffffff"/>
+  <rect class="lane" x="10" y="10" width="940" height="126" rx="8"/>
+  <text class="h" x="20" y="28">收包与按方法分发（HttpSession 所在的 poller 线程）</text>
+  <rect class="box" x="20" y="40" width="150" height="62" rx="6"/>
+  <text class="tm" x="30" y="59.0">HttpSession</text>
+  <text class="sm" x="30" y="75.0">onRecv</text>
+  <text class="s" x="30" y="91.0">TCP 数据进来</text>
+  <rect class="box" x="200" y="40" width="210" height="62" rx="6"/>
+  <text class="tm" x="210" y="59.0">HttpRequestSplitter</text>
+  <text class="sm" x="210" y="75.0">input</text>
+  <text class="s" x="210" y="91.0">按 _content_len 切出请求头</text>
+  <rect class="key" x="440" y="40" width="210" height="62" rx="6"/>
+  <text class="tm" x="450" y="59.0">HttpSession</text>
+  <text class="sm" x="450" y="75.0">onRecvHeader</text>
+  <text class="s" x="450" y="91.0">查方法表，不在表里回 405</text>
+  <rect class="box" x="680" y="40" width="260" height="62" rx="6"/>
+  <text class="tm" x="690" y="67.0">onHttpRequest_GET</text>
+  <text class="s" x="690" y="83.0">按下面的顺序找第一个认领者</text>
+  <path class="ln" d="M170,71 L198,71"/>
+  <path class="ln" d="M410,71 L438,71"/>
+  <path class="ln" d="M650,71 L678,71"/>
+  <text class="s" x="20" y="124">其他方法：POST / PUT / DELETE 只走 API（emitHttpEvent(true)），HEAD 永远回 200，OPTIONS 回 CORS 预检。</text>
+  <rect class="lane" x="10" y="150" width="940" height="198" rx="8"/>
+  <text class="h" x="20" y="168">onHttpRequest_GET：前一步没认领，才轮到下一步</text>
+  <rect class="box" x="20" y="180" width="190" height="62" rx="6"/>
+  <text class="tm" x="30" y="207.0">checkWebSocket</text>
+  <text class="s" x="30" y="223.0">带 Sec-WebSocket-Key？</text>
+  <rect class="box" x="260" y="180" width="200" height="62" rx="6"/>
+  <text class="tm" x="270" y="199.0">emitHttpEvent</text>
+  <text class="sm" x="270" y="215.0">kBroadcastHttpRequest</text>
+  <text class="s" x="270" y="231.0">有 API 认领？</text>
+  <rect class="box" x="510" y="180" width="200" height="62" rx="6"/>
+  <text class="tm" x="520" y="199.0">checkLiveStreamFlv</text>
+  <text class="sm" x="520" y="215.0">→ TS → FMP4</text>
+  <text class="s" x="520" y="231.0">后缀 .live.flv/ts/mp4？</text>
+  <rect class="key" x="760" y="180" width="180" height="62" rx="6"/>
+  <text class="tm" x="770" y="199.0">HttpFileManager</text>
+  <text class="tm" x="770" y="215.0">::onAccessPath</text>
+  <text class="s" x="770" y="231.0">其余请求全部到这里</text>
+  <path class="ln" d="M210,211 L258,211"/>
+  <text class="s" x="234.0" y="205" text-anchor="middle">否</text>
+  <path class="ln" d="M460,211 L508,211"/>
+  <text class="s" x="484.0" y="205" text-anchor="middle">否</text>
+  <path class="ln" d="M710,211 L758,211"/>
+  <text class="s" x="734.0" y="205" text-anchor="middle">否</text>
+  <rect class="box" x="20" y="272" width="190" height="62" rx="6"/>
+  <text class="tm" x="30" y="291.0">回 101</text>
+  <text class="s" x="30" y="307.0">再按 FLV/TS/FMP4 试直播</text>
+  <text class="s" x="30" y="323.0">否则 onWebSocketConnect</text>
+  <rect class="box" x="260" y="272" width="200" height="62" rx="6"/>
+  <text class="tm" x="270" y="291.0">WebApi 的 API 回调</text>
+  <text class="s" x="270" y="307.0">下一轮事件循环执行</text>
+  <text class="s" x="270" y="323.0">回复 JSON</text>
+  <rect class="box" x="510" y="272" width="200" height="62" rx="6"/>
+  <text class="tm" x="520" y="291.0">主流程二（图 2）</text>
+  <text class="s" x="520" y="307.0">鉴权 → findAsync 找流</text>
+  <text class="s" x="520" y="323.0">回 200 后挂 RingBuffer 读数据</text>
+  <rect class="box" x="760" y="272" width="180" height="62" rx="6"/>
+  <text class="tm" x="770" y="291.0">主流程三（图 3）</text>
+  <text class="s" x="770" y="307.0">路径映射、鉴权、cookie</text>
+  <text class="s" x="770" y="323.0">HttpFileBody 回文件</text>
+  <path class="ln" d="M115,242 L115,270"/>
+  <text class="s" x="123" y="262">是</text>
+  <path class="ln" d="M360,242 L360,270"/>
+  <text class="s" x="368" y="262">是</text>
+  <path class="ln" d="M610,242 L610,270"/>
+  <text class="s" x="618" y="262">是</text>
+  <path class="ln" d="M850,242 L850,270"/>
+  <text class="s" x="858" y="262">是</text>
+  <path d="M115,334 L115,362" stroke="#8c959f" stroke-width="1.2" fill="none"/>
+  <path d="M360,334 L360,362" stroke="#8c959f" stroke-width="1.2" fill="none"/>
+  <path d="M610,334 L610,362" stroke="#8c959f" stroke-width="1.2" fill="none"/>
+  <path d="M850,334 L850,362" stroke="#8c959f" stroke-width="1.2" fill="none"/>
+  <path d="M115,362 L850,362" stroke="#8c959f" stroke-width="1.2" fill="none"/>
+  <path class="ln" d="M240,362 L240,382"/>
+  <rect class="key" x="20" y="384" width="440" height="58" rx="6"/>
+  <text class="tm" x="30" y="401.0">HttpSession::sendResponse</text>
+  <text class="s" x="30" y="417.0">补 Connection / CORS / Keep-Alive 头</text>
+  <text class="s" x="30" y="433.0">WebSocket 直播时改发带状态码的 CLOSE 帧</text>
+  <rect class="box" x="500" y="384" width="440" height="58" rx="6"/>
+  <text class="tm" x="510" y="401.0">AsyncSender</text>
+  <text class="s" x="510" y="417.0">每次从 HttpBody 读 sendBufSize（默认 64KB）</text>
+  <text class="s" x="510" y="433.0">socket 写满就等 onFlush 再读下一块</text>
+  <path class="ln" d="M460,413 L498,413"/>
+  <text class="s" x="20" y="462">直播数据不经过 AsyncSender：挂上 RingBuffer 后，由读回调直接 onWrite 发出（见图 2）。</text>
+</svg>

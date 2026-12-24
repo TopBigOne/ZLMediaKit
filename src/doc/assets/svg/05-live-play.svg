@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 720" width="960" height="720" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .t    { font-size: 13px; fill: #1f2328; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .life { stroke: #c4ccd4; stroke-width: 1; stroke-dasharray: 4 4; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="720" fill="#ffffff"/>
+  <rect class="box" x="15.0" y="20" width="140" height="48" rx="6"/>
+  <text class="tm" x="85.0" y="40.0" text-anchor="middle">播放器</text>
+  <text class="s" x="85.0" y="56.0" text-anchor="middle">ffplay / WS 客户端</text>
+  <rect class="key" x="220.0" y="20" width="160" height="48" rx="6"/>
+  <text class="tm" x="300.0" y="40.0" text-anchor="middle">HttpSession</text>
+  <text class="s" x="300.0" y="56.0" text-anchor="middle">播放连接所在线程</text>
+  <rect class="box" x="445.0" y="20" width="150" height="48" rx="6"/>
+  <text class="tm" x="520.0" y="40.0" text-anchor="middle">WebHook</text>
+  <text class="s" x="520.0" y="56.0" text-anchor="middle">on_play 鉴权</text>
+  <rect class="box" x="630.0" y="20" width="150" height="48" rx="6"/>
+  <text class="tm" x="705.0" y="40.0" text-anchor="middle">MediaSource</text>
+  <text class="s" x="705.0" y="56.0" text-anchor="middle">全局流表</text>
+  <rect class="ring" x="800.0" y="20" width="150" height="48" rx="6"/>
+  <text class="tm" x="875.0" y="40.0" text-anchor="middle">RingBuffer</text>
+  <text class="s" x="875.0" y="56.0" text-anchor="middle">rtmp/ts/fmp4 源的环</text>
+  <path class="life" d="M85,68 L85,690"/>
+  <path class="life" d="M300,68 L300,690"/>
+  <path class="life" d="M520,68 L520,690"/>
+  <path class="life" d="M705,68 L705,690"/>
+  <path class="life" d="M875,68 L875,690"/>
+  <path class="ln" d="M88,98 L297,98"/>
+  <text class="sm" x="192.5" y="92" text-anchor="middle">GET /live/test.live.flv</text>
+  <rect class="key" x="185.0" y="120" width="230" height="46" rx="6"/>
+  <text class="tm" x="300.0" y="139.0" text-anchor="middle">checkLiveStream</text>
+  <text class="s" x="300.0" y="155.0" text-anchor="middle">后缀匹配，拼出 MediaInfo</text>
+  <path class="ln" d="M303,196 L517,196"/>
+  <text class="sm" x="410.0" y="190" text-anchor="middle">kBroadcastMediaPlayed</text>
+  <path class="ln" d="M297,232 L88,232"/>
+  <text class="s" x="192.5" y="226" text-anchor="middle">仅 WebSocket：立刻回 101</text>
+  <text class="s" x="192.5" y="246" text-anchor="middle">不等鉴权和找流（#4553）</text>
+  <path class="ln" d="M517,284 L303,284"/>
+  <text class="s" x="410.0" y="278" text-anchor="middle">invoker(err)：切回会话线程</text>
+  <path class="ln" d="M303,320 L702,320"/>
+  <text class="sm" x="502.5" y="314" text-anchor="middle">MediaSource::findAsync</text>
+  <text class="s" x="502.5" y="334" text-anchor="middle">流不在时最多等 maxStreamWaitMS</text>
+  <path class="ln" d="M702,372 L303,372"/>
+  <text class="s" x="502.5" y="366" text-anchor="middle">cb(src)；找不到时回 404</text>
+  <path class="ln" d="M297,408 L88,408"/>
+  <text class="s" x="192.5" y="402" text-anchor="middle">200，不带 Content-Length</text>
+  <text class="s" x="192.5" y="422" text-anchor="middle">WebSocket 不再发头（res_cb 为空）</text>
+  <path class="ln" d="M297,460 L88,460"/>
+  <text class="s" x="192.5" y="454" text-anchor="middle">仅 fMP4：先发 init segment</text>
+  <path class="lnb" d="M303,496 L872,496"/>
+  <text class="s" x="587.5" y="490" text-anchor="middle">attach 读取器（FLV 走 FlvMuxer::start）</text>
+  <path class="lnb" d="M872,532 L303,532"/>
+  <text class="s" x="587.5" y="526" text-anchor="middle">读回调：先 GOP 缓存，再新数据</text>
+  <path class="lnb" d="M297,568 L88,568"/>
+  <text class="s" x="192.5" y="562" text-anchor="middle">onWrite：FLV tag / TS / fMP4</text>
+  <text class="s" x="192.5" y="582" text-anchor="middle">WebSocket：每块包成 BINARY 帧</text>
+  <rect class="box" x="180.0" y="606" width="240" height="62" rx="6"/>
+  <text class="tm" x="300.0" y="625.0" text-anchor="middle">onError</text>
+  <text class="s" x="300.0" y="641.0" text-anchor="middle">打印“播放器断开”，流量超阈值</text>
+  <text class="s" x="300.0" y="657.0" text-anchor="middle">广播 kBroadcastFlowReport</text>
+  <text class="s" x="20" y="712">蓝色箭头是媒体数据：RingBuffer 在推流线程写入，读回调被投递到播放连接所在的线程执行。鉴权失败时回 401。</text>
+</svg>

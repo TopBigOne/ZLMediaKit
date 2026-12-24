@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 540" width="940" height="540" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .t    { font-size: 13px; fill: #1f2328; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .life { stroke: #c4ccd4; stroke-width: 1; stroke-dasharray: 4 4; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="940" height="540" fill="#ffffff"/>
+  <rect class="lane" x="10" y="10" width="205" height="495" rx="8"/>
+  <text class="h" x="20" y="28">C 侧：你手里的句柄</text>
+  <rect class="lane" x="225" y="10" width="705" height="495" rx="8"/>
+  <text class="h" x="235" y="28">C++ 侧：句柄实际指向的对象</text>
+  <rect class="box" x="20" y="45" width="185" height="58" rx="6"/>
+  <text class="tm" x="30" y="70.0">mk_media</text>
+  <text class="s" x="30" y="86.0">mk_media_create 返回</text>
+  <rect class="key" x="240" y="45" width="165" height="58" rx="6"/>
+  <text class="tm" x="250" y="70.0">new MediaHelper::Ptr</text>
+  <text class="s" x="250" y="86.0">堆上的 shared_ptr</text>
+  <rect class="box" x="425" y="45" width="170" height="58" rx="6"/>
+  <text class="tm" x="435" y="62.0">MediaHelper</text>
+  <text class="sm" x="435" y="78.0">_poller / _channel</text>
+  <text class="sm" x="435" y="94.0">_on_close + user_data</text>
+  <rect class="box" x="615" y="45" width="175" height="58" rx="6"/>
+  <text class="tm" x="625" y="62.0">DevChannel</text>
+  <text class="sm" x="625" y="78.0">: MultiMediaSourceMuxer</text>
+  <text class="sm" x="625" y="94.0">MediaSink::_track_map</text>
+  <rect class="box" x="810" y="45" width="110" height="58" rx="6"/>
+  <text class="tm" x="820" y="62.0">MediaSource</text>
+  <text class="s" x="820" y="78.0">rtsp / rtmp</text>
+  <text class="s" x="820" y="94.0">hls / mp4 ...</text>
+  <path class="ln" d="M205,74 L238,74"/>
+  <path class="ln" d="M405,74 L423,74"/>
+  <path class="ln" d="M595,74 L613,74"/>
+  <path class="ln" d="M790,74 L808,74"/>
+  <rect class="box" x="20" y="140" width="185" height="58" rx="6"/>
+  <text class="tm" x="30" y="165.0">mk_track</text>
+  <text class="s" x="30" y="181.0">mk_track_create 返回</text>
+  <rect class="box" x="240" y="140" width="165" height="58" rx="6"/>
+  <text class="tm" x="250" y="173.0">new Track::Ptr</text>
+  <rect class="box" x="425" y="140" width="170" height="58" rx="6"/>
+  <text class="tm" x="435" y="157.0">VideoTrackForC</text>
+  <text class="s" x="435" y="173.0">ready() 恒为 true</text>
+  <text class="sm" x="435" y="189.0">clone() → H264Track</text>
+  <rect class="key" x="615" y="140" width="175" height="58" rx="6"/>
+  <text class="tm" x="625" y="157.0">H264Track</text>
+  <text class="s" x="625" y="173.0">MediaSink 里存的副本</text>
+  <text class="s" x="625" y="189.0">有 SPS/PPS 才就绪</text>
+  <path class="ln" d="M205,169 L238,169"/>
+  <path class="ln" d="M405,169 L423,169"/>
+  <path class="ln" d="M595,169 L613,169"/>
+  <path class="ln" d="M702,103 L702,138"/>
+  <text class="s" x="710" y="126">addTrack 时 clone 一份存进来</text>
+  <rect class="box" x="20" y="235" width="185" height="58" rx="6"/>
+  <text class="tm" x="30" y="260.0">mk_frame</text>
+  <text class="s" x="30" y="276.0">mk_frame_create 返回</text>
+  <rect class="box" x="240" y="235" width="165" height="58" rx="6"/>
+  <text class="tm" x="250" y="268.0">new Frame::Ptr</text>
+  <rect class="box" x="425" y="235" width="170" height="58" rx="6"/>
+  <text class="tm" x="435" y="260.0">FrameFromPtr</text>
+  <text class="s" x="435" y="276.0">cb == NULL：引用你的内存</text>
+  <rect class="box" x="615" y="235" width="175" height="58" rx="6"/>
+  <text class="tm" x="625" y="252.0">BufferFromPtr</text>
+  <text class="s" x="625" y="268.0">cb != NULL：不拷贝</text>
+  <text class="s" x="625" y="284.0">最后一个引用释放时调 cb</text>
+  <path class="ln" d="M205,264 L238,264"/>
+  <path class="ln" d="M405,264 L423,264"/>
+  <path class="ln" d="M322,293 L322,307 L702,307 L702,295"/>
+  <rect class="box" x="20" y="335" width="185" height="58" rx="6"/>
+  <text class="tm" x="30" y="360.0">mk_media_info</text>
+  <text class="s" x="30" y="376.0">事件回调的参数</text>
+  <rect class="box" x="240" y="335" width="355" height="58" rx="6"/>
+  <text class="tm" x="250" y="360.0">(mk_media_info) &amp;args</text>
+  <text class="s" x="250" y="376.0">栈上 / 临时对象的地址，回调返回即失效</text>
+  <rect class="ring" x="615" y="335" width="305" height="58" rx="6"/>
+  <text class="tm" x="625" y="360.0">mk_*_invoker_clone</text>
+  <text class="s" x="625" y="376.0">new 一份 std::function，用完 clone_release</text>
+  <path class="ln" d="M205,364 L238,364"/>
+  <path class="ln" d="M595,364 L613,364"/>
+  <rect class="box" x="20" y="430" width="185" height="58" rx="6"/>
+  <text class="tm" x="30" y="455.0">mk_events_listen</text>
+  <text class="s" x="30" y="471.0">传入 &amp;events</text>
+  <rect class="box" x="240" y="430" width="165" height="58" rx="6"/>
+  <text class="tm" x="250" y="455.0">static s_events</text>
+  <text class="s" x="250" y="471.0">memcpy 一份</text>
+  <rect class="box" x="425" y="430" width="365" height="58" rx="6"/>
+  <text class="tm" x="435" y="455.0">NoticeCenter 监听器</text>
+  <text class="s" x="435" y="471.0">onceToken 只注册一次，回调时查 s_events 的函数指针</text>
+  <path class="ln" d="M205,459 L238,459"/>
+  <path class="ln" d="M405,459 L423,459"/>
+  <text class="s" x="20" y="528">*_release / *_unref 只是 delete 句柄里的 shared_ptr（引用减一），对象可能还被 zl 内部持有；回调参数类句柄不需要也不能释放。</text>
+</svg>

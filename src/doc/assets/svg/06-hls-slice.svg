@@ -1,0 +1,108 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 470" width="960" height="470" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .t    { font-size: 13px; fill: #1f2328; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .life { stroke: #c4ccd4; stroke-width: 1; stroke-dasharray: 4 4; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="470" fill="#ffffff"/>
+  <rect class="lane" x="10" y="10" width="940" height="106" rx="8"/>
+  <text class="h" x="20" y="28">每来一帧（流的 owner poller 线程）</text>
+  <rect class="box" x="20" y="40" width="170" height="62" rx="6"/>
+  <text class="tm" x="30" y="59.0">MultiMediaSourceMuxer</text>
+  <text class="sm" x="30" y="75.0">onTrackFrame_l</text>
+  <text class="s" x="30" y="91.0">同一帧分给各复用器</text>
+  <rect class="box" x="210" y="40" width="180" height="62" rx="6"/>
+  <text class="tm" x="220" y="59.0">HlsRecorderBase</text>
+  <text class="sm" x="220" y="75.0">inputFrame</text>
+  <text class="s" x="220" y="91.0">hls_demand 且无人看就不切</text>
+  <rect class="box" x="410" y="40" width="180" height="62" rx="6"/>
+  <text class="tm" x="420" y="59.0">MpegMuxer</text>
+  <text class="sm" x="420" y="75.0">inputFrame</text>
+  <text class="s" x="420" y="91.0">合帧后 mpeg_muxer_input</text>
+  <rect class="box" x="610" y="40" width="150" height="62" rx="6"/>
+  <text class="tm" x="620" y="59.0">HlsRecorder</text>
+  <text class="sm" x="620" y="75.0">onWrite</text>
+  <text class="s" x="620" y="91.0">TS 字节 + key_pos</text>
+  <rect class="key" x="780" y="40" width="160" height="62" rx="6"/>
+  <text class="tm" x="790" y="59.0">HlsMaker</text>
+  <text class="sm" x="790" y="75.0">inputData</text>
+  <text class="s" x="790" y="91.0">见下方</text>
+  <path class="ln" d="M190,71 L208,71"/>
+  <path class="ln" d="M390,71 L408,71"/>
+  <path class="ln" d="M590,71 L608,71"/>
+  <path class="ln" d="M760,71 L778,71"/>
+  <path class="ln" d="M860,102 L860,136"/>
+  <rect class="lane" x="10" y="136" width="940" height="124" rx="8"/>
+  <text class="h" x="20" y="154">HlsMaker::inputData：每块 TS 数据</text>
+  <rect class="box" x="20" y="178" width="170" height="62" rx="6"/>
+  <text class="tm" x="30" y="205.0">is_idr_fast_packet？</text>
+  <text class="s" x="30" y="221.0">这块数据含关键帧</text>
+  <rect class="key" x="230" y="178" width="280" height="62" rx="6"/>
+  <text class="tm" x="240" y="197.0">addNewSegment</text>
+  <text class="s" x="240" y="213.0">序号 &gt; fastRegister 且不足 segDur：不切</text>
+  <text class="s" x="240" y="229.0">否则先结束上一片，再开新片</text>
+  <rect class="box" x="550" y="178" width="180" height="62" rx="6"/>
+  <text class="tm" x="560" y="197.0">onOpenSegment</text>
+  <text class="s" x="560" y="213.0">日期/小时/MM-SS_序号.ts</text>
+  <text class="s" x="560" y="229.0">_file_index++</text>
+  <rect class="box" x="770" y="178" width="170" height="62" rx="6"/>
+  <text class="tm" x="780" y="197.0">onWriteSegment</text>
+  <text class="s" x="780" y="213.0">有打开的切片才写</text>
+  <text class="s" x="780" y="229.0">首个关键帧前的数据丢弃</text>
+  <path class="ln" d="M190,209 L228,209"/>
+  <text class="s" x="209.0" y="203" text-anchor="middle">是</text>
+  <path class="ln" d="M510,209 L548,209"/>
+  <text class="s" x="529.0" y="203" text-anchor="middle">切</text>
+  <path class="ln" d="M730,209 L768,209"/>
+  <path d="M105,178 L105,166 L855,166" stroke="#8c959f" stroke-width="1.2" fill="none"/>
+  <path d="M440,178 L440,166" stroke="#8c959f" stroke-width="1.2" fill="none"/>
+  <path class="ln" d="M855,166 L855,176"/>
+  <text class="s" x="600" y="162" text-anchor="middle">否 / 不切：直接写进当前切片</text>
+  <path class="ln" d="M330,240 L330,284"/>
+  <text class="s" x="338" y="270">切之前先 flushLastSegment(false)</text>
+  <rect class="lane" x="10" y="286" width="940" height="120" rx="8"/>
+  <text class="h" x="20" y="304">flushLastSegment：结束上一片</text>
+  <rect class="box" x="20" y="318" width="190" height="62" rx="6"/>
+  <text class="tm" x="30" y="337.0">delOldSegment</text>
+  <text class="s" x="30" y="353.0">m3u8 只列 segNum 片</text>
+  <text class="s" x="30" y="369.0">磁盘再多留 segRetain 片</text>
+  <rect class="box" x="230" y="318" width="170" height="62" rx="6"/>
+  <text class="tm" x="240" y="345.0">onFlushLastSegment</text>
+  <text class="s" x="240" y="361.0">先把切片刷到磁盘</text>
+  <rect class="key" x="420" y="318" width="150" height="62" rx="6"/>
+  <text class="tm" x="430" y="337.0">makeIndexFile</text>
+  <text class="s" x="430" y="353.0">生成 m3u8 文本</text>
+  <text class="s" x="430" y="369.0">eof 时加 ENDLIST</text>
+  <rect class="box" x="590" y="318" width="190" height="62" rx="6"/>
+  <text class="tm" x="600" y="337.0">HlsMakerImp</text>
+  <text class="sm" x="600" y="353.0">onWriteHls</text>
+  <text class="s" x="600" y="369.0">写 hls.m3u8 + setIndexFile</text>
+  <rect class="ring" x="800" y="318" width="140" height="62" rx="6"/>
+  <text class="tm" x="810" y="337.0">HlsMediaSource</text>
+  <text class="s" x="810" y="353.0">内存里的 m3u8</text>
+  <text class="s" x="810" y="369.0">首个索引时注册</text>
+  <path class="ln" d="M210,349 L228,349"/>
+  <path class="ln" d="M400,349 L418,349"/>
+  <path class="ln" d="M570,349 L588,349"/>
+  <path class="ln" d="M780,349 L798,349"/>
+  <text class="s" x="420" y="398">fMP4 模式再 makeDashFile 写 dash.mpd</text>
+  <text class="s" x="20" y="428">segDur 是最短时长：到时间后还要等下一个关键帧才切，切片长度通常由编码器 GOP 决定。</text>
+  <text class="s" x="20" y="448">默认 segNum=3、segRetain=5：m3u8 列 3 片，磁盘约留 3 + 5 片；更老的由 onDelSegment 删除。</text>
+</svg>

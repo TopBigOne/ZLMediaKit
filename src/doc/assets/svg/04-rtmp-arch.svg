@@ -1,0 +1,92 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 380" width="960" height="380" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .t    { font-size: 13px; fill: #1f2328; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .life { stroke: #c4ccd4; stroke-width: 1; stroke-dasharray: 4 4; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="380" fill="#ffffff"/>
+  <rect class="lane" x="10" y="10" width="940" height="104" rx="8"/>
+  <text class="h" x="20" y="28">路径 A：RTMP 推进来（推流连接所在的 poller 线程）</text>
+  <rect class="box" x="20" y="40" width="110" height="60" rx="6"/>
+  <text class="tm" x="30" y="66.0">OBS / ffmpeg</text>
+  <text class="s" x="30" y="82.0">RTMP 推流端</text>
+  <rect class="box" x="144" y="40" width="170" height="60" rx="6"/>
+  <text class="tm" x="154" y="58.0">RtmpSession</text>
+  <text class="s" x="154" y="74.0">握手、chunk、命令</text>
+  <text class="sm" x="154" y="90.0">onRtmpChunk</text>
+  <rect class="key" x="328" y="40" width="170" height="60" rx="6"/>
+  <text class="tm" x="338" y="66.0">RtmpMediaSourceImp</text>
+  <text class="sm" x="338" y="82.0">onWrite</text>
+  <rect class="box" x="512" y="40" width="130" height="60" rx="6"/>
+  <text class="tm" x="522" y="66.0">RtmpDemuxer</text>
+  <text class="s" x="522" y="82.0">RTMP 包 → Frame</text>
+  <rect class="key" x="656" y="40" width="180" height="60" rx="6"/>
+  <text class="tm" x="666" y="66.0">MultiMediaSourceMuxer</text>
+  <text class="s" x="666" y="82.0">一进多出</text>
+  <rect class="box" x="850" y="40" width="92" height="60" rx="6"/>
+  <text class="s" x="860" y="66.0">RTSP / HLS</text>
+  <text class="s" x="860" y="82.0">MP4 等输出</text>
+  <path class="ln" d="M130,70 L142,70"/>
+  <path class="ln" d="M314,70 L326,70"/>
+  <path class="ln" d="M498,70 L510,70"/>
+  <path class="ln" d="M642,70 L654,70"/>
+  <path class="ln" d="M836,70 L848,70"/>
+  <rect class="ring" x="328" y="150" width="300" height="56" rx="6"/>
+  <text class="tm" x="338" y="170">RtmpMediaSource · RingBuffer</text>
+  <text class="s" x="338" y="186">+ 最新 metadata + 每种配置帧</text>
+  <text class="s" x="338" y="200">一个元素 = 一组 RtmpPacket</text>
+  <path class="lnb" d="M413,100 L413,148"/>
+  <text class="s" x="20" y="160">路径 A：directProxy=1（默认）时推流端的</text>
+  <text class="s" x="20" y="176">原始 RTMP 包直接写进 RtmpMediaSourceImp 的环；</text>
+  <text class="s" x="20" y="192">路径 B：其他协议推进来的流，由</text>
+  <text class="s" x="20" y="208">RtmpMediaSourceMuxer 把 Frame 打成 RTMP 包。</text>
+  <rect class="box" x="656" y="150" width="186" height="56" rx="6"/>
+  <text class="tm" x="666" y="174.0">RtmpMediaSourceMuxer</text>
+  <text class="s" x="666" y="190.0">Frame → RTMP（RtmpCodec）</text>
+  <path class="ln" d="M746,100 L746,148"/>
+  <text class="s" x="752" y="128">路径 B</text>
+  <path class="lnb" d="M656,178 L630,178"/>
+  <path class="lnb" d="M478,206 L478,222"/>
+  <path d="M110,222 L777,222" stroke="#1a6fd1" stroke-width="1.5" fill="none"/>
+  <rect class="lane" x="10" y="234" width="940" height="96" rx="8"/>
+  <rect class="box" x="20" y="248" width="180" height="64" rx="6"/>
+  <text class="tm" x="30" y="268.0">RtmpSession</text>
+  <text class="s" x="30" y="284.0">RTMP 播放</text>
+  <text class="sm" x="30" y="300.0">onSendMedia → chunk</text>
+  <rect class="box" x="214" y="248" width="190" height="64" rx="6"/>
+  <text class="tm" x="224" y="268.0">HttpSession</text>
+  <text class="s" x="224" y="284.0">HTTP-FLV / WS-FLV</text>
+  <text class="sm" x="224" y="300.0">继承 FlvMuxer</text>
+  <rect class="box" x="418" y="248" width="170" height="64" rx="6"/>
+  <text class="tm" x="428" y="268.0">FlvRecorder</text>
+  <text class="s" x="428" y="284.0">写 .flv 文件</text>
+  <text class="sm" x="428" y="300.0">继承 FlvMuxer</text>
+  <rect class="box" x="602" y="248" width="170" height="64" rx="6"/>
+  <text class="tm" x="612" y="268.0">RtmpPusher</text>
+  <text class="s" x="612" y="284.0">转推到别的服务器</text>
+  <text class="sm" x="612" y="300.0">sendRtmp</text>
+  <path class="lnb" d="M110,222 L110,246"/>
+  <path class="lnb" d="M309,222 L309,246"/>
+  <path class="lnb" d="M503,222 L503,246"/>
+  <path class="lnb" d="M687,222 L687,246"/>
+  <text class="s" x="790" y="274">每个读者 attach 到环上，</text>
+  <text class="s" x="790" y="290">先收到 GOP 缓存再收实时包</text>
+  <text class="s" x="20" y="356">蓝色是媒体数据路径。播放器 attach 之前，RtmpSession / FlvMuxer 会先从源里取出 metadata 和配置帧单独发送。</text>
+</svg>

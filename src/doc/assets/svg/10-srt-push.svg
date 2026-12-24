@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 252" width="960" height="252" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .note { fill: #ffffff; stroke: #d0d7de; stroke-width: 1; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .life { stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 4 4; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .dash { stroke-dasharray: 5 3; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="252" fill="#ffffff"/>
+  <rect class="lane" x="10" y="10" width="940" height="106" rx="8"/>
+  <text class="h" x="20" y="30">鉴权：握手完成时发起，结果异步回到本线程</text>
+  <rect class="key" x="20" y="40" width="220" height="64" rx="6"/>
+  <text class="tm" x="30" y="60">onHandShakeFinished</text>
+  <text class="sm" x="30" y="76">parseStreamid</text>
+  <text class="s" x="30" y="92">m=publish → 推流</text>
+  <rect class="box" x="260" y="40" width="250" height="64" rx="6"/>
+  <text class="tm" x="270" y="60">emitOnPublish</text>
+  <text class="s" x="270" y="76">广播 kBroadcastMediaPublish</text>
+  <text class="s" x="270" y="92">on_publish hook 可以拒绝</text>
+  <rect class="box" x="530" y="40" width="410" height="64" rx="6"/>
+  <text class="tm" x="540" y="60">invoker 回调（切回本线程）</text>
+  <text class="s" x="540" y="76">通过：new MultiMediaSourceMuxer → doCachedFunc</text>
+  <text class="s" x="540" y="92">拒绝：onShutdown(Err_refused)</text>
+  <path class="ln" d="M240,72 L258,72"/>
+  <path class="ln" d="M510,72 L528,72"/>
+  <path class="ln dash" d="M820,104 L820,158"/>
+  <rect class="lane" x="10" y="130" width="940" height="112" rx="8"/>
+  <text class="h" x="20" y="150">数据：TS → Frame → 各协议的源</text>
+  <rect class="box" x="20" y="160" width="180" height="64" rx="6"/>
+  <text class="tm" x="30" y="180">onSRTData</text>
+  <text class="s" x="30" y="196">载荷是若干个</text>
+  <text class="s" x="30" y="212">188 字节 TS 包</text>
+  <rect class="box" x="220" y="160" width="205" height="64" rx="6"/>
+  <text class="tm" x="230" y="180">DecoderImp::input</text>
+  <text class="sm" x="230" y="196">createDecoder(decoder_ts)</text>
+  <text class="s" x="230" y="212">TSDecoder 解复用</text>
+  <rect class="box" x="445" y="160" width="235" height="64" rx="6"/>
+  <text class="tm" x="455" y="180">SrtTransportImp</text>
+  <text class="sm" x="455" y="196">addTrack / inputFrame</text>
+  <text class="s" x="455" y="212">Muxer 未建好时先缓存（≤200）</text>
+  <rect class="key" x="700" y="160" width="240" height="64" rx="6"/>
+  <text class="tm" x="710" y="180">MultiMediaSourceMuxer</text>
+  <text class="s" x="710" y="196">生成 RTSP / RTMP / TS / fMP4 源</text>
+  <text class="s" x="710" y="212">按配置录 HLS / MP4</text>
+  <path class="lnb" d="M200,192 L218,192"/>
+  <path class="lnb" d="M425,192 L443,192"/>
+  <path class="lnb" d="M680,192 L698,192"/>
+</svg>

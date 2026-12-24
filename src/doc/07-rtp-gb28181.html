@@ -1,0 +1,806 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RTP 代理与 GB28181 · zl 源码导读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+
+<h1>RTP 代理与 GB28181</h1>
+<div class="page-meta">对应代码：<code>master@d6ee9d41</code> · 涉及目录：<code>src/Rtp/</code>（另引用 <code>server/WebApi.cpp</code>、<code>server/main.cpp</code>、<code>src/Common/MultiMediaSourceMuxer.cpp</code>、<code>src/Extension/CommonRtp.cpp</code>）</div>
+
+<p class="lead">
+ZLMediaKit（zl）的 <code>src/Rtp/</code> 负责"裸 RTP"进出：GB28181 设备或下级平台把 <b>PS 封装的 RTP</b> 直接打到 zl 的某个 UDP/TCP 端口上，
+这里没有 RTSP 那样的信令，靠端口和 SSRC 区分流；收到的 RTP 先排序、拼帧，再按 payload type 交给 PS / TS 解复用器或直接当 H264/H265/音频解包，
+解出的 <code>Frame</code> 送进 <code>MultiMediaSourceMuxer</code>，之后所有协议都能播。
+反方向，<code>RtpSender</code> 把 zl 里任意一路流重新打成 PS / TS / 裸 RTP，用 UDP 或 TCP 发给上级平台（级联）或设备（语音对讲）。
+整体的"一进多出"框架见 <a href="index.html">总览</a> 和 <a href="01-mediasource.html">01</a>，这里只讲 RTP 这一路怎么接进来、怎么发出去。
+</p>
+
+<h2>这一块负责什么</h2>
+
+<p>先用几句话解释这一篇反复出现的术语：</p>
+<ul>
+  <li><b>RTP</b>：12 字节固定头（版本、payload type、序号 seq、时间戳、SSRC）加负载。zl 这里收的是"裸 RTP"：没有 SDP，接收方只能靠约定好的端口和 PT 猜负载是什么。</li>
+  <li><b>SSRC</b>：RTP 头里的 32 位同步源标识。GB28181 里由上级平台在 SIP INVITE 中分配，设备推流时填进 RTP 头，所以它是"这路流是谁"的唯一线索。</li>
+  <li><b>PS 流</b>（MPEG-2 Program Stream）：GB28181 规定的封装格式。一个 PS 包 = pack header（<code>00 00 01 BA</code>）+ 可选的 system header（<code>00 00 01 BB</code>，一般只在关键帧前出现）+ PSM（节目流映射，声明有哪些音视频流）+ 若干 PES 包。</li>
+  <li><b>ES</b>（Elementary Stream）：没有任何封装的编码数据，比如 H264 的 NALU 序列。"裸 ES 的 RTP"就是按 RFC 6184 之类直接打包的 H264 RTP。</li>
+  <li><b>TS</b>（MPEG-2 Transport Stream）：188 字节定长包的封装，RTP 里常用 PT=33 承载。</li>
+</ul>
+
+<p>zl 这一块提供四类能力：</p>
+<table>
+<tr><th>能力</th><th>入口</th><th>说明</th></tr>
+<tr><td>默认 RTP 端口收流</td><td><code>[rtp_proxy] port=10000</code>（<a class="src" data-path="server/main.cpp" data-line="454"></a>）</td><td>启动时开一个 UDP + TCP 端口，多路流共用，<b>流 id 自动取 SSRC 的十六进制</b>，app 固定为 <code>rtp</code></td></tr>
+<tr><td>按需开收流端口</td><td><code>openRtpServer</code> / <code>openRtpServerMultiplex</code> / <code>connectRtpServer</code></td><td>每次 SIP INVITE 前开一个端口（可随机），可指定流 id、SSRC、TCP 被动/主动</td></tr>
+<tr><td>把流发出去</td><td><code>startSendRtp</code> / <code>startSendRtpPassive</code> / <code>startSendRtpTalk</code></td><td>级联给上级平台、对讲时把音频回给设备；支持 PS / TS / 裸 ES，UDP / TCP，主动 / 被动</td></tr>
+<tr><td>运维</td><td><code>listRtpServer</code>、<code>getRtpInfo</code>、<code>pauseRtpCheck</code> 等</td><td>查询、暂停超时检测、关闭</td></tr>
+</table>
+
+<p>它在整体架构中的位置：对"收"来说，<code>RtpProcess</code> 和 RTSP 推流里的 <code>RtspSession</code>、RTMP 推流里的 <code>RtmpSession</code> 是同一层——都是"生产者"，把协议数据变成 <code>Frame</code> 交给 <code>MultiMediaSourceMuxer</code>，并实现 <code>MediaSourceEvent</code> 回答"这路流从哪来、能不能关"。
+对"发"来说，<code>RtpSender</code> 和 HLS、MP4 录制一样，是挂在 <code>MultiMediaSourceMuxer</code> 后面的一个消费者。</p>
+
+<div class="callout"><div class="title">注意：SIP 信令不在 zl 里</div>
+<p>zl 只负责媒体面。GB28181 的注册、目录、INVITE、BYE 都要由你自己的 SIP 服务（例如 WVP 等国标平台）完成，
+再通过 HTTP API 告诉 zl"开哪个端口、等哪个 SSRC、把哪路流发到哪"。所以排查国标问题时要把"SIP 协商出来的端口/SSRC/传输方式"和"zl 实际收到的包"对起来看。</p></div>
+
+<p>整个模块受编译开关 <span class="tag on">ENABLE_RTPPROXY</span> 控制（默认打开，见 <a href="index.html">总览</a>），关掉后 <code>src/Rtp/</code> 的大部分文件被 <code>#if defined(ENABLE_RTPPROXY)</code> 包住，不参与编译；TS 解复用器 <code>TSDecoder</code> 例外，它受 <code>ENABLE_HLS</code> 控制，因为 HLS 拉流也要用它。相关配置在 config.ini 的 <code>[rtp_proxy]</code> 段，另有 <code>[rtp]</code> 段的 MTU / 最大包长和 <code>[hook]</code> 段的 <code>on_rtp_server_timeout</code>、<code>on_send_rtp_stopped</code>，见文末配置表。</p>
+
+<h2>文件地图</h2>
+<table>
+<tr><th>文件</th><th>主要类</th><th>职责</th></tr>
+<tr><td><a class="src" data-path="src/Rtp/RtpServer.h" data-line="31">RtpServer.h/.cpp</a></td><td><code>RtpServer</code>、<code>RtcpHelper</code>（cpp 内部类）</td><td>开端口：UDP socket 或 <code>UdpServer</code>，可选 <code>TcpServer</code>；单流模式下由 <code>RtcpHelper</code> 持有 <code>RtpProcess</code> 并回 RTCP RR</td></tr>
+<tr><td><a class="src" data-path="src/Rtp/RtpSession.h" data-line="23">RtpSession.h/.cpp</a></td><td><code>RtpSession</code></td><td>一个 UDP 对端或一条 TCP 连接对应一个会话；锁定 SSRC、按需创建 <code>RtpProcess</code>；TCP 下数据错乱时搜索 SSRC 恢复</td></tr>
+<tr><td><a class="src" data-path="src/Rtp/RtpSplitter.h" data-line="19">RtpSplitter.h/.cpp</a></td><td><code>RtpSplitter</code></td><td>RTP over TCP 拆包：2 字节长度头（RFC 4571）、RTSP 风格 4 字节 <code>$</code> 头、海康 EHOME 私有头</td></tr>
+<tr><td><a class="src" data-path="src/Rtp/RtpProcess.h" data-line="23">RtpProcess.h/.cpp</a></td><td><code>RtpProcess</code></td><td>每路流一个：推流鉴权、鉴权前缓存帧、超时检测、创建 <code>MultiMediaSourceMuxer</code>、实现 <code>MediaSourceEvent</code>、RTCP 收包统计、调试导出</td></tr>
+<tr><td><a class="src" data-path="src/Rtp/ProcessInterface.h" data-line="20">ProcessInterface.h</a></td><td><code>ProcessInterface</code></td><td>"输入 RTP"的抽象接口，只有 <code>inputRtp</code> 和 <code>flush</code></td></tr>
+<tr><td><a class="src" data-path="src/Rtp/GB28181Process.h" data-line="25">GB28181Process.h/.cpp</a></td><td><code>GB28181Process</code>、<code>RtpReceiverImp</code></td><td>按 PT 建排序器和 RTP 解码器；PS/TS 负载拼帧后再判断是 PS 还是 TS</td></tr>
+<tr><td><a class="src" data-path="src/Rtp/Decoder.h" data-line="21">Decoder.h/.cpp</a></td><td><code>Decoder</code>、<code>DecoderImp</code></td><td>PS/TS 解复用器的统一外壳：把 libmpeg 的回调翻译成 <code>Track</code> 和 <code>Frame</code></td></tr>
+<tr><td><a class="src" data-path="src/Rtp/PSDecoder.h" data-line="23">PSDecoder.h/.cpp</a></td><td><code>PSDecoder</code></td><td>包装 <code>ps_demuxer_*</code>（3rdpart/media-server 的 libmpeg）</td></tr>
+<tr><td><a class="src" data-path="src/Rtp/TSDecoder.h" data-line="25">TSDecoder.h/.cpp</a></td><td><code>TSSegment</code>、<code>TSDecoder</code></td><td>188 字节对齐切包 + 包装 <code>ts_demuxer_*</code>；HLS / HTTP-TS / SRT 拉流也复用它</td></tr>
+<tr><td><a class="src" data-path="src/Rtp/RtpSender.h" data-line="26">RtpSender.h/.cpp</a></td><td><code>RtpSender</code></td><td>发送端：五种连接方式、可选 RTCP、TCP 背压、对讲时顺带收流</td></tr>
+<tr><td><a class="src" data-path="src/Rtp/RtpCache.h" data-line="22">RtpCache.h/.cpp</a></td><td><code>RtpCache</code>、<code>RtpCachePS</code>、<code>RtpCacheRaw</code></td><td>把编码器吐出的 RTP 包攒成一批再交给 <code>RtpSender</code>（合并写）</td></tr>
+<tr><td><a class="src" data-path="src/Rtp/PSEncoder.h" data-line="23">PSEncoder.h/.cpp</a></td><td><code>PSEncoderImp</code></td><td>继承 <code>MpegMuxer</code>（<code>src/Record/MPEG.cpp</code>）把帧封成 PS/TS，再用 <code>CommonRtpEncoder</code> 切成 RTP</td></tr>
+<tr><td><a class="src" data-path="src/Rtp/RawEncoder.h" data-line="21">RawEncoder.h/.cpp</a></td><td><code>RawEncoderImp</code></td><td>不封装，直接用编码插件的 RTP 打包器发裸 ES（一次只发一路音频或一路视频）</td></tr>
+</table>
+
+<h2>核心类关系</h2>
+
+<p>收流方向。<code>RtpServer</code> 有两种工作方式，决定了 <code>RtpProcess</code> 由谁创建、谁持有：</p>
+
+<figure class="svg-fig">
+  <img src="assets/svg/07-recv-modes.svg" alt="RtpServer::start 按是否指定 stream_id 分成单流和多流两种模式：单流模式由 UDP Socket 和 RtcpHelper 持有唯一的 RtpProcess，TCP 连接共享它；多流模式由 UdpServer 和 TcpServer 为每个对端建 RtpSession，各自创建 RtpProcess；之后都经 GB28181Process、DecoderImp 进入 MultiMediaSourceMuxer">
+  <figcaption>图 1 · 收流的两种模式：左边一个端口一路流，右边一个端口多路流，下游处理相同</figcaption>
+</figure>
+<p>左边是"一个端口一个流"：<code>RtpProcess</code> 在开端口时就建好，由 <code>RtcpHelper</code> 持有，TCP 连接进来也复用它；右边是"一个端口多路流"：每个对端各起一个 <code>RtpSession</code>，收到第一个包才建 <code>RtpProcess</code>。</p>
+
+<p>发送方向的成员结构（数据怎么流见主流程三的图 3）：</p>
+<pre class="diagram">
+   MultiMediaSourceMuxer::_ring  (RingBuffer of Frame, keeps gop_cache GOPs)
+          |  RingReader (one per sender)
+          v
+   RtpSender : MediaSinkInterface
+     |-- _interface : RtpCachePS  = RtpCache + PSEncoderImp(MpegMuxer -> CommonRtpEncoder)   [PS / TS]
+     |              | RtpCacheRaw = RtpCache + RawEncoderImp(codec RtpEncoder)             [ES]
+     |       RtpCache : PacketCache --onFlush--> RtpSender::onFlushRtpList
+     |-- _socket_rtp  : UDP / TCP client / TCP accepted / borrowed from RtpProcess (talk)
+     |-- _socket_rtcp : optional, udp only (rtp port + 1)
+     `-- _rtp_session : optional RtpSession on same socket (recv_stream_id, two-way talk)
+</pre>
+
+<h2>主流程一：openRtpServer 收一路 PS 流</h2>
+
+<p>这是国标点播最常见的用法：平台收到用户"看某个摄像头"的请求，先调 <code>openRtpServer</code> 拿到端口，再在 INVITE 的 SDP 里把端口和 SSRC 告诉设备，设备往这个端口推 PS over RTP。</p>
+
+<figure class="svg-fig">
+  <img src="assets/svg/07-recv-flow.svg" alt="上方是控制面：SIP 平台、openRtpServer、RtpServer::start、INVITE 交换端口和 SSRC；下方是数据面：设备推来的 PS over RTP 经 Socket、RtcpHelper、RtpProcess、GB28181Process、CommonRtpDecoder、onRtpDecode、DecoderImp 与 PSDecoder，再回到 RtpProcess，鉴权后进入 MultiMediaSourceMuxer 并注册各协议 MediaSource">
+  <figcaption>图 2 · openRtpServer 收一路 PS 流：控制面先开端口，数据面按蛇形顺序一路解到 MultiMediaSourceMuxer</figcaption>
+</figure>
+
+<ol class="steps">
+  <li><b>API 入口</b>：<a class="src" data-path="server/WebApi.cpp" data-line="1491">/index/api/openRtpServer</a> 必填 <code>port</code>（0 表示随机）和 <code>stream_id</code>，app 默认 <code>rtp</code>，vhost 默认 <code>__defaultVhost__</code>。
+  然后调用同文件的 <a class="src" data-path="server/WebApi.cpp" data-line="541">openRtpServer()</a>，以 <code>vhost/app/stream</code> 为 key 放进全局表 <code>s_rtp_server</code>：
+<div class="code-title"><a class="src" data-path="server/WebApi.cpp" data-line="541">WebApi.cpp:541</a> 一个 key 只能开一个 RtpServer</div>
+<pre><code>uint16_t openRtpServer(uint16_t local_port, const mediakit::MediaTuple &amp;tuple, int tcp_mode, const string &amp;local_ip, bool re_use_port, uint32_t ssrc, int only_track, bool multiplex) {
+    auto key = tuple.shortUrl();
+    if (s_rtp_server.find(key)) {
+        <span class="c">// 为了防止RtpProcess所有权限混乱的问题，不允许重复添加相同的key</span>
+        return 0;
+    }
+
+    auto server = s_rtp_server.makeWithAction(key, [&amp;](RtpServer::Ptr server) {
+        server-&gt;start(local_port, local_ip.c_str(), tuple, (RtpServer::TcpMode)tcp_mode, re_use_port, ssrc, only_track, multiplex);
+    });
+<span class="hl">    server-&gt;setOnDetach([key](const SockException &amp;ex) {</span>
+        <span class="c">// 设置rtp超时移除事件</span>
+        s_rtp_server.erase(key);
+    });
+
+    <span class="c">// 回复json</span>
+    return server-&gt;getPort();
+}</code></pre>
+  返回 0 时 API 抛出 <code>This stream already exists</code>。注意 <code>setOnDetach</code>：流超时或断开时，<code>RtpServer</code> 会被从表里删掉，端口随之关闭——这就是"超时后需要重新 openRtpServer"的原因。</li>
+
+  <li><b>开端口</b>：<a class="src" data-path="src/Rtp/RtpServer.cpp" data-line="137">RtpServer::start</a> 先建一对 UDP socket（RTP + RTCP）。<code>port=0</code> 时调用 <code>makeSockPair</code> 从 <code>[rtp_proxy] port_range</code> 里取一对相邻端口（RTP 用偶数）；指定端口时 RTCP 固定用 <code>port+1</code>，任一个绑定失败都会抛异常。
+  然后设置 UDP 接收缓冲（<code>udp_recv_socket_buffer</code>，默认 4 MB），再按是否指定了流 id 分叉：
+<div class="code-title"><a class="src" data-path="src/Rtp/RtpServer.cpp" data-line="170">RtpServer.cpp:170</a> 单流模式与多流模式的分叉</div>
+<pre><code>    if (!tuple.stream.empty() &amp;&amp; !multiplex) {
+        <span class="c">// 指定了流id，那么一个端口一个流(不管是否包含多个ssrc的多个流，绑定rtp源后，会筛选掉ip端口不匹配的流)</span>
+        helper = std::make_shared&lt;RtcpHelper&gt;(std::move(rtcp_socket), tuple);
+        helper-&gt;startRtcp();
+        helper-&gt;setRtpServerInfo(local_port, tcp_mode, re_use_port, ssrc, only_track);
+        bool bind_peer_addr = false;
+        auto ssrc_ptr = std::make_shared&lt;uint32_t&gt;(ssrc);
+        _ssrc = ssrc_ptr;
+        rtp_socket-&gt;setOnRead([rtp_socket, helper, ssrc_ptr, bind_peer_addr](const Buffer::Ptr &amp;buf, struct sockaddr *addr, int addr_len) mutable {
+            RtpHeader *header = (RtpHeader *)buf-&gt;data();
+            auto rtp_ssrc = ntohl(header-&gt;ssrc);
+            auto ssrc = *ssrc_ptr;
+<span class="hl">            if (ssrc &amp;&amp; rtp_ssrc != ssrc) {</span>
+                WarnL &lt;&lt; "ssrc mismatched, rtp dropped: " &lt;&lt; rtp_ssrc &lt;&lt; " != " &lt;&lt; ssrc;
+            } else {
+                if (!bind_peer_addr) {
+                    <span class="c">// 绑定对方ip+端口，防止多个设备或一个设备多次推流从而日志报ssrc不匹配问题</span>
+                    bind_peer_addr = true;
+<span class="hl">                    rtp_socket-&gt;bindPeerAddr(addr, addr_len);</span>
+                }
+                helper-&gt;onRecvRtp(rtp_socket, buf, addr);
+            }
+        });
+    } else {
+        <span class="c">// 单端口多线程接收多个流，根据ssrc区分流</span>
+        udp_server = std::make_shared&lt;UdpServer&gt;();
+        (*udp_server)[RtpSession::kOnlyTrack] = only_track;
+        (*udp_server)[RtpSession::kUdpRecvBuffer] = udpRecvSocketBuffer;
+        (*udp_server)[RtpSession::kVhost] = tuple.vhost;
+        (*udp_server)[RtpSession::kApp] = tuple.app;
+        udp_server-&gt;start&lt;RtpSession&gt;(local_port, local_ip);
+        rtp_socket = nullptr;
+    }</code></pre>
+  两个过滤条件要记住：① 指定了 <code>ssrc</code>（非 0）时，SSRC 不等的包直接丢；② 第一个合法包到达后 <code>bindPeerAddr</code> 把 UDP socket "connect" 到这个对端，之后内核只把这个 ip:port 发来的包交上来，别的来源（包括同一设备换了源端口）全部收不到。</li>
+
+  <li><b>RtcpHelper 建 RtpProcess</b>：单流模式下 <code>RtpProcess</code> 在开端口时就创建好了。<code>setRtpServerInfo</code> 同时把"超时"翻译成广播事件：
+<div class="code-title"><a class="src" data-path="src/Rtp/RtpServer.cpp" data-line="38">RtpServer.cpp:38</a> RtcpHelper::setRtpServerInfo</div>
+<pre><code>    void setRtpServerInfo(uint16_t local_port, RtpServer::TcpMode mode, bool re_use_port, uint32_t ssrc, int only_track) {
+        _ssrc = ssrc;
+        _process = RtpProcess::createProcess(_tuple);
+        _process-&gt;setOnlyTrack((RtpProcess::OnlyTrack)only_track);
+
+        _timeout_cb = [=]() mutable {
+            NOTICE_EMIT(BroadcastRtpServerTimeoutArgs, Broadcast::kBroadcastRtpServerTimeout, local_port, _tuple, (int)mode, re_use_port, ssrc);
+        };
+
+        weak_ptr&lt;RtcpHelper&gt; weak_self = shared_from_this();
+        _process-&gt;setOnDetach([weak_self](const SockException &amp;ex) {
+            if (auto strong_self = weak_self.lock()) {
+                if (strong_self-&gt;_on_detach) {
+<span class="hl">                    strong_self-&gt;_on_detach(ex);       <span class="c">// 即 WebApi 里的 s_rtp_server.erase(key)</span></span>
+                }
+                if (ex.getErrCode() == Err_timeout) {
+<span class="hl">                    strong_self-&gt;_timeout_cb();       <span class="c">// 只有超时才触发 on_rtp_server_timeout</span></span>
+                }
+            }
+        });
+    }</code></pre>
+  每收到一个 RTP 包，<a class="src" data-path="src/Rtp/RtpServer.cpp" data-line="64">RtcpHelper::onRecvRtp</a> 把它交给 <code>_process-&gt;inputRtp(true, ...)</code>；<code>inputRtp</code> 抛异常（例如鉴权被拒）时直接 <code>onDetach(Err_shutdown)</code> 关流。</li>
+
+  <li><b>RtpProcess 收包</b>：<a class="src" data-path="src/Rtp/RtpProcess.cpp" data-line="102">RtpProcess::inputRtp</a> 第一次被调用时记录 socket 和对端地址并触发推流鉴权；随后做统计、可选导出，最后交给 <code>GB28181Process</code>：
+<div class="code-title"><a class="src" data-path="src/Rtp/RtpProcess.cpp" data-line="102">RtpProcess.cpp:102</a> RtpProcess::inputRtp</div>
+<pre><code>bool RtpProcess::inputRtp(bool is_udp, const Socket::Ptr &amp;sock, const char *data, size_t len, const struct sockaddr *addr, uint64_t *dts_out) {
+    if (!isRtp(data, len)) {
+        WarnP(this) &lt;&lt; "Not rtp packet";
+        return false;
+    }
+    if (!_auth_err.empty()) {
+<span class="hl">        throw toolkit::SockException(toolkit::Err_other, _auth_err);   <span class="c">// 鉴权被拒后，下一个包就让上层关流</span></span>
+    }
+    auto header = (RtpHeader *) data;
+    if (_sock != sock) {
+        <span class="c">// 第一次运行本函数</span>
+        bool first = !_sock;
+        _sock = sock;
+        _addr.reset(new sockaddr_storage(*((sockaddr_storage *)addr)));
+        if (first) {
+<span class="hl">            emitOnPublish(ntohl(header-&gt;ssrc));</span>
+            _cache_ticker.resetTime();
+        }
+    }
+
+    _total_bytes += len;
+    if (_save_file_rtp) {
+        uint16_t size = (uint16_t)len;
+        size = htons(size);
+        fwrite((uint8_t *) &amp;size, 2, 1, _save_file_rtp.get());
+        fwrite((uint8_t *) data, len, 1, _save_file_rtp.get());
+    }
+    if (!_process) {
+        _media_info.protocol = is_udp ? "udp" : "tcp";
+        _process = std::make_shared&lt;GB28181Process&gt;(_media_info, this);
+    }
+
+    onRtp(ntohs(header-&gt;seq), ntohl(header-&gt;stamp), 0<span class="c">/*不发送sr,所以可以设置为0*/</span> , 90000<span class="c">/*ps/ts流时间戳按照90K采样率*/</span>, len);
+
+    GET_CONFIG(string, dump_dir, RtpProxy::kDumpDir);
+<span class="hl">    if (_muxer &amp;&amp; !_muxer-&gt;isEnabled() &amp;&amp; !dts_out &amp;&amp; dump_dir.empty()) {</span>
+        <span class="c">// 无人访问、且不取时间戳、不导出调试文件时，我们可以直接丢弃数据</span>
+        _last_frame_time.resetTime();
+        return false;
+    }
+
+    bool ret = _process ? _process-&gt;inputRtp(is_udp, data, len) : false;
+    if (dts_out) {
+        *dts_out = _dts;
+    }
+    return ret;
+}</code></pre>
+  <code>onRtp(...)</code> 来自基类 <code>RtcpContextForRecv</code>，用 seq 统计丢包，供 RTCP RR 和 <code>getMediaInfo</code> 里的丢包率使用。高亮的那段是一个省 CPU 的优化，后面<a href="#无人观看时连解码都省掉">单独讲</a>。</li>
+
+  <li><b>按 PT 分发</b>：<a class="src" data-path="src/Rtp/GB28181Process.cpp" data-line="71">GB28181Process::inputRtp</a> 第一次见到某个 PT 时，为它建一个排序器 <code>RtpReceiverImp</code> 和一个 RTP 解码器（规则见<a href="#payload-type-决定怎么解">后文</a>）。PS 的 PT 默认 96，走 <code>CommonRtpDecoder</code>。排序器按 seq 重排后回调 <a class="src" data-path="src/Rtp/GB28181Process.cpp" data-line="61">onRtpSorted</a>，交给对应 PT 的解码器。</li>
+
+  <li><b>拼出完整 PS 包</b>：<code>CommonRtpDecoder</code> 不认识 PS，只会把<b>时间戳相同</b>的连续 RTP 负载拼在一起，时间戳一变就把上一段作为一个 <code>Frame</code>（codec 为 <code>CodecInvalid</code>）输出，见<a href="#ps-是按-rtp-时间戳拼出来的">后文</a>。</li>
+
+  <li><b>判断 PS 还是 TS，建解复用器</b>：<a class="src" data-path="src/Rtp/GB28181Process.cpp" data-line="168">GB28181Process::onRtpDecode</a> 收到第一段数据时猜格式，然后一直用这个解复用器：
+<div class="code-title"><a class="src" data-path="src/Rtp/GB28181Process.cpp" data-line="187">GB28181Process.cpp:187</a> 第一段负载决定是 PS 还是 TS</div>
+<pre><code>    if (!_decoder) {
+        <span class="c">// 创建解码器</span>
+        if (checkTS((uint8_t *)frame-&gt;data(), frame-&gt;size())) {
+            <span class="c">// 猜测是ts负载</span>
+            InfoL &lt;&lt; _media_info.stream &lt;&lt; " judged to be TS";
+            _decoder = DecoderImp::createDecoder(DecoderImp::decoder_ts, _interface);
+        } else {
+            <span class="c">// 猜测是ps负载</span>
+            InfoL &lt;&lt; _media_info.stream &lt;&lt; " judged to be PS";
+            _decoder = DecoderImp::createDecoder(DecoderImp::decoder_ps, _interface);
+        }
+    }
+
+    if (_decoder) {
+        _decoder-&gt;input(reinterpret_cast&lt;const uint8_t *&gt;(frame-&gt;data()), frame-&gt;size());
+    }</code></pre>
+  <code>checkTS</code>（<a class="src" data-path="src/Rtp/GB28181Process.cpp" data-line="28"></a>）的判断很朴素：长度是 188 的整数倍且首字节是 <code>0x47</code>。<code>_interface</code> 就是 <code>RtpProcess</code> 自己（它实现了 <code>MediaSinkInterface</code>），所以解出的 <code>Track</code> / <code>Frame</code> 会回到 <code>RtpProcess::addTrack</code> / <code>inputFrame</code>。</li>
+
+  <li><b>PS 解复用</b>：<code>PSDecoder</code> 调 libmpeg 的 <code>ps_demuxer_input</code>，PSM 里每声明一路流回调一次 <code>onStream</code>，每解出一个 PES 回调一次 <code>onDecode</code>；<code>DecoderImp</code> 把它们翻译成 <code>Track</code> 和 <code>Frame</code>（时间戳从 90 kHz 换算到毫秒），见<a href="#decoderimp把-libmpeg-的回调翻译成-track-和-frame">后文</a>。</li>
+
+  <li><b>进入 Muxer</b>：鉴权通过前，<code>RtpProcess</code> 把 <code>addTrack</code> / <code>inputFrame</code> 包成闭包存进 <code>_cached_func</code>；鉴权回调里创建 <code>MultiMediaSourceMuxer</code> 并回放这些闭包。之后的事（就绪等待、注册 rtsp/rtmp/ts/fmp4/hls 各个 MediaSource）就是 <a href="01-mediasource.html">01</a> 讲的通用流程。日志里能看到一串 <code>媒体注册:rtsp://__defaultVhost__/rtp/&lt;stream_id&gt;</code>。</li>
+</ol>
+
+<h2>主流程二：默认 10000 端口收多路流</h2>
+
+<p>MediaServer 启动时就开了一个 RTP 端口（<a class="src" data-path="server/main.cpp" data-line="108">main.cpp:108</a> 定义 <code>rtp_proxy.port</code>，默认 10000），调用方式是 <code>rtpServer-&gt;start(rtpPort, listen_ip.c_str())</code>，其他参数全用默认值：tuple 的 stream 为空、<code>TcpMode</code> 为 <code>PASSIVE</code>。于是它走"多流"分支：<b>UDP 和 TCP 同时监听这个端口</b>，不需要调任何 API，设备直接推就行。</p>
+
+<ol class="steps">
+  <li><b>按对端分会话</b>：ZLToolKit 的 <code>UdpServer</code> 以对端 ip:port 为 key，为每个新对端创建一个 <code>RtpSession</code>（以及一个绑定到该对端的新 socket，可能分到不同的 poller 线程——注释里的"单端口多线程"指的就是这个）。TCP 则是一条连接一个 <code>RtpSession</code>。
+  会话构造时 <a class="src" data-path="src/Rtp/RtpSession.cpp" data-line="35">setParams</a> 从服务器参数里取 vhost / app / stream_id / ssrc / only_track。</li>
+  <li><b>锁定 SSRC 并命名</b>：<a class="src" data-path="src/Rtp/RtpSession.cpp" data-line="85">RtpSession::onRtpPacket</a> 用第一个包的 SSRC 作为本会话的 SSRC，流 id 为空时取 <code>printSSRC</code>（<a class="src" data-path="src/Rtsp/Rtsp.cpp" data-line="531"></a>，8 位大写十六进制）：
+<div class="code-title"><a class="src" data-path="src/Rtp/RtpSession.cpp" data-line="112">RtpSession.cpp:112</a> 首包决定 SSRC 和流 id，按需创建 RtpProcess</div>
+<pre><code>    <span class="c">// 未设置ssrc时，尝试获取ssrc</span>
+    if (!_ssrc &amp;&amp; !getSSRC(data, len, _ssrc)) {
+        return;
+    }
+
+    <span class="c">// 未指定流id就使用ssrc为流id</span>
+    if (_tuple.stream.empty()) {
+<span class="hl">        _tuple.stream = printSSRC(_ssrc);</span>
+    }
+
+    if (!_process) {
+        _process = RtpProcess::createProcess(_tuple);
+        _process-&gt;setOnlyTrack((RtpProcess::OnlyTrack)_only_track);
+        weak_ptr&lt;RtpSession&gt;  weak_self = static_pointer_cast&lt;RtpSession&gt;(shared_from_this());
+        _process-&gt;setOnDetach([weak_self](const SockException &amp;ex) {
+            if (auto strong_self = weak_self.lock()) {
+<span class="hl">                strong_self-&gt;safeShutdown(ex);   <span class="c">// 流超时 → 关闭会话 → 会话持有的 RtpProcess 随之析构</span></span>
+            }
+        });
+    }
+    try {
+        uint32_t rtp_ssrc = 0;
+        getSSRC(data, len, rtp_ssrc);
+        if (rtp_ssrc != _ssrc) {
+            WarnP(this) &lt;&lt; "ssrc mismatched, rtp dropped: " &lt;&lt; rtp_ssrc &lt;&lt; " != " &lt;&lt; _ssrc;
+            return;
+        }
+        _process-&gt;inputRtp(false, getSock(), data, len, (struct sockaddr *)&amp;_addr);
+    } catch (RtpTrack::BadRtpException &amp;ex) {
+        <span class="c">// ... TCP 下进入"搜索 SSRC"模式，UDP 下继续抛出</span></code></pre>
+  例如 SSRC 为十进制 200000001（<code>0x0BEBC201</code>）的流，播放地址就是 <code>rtsp://板子/rtp/0BEBC201</code>。</li>
+  <li><b>之后与主流程一相同</b>：<code>RtpProcess</code> → <code>GB28181Process</code> → 解复用 → Muxer。</li>
+</ol>
+
+<div class="callout warn"><div class="title">"按 SSRC 分流"的准确含义</div>
+<p>真正把多路流分开的是 <b>UdpServer 按对端 ip:port 分会话</b>；每个会话只认第一个 SSRC，其余 SSRC 的包被丢弃并打印 <code>ssrc mismatched</code>。
+所以同一个 ip:port 用两个 SSRC 发两路流，在这个端口上只会出来一路；而两个不同的设备碰巧用了同一个 SSRC，会生成同名的两个 <code>RtpProcess</code>，第二个注册 MediaSource 时会冲突。国标平台分配 SSRC 时要保证唯一。</p></div>
+
+<p><code>openRtpServerMultiplex</code>（<a class="src" data-path="server/WebApi.cpp" data-line="1531"></a>）也走这个分支（<code>multiplex=true</code>，<code>re_use_port</code> 固定为 true，<code>ssrc</code> 固定为 0）。差别在于 TCP：<code>RtpServer::start</code> 给 <code>TcpServer</code> 设置了 <code>kStreamID = tuple.stream</code>（<a class="src" data-path="src/Rtp/RtpServer.cpp" data-line="215"></a>），而 <code>UdpServer</code> 没设。所以复用端口时 <b>UDP 进来的流以 SSRC 命名，TCP 进来的流以 API 传入的 stream_id 命名</b>。多流模式下 <code>RtpServer</code> 没有 <code>RtcpHelper</code>，<code>setOnDetach</code> 是空操作，端口不会因为某路流超时被自动关闭，需要 <code>closeRtpServer</code>；也不会发 RTCP RR。</p>
+
+<h2>主流程三：startSendRtp 级联发送</h2>
+
+<p>上级平台向 zl 所在的下级平台点播时，下级平台调用 <code>startSendRtp</code>，让 zl 把某路已有的流按国标格式发出去。zl 自己收、自己发也可以，正好用来自测（见文末"动手验证"）。</p>
+
+<figure class="svg-fig">
+  <img src="assets/svg/07-send.svg" alt="startSendRtp 经 MultiMediaSourceMuxer::startSendRtp 建立 _ring，RtpSender::startSend 选编码器并按 con_type 建连接，连接成功后在 _ring 上 attach 读取器；源的每帧写进 _ring，由 RtpSender 编成 PS、TS 或裸 ES 的 RTP，经 RtpCache 攒批后写 socket；下方列出五种连接方式">
+  <figcaption>图 3 · startSendRtp：从源的 _ring 读帧，编成 RTP 后按五种连接方式之一发出去</figcaption>
+</figure>
+
+<ol class="steps">
+  <li><b>API 解析参数</b>：<a class="src" data-path="server/WebApi.cpp" data-line="1658">start_send_rtp</a> 用 <code>MediaSource::find(vhost, app, stream)</code> 找源（不限 schema），把参数填进 <code>MediaSourceEvent::SendRtpArgs</code>（<a class="src" data-path="src/Common/MediaSource.h" data-line="104"></a>）。<code>type</code> 默认 1（PS），0 为 ES，2 为 TS；<code>is_udp</code> 决定 UDP 还是 TCP；从 <code>startSendRtpPassive</code> 进来的是被动模式。然后切到源的线程调用 <code>src-&gt;startSendRtp</code>，最终落到 <code>MultiMediaSourceMuxer::startSendRtp</code>。</li>
+
+  <li><b>准备 GOP 缓存</b>：<a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="583">MultiMediaSourceMuxer::startSendRtp</a> 先调 <a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="797">createGopCacheIfNeed</a>，懒创建一个装 <code>Frame</code> 的 <code>RingBuffer</code>（<code>_ring</code>），GOP 缓存个数取 <code>[rtp_proxy] gop_cache</code>，至少 1。从此 <a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="910">onTrackFrame_l</a> 每一帧都会写一份进 <code>_ring</code>。</li>
+
+  <li><b>建立连接</b>：新建 <code>RtpSender</code>，调用 <a class="src" data-path="src/Rtp/RtpSender.cpp" data-line="38">RtpSender::startSend</a>。它先按数据类型选编码器（<a class="src" data-path="src/Rtp/RtpSender.cpp" data-line="45"></a>）：<code>kRtpPS</code> 和 <code>kRtpTS</code> 都用 <code>RtpCachePS</code>（最后一个参数 true / false 区分 PS 和 TS），<code>kRtpES</code> 用 <code>RtpCacheRaw</code>，其他值直接 <code>CHECK</code> 失败。
+  然后按 <code>con_type</code> 走五个分支之一（详见<a href="#五种连接方式">后文</a>）。<code>ssrc</code> 是十进制字符串，经 <code>stoll</code> 转成数值，所以 API 里要传十进制。</li>
+
+  <li><b>挂读取器</b>：连接成功的回调里，把源的所有 Track 加给 <code>RtpSender</code>，再在 <code>_ring</code> 上 attach 一个读取器，读到的每一帧都喂给 <code>RtpSender::inputFrame</code>：
+<div class="code-title"><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="608">MultiMediaSourceMuxer.cpp:608</a> 连接成功后开始取帧</div>
+<pre><code>    rtp_sender-&gt;startSend(*this, args, [ssrc,ssrc_multi_send, weak_self, rtp_sender, cb, tracks, ring, poller](uint16_t local_port, const SockException &amp;ex) mutable {
+        cb(local_port, ex);
+        auto strong_self = weak_self.lock();
+        if (!strong_self || ex) {
+            return;
+        }
+
+        for (auto &amp;track : tracks) {
+            rtp_sender-&gt;addTrack(track);
+        }
+        rtp_sender-&gt;addTrackCompleted();
+
+<span class="hl">        auto reader = ring-&gt;attach(poller);</span>
+        reader-&gt;setReadCB([rtp_sender](const Frame::Ptr &amp;frame) {
+            rtp_sender-&gt;inputFrame(frame);
+        });
+
+        <span class="c">// 可能归属线程发生变更</span>
+        strong_self-&gt;getOwnerPoller(MediaSource::NullMediaSource())-&gt;async([=]() {
+            if (!ssrc_multi_send) {
+<span class="hl">                strong_self-&gt;_rtp_sender.erase(ssrc);</span>
+            }
+            std::weak_ptr&lt;RtpSender&gt; sender = rtp_sender;
+            strong_self-&gt;_rtp_sender.emplace(ssrc, make_tuple(reader, sender));
+        });
+    });</code></pre>
+  注意所有权：<code>_rtp_sender</code> 里存的是 <code>reader</code>（强引用）和 <code>RtpSender</code>（弱引用），而 <code>reader</code> 的回调捕获了 <code>rtp_sender</code> 的强引用。所以<b>删掉 reader 就等于停止发送</b>，<code>stopSendRtp</code> 正是这么做的（<a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="640"></a>）。
+  <code>ssrc_multi_send</code> 默认 false：同一路源上用相同 SSRC 再调一次 <code>startSendRtp</code>，会先把旧的发送删掉。因为 attach 时会先拿到 GOP 缓存，对端能立刻从关键帧开始解码。</li>
+
+  <li><b>编码与发送</b>：PS/TS 走 <code>PSEncoderImp</code>（<a class="src" data-path="src/Rtp/PSEncoder.cpp" data-line="22"></a>）：它继承 <code>MpegMuxer</code>，用 libmpeg 的 <code>mpeg_muxer_create</code>（<a class="src" data-path="src/Record/MPEG.cpp" data-line="131"></a>）把帧封成 PS 或 TS，每封好一段就在 <a class="src" data-path="src/Rtp/PSEncoder.cpp" data-line="45">onWrite</a> 里交给 <code>CommonRtpEncoder</code> 按 MTU 切片。
+  切出的 RTP 进 <code>RtpCache</code>（<code>PacketCache</code>，按时间戳和关键帧把包攒成一组），一组满了回调 <a class="src" data-path="src/Rtp/RtpSender.cpp" data-line="412">RtpSender::onFlushRtpList</a>，切到 socket 所在线程一次性发出。</li>
+
+  <li><b>停止</b>：连接断开、等待对方连接超时、RTCP RR 超时都会走 <a class="src" data-path="src/Rtp/RtpSender.cpp" data-line="401">RtpSender::onClose</a>，回到 Muxer 的 <code>setOnClose</code> 回调，从 <code>_rtp_sender</code> 删除并广播 <code>kBroadcastSendRtpStopped</code>（<a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="603"></a>），WebHook 转成 <code>on_send_rtp_stopped</code>。主动调用 <code>stopSendRtp</code> 不触发这个事件。</li>
+</ol>
+
+<h2>关键实现细节</h2>
+
+<h3>一个端口一个流 vs 一个端口多路流</h3>
+<p>两种模式的差别不只是"流 id 从哪来"，生命周期也完全不同：</p>
+<table>
+<tr><th></th><th>单流模式</th><th>多流模式</th></tr>
+<tr><td>触发条件</td><td><code>openRtpServer</code>（stream_id 必填）</td><td>默认 10000 端口；<code>openRtpServerMultiplex</code></td></tr>
+<tr><td>UDP 收包</td><td>一个 <code>Socket</code>，首包后 <code>bindPeerAddr</code> 锁定来源</td><td><code>UdpServer</code>，每个对端一个 <code>RtpSession</code></td></tr>
+<tr><td><code>RtpProcess</code> 谁建、谁持有</td><td>开端口时由 <code>RtcpHelper</code> 创建并持有；TCP 连接通过 <code>setRtpProcess</code> 共享它</td><td>每个 <code>RtpSession</code> 收到首包时创建并持有</td></tr>
+<tr><td>SSRC 过滤</td><td>API 的 <code>ssrc</code> 参数；可用 <code>updateRtpServerSSRC</code> 改</td><td>锁定首包 SSRC</td></tr>
+<tr><td>流结束后</td><td><code>RtpServer</code> 从 <code>s_rtp_server</code> 删除，端口关闭；超时时额外广播 <code>on_rtp_server_timeout</code></td><td>只关闭那个会话，端口继续监听</td></tr>
+<tr><td>RTCP</td><td>有：RTP 端口 +1，每 5 秒最多回一次 RR</td><td>无</td></tr>
+</table>
+<p>单流模式下 TCP 被动连接共享同一个 <code>RtpProcess</code>，所以 <code>TcpServer</code> 被构造成单线程（传入 <code>poller</code>，<a class="src" data-path="src/Rtp/RtpServer.cpp" data-line="212"></a>），保证这个对象只在一个线程里被访问。共享还带来一个后果：<a class="src" data-path="src/Rtp/RtpSession.cpp" data-line="67">RtpSession::onError</a> 里 <code>_emit_detach</code> 为真，<b>TCP 连接一断就调用 <code>_process-&gt;onDetach</code>，整个 RtpServer 立刻被删</b>，不用等 15 秒超时。</p>
+
+<h3>TCP 被动与 TCP 主动</h3>
+<p><code>tcp_mode</code> 的取值来自 <code>RtpServer::TcpMode</code>（<a class="src" data-path="src/Rtp/RtpServer.h" data-line="35"></a>）：<code>0=NONE</code> 只收 UDP，<code>1=PASSIVE</code> 同时在同一端口号上监听 TCP，<code>2=ACTIVE</code> 由 zl 去连设备。
+老参数 <code>enable_tcp=1</code> 等价于 <code>tcp_mode=1</code>。</p>
+<p>主动模式要求先 <code>openRtpServer(tcp_mode=2)</code>，拿到 SIP 应答里设备的地址后再调 <code>connectRtpServer</code>（<a class="src" data-path="server/WebApi.cpp" data-line="1570"></a>）。<a class="src" data-path="src/Rtp/RtpServer.cpp" data-line="255">RtpServer::connectToServer</a> 用的是同一个 <code>_rtp_socket</code> 对象，本地端口也沿用 RTP 端口：</p>
+<div class="code-title"><a class="src" data-path="src/Rtp/RtpServer.cpp" data-line="261">RtpServer.cpp:261</a> 主动连接，本地端口 = RTP 端口</div>
+<pre><code>    _rtp_socket-&gt;connect(url, port, [url, port, cb, weak_self](const SockException &amp;err) {
+        <span class="c">// ... 成功时调用 onConnect()：在这条 TCP 连接上创建 RtpSession 并 setRtpProcess</span>
+        cb(err);
+    },
+    5.0F, "::", _rtp_socket-&gt;get_local_port());</code></pre>
+<p>ZLToolKit 的 <code>Socket::connect</code> 第一步就是 <code>closeSock()</code>（<a class="src" data-path="3rdpart/ZLToolKit/src/Network/Socket.cpp" data-line="163"></a>），所以发起主动连接后，这个端口上原来的 UDP 接收就没有了。主动模式只支持单流（必须有 stream_id，否则 <code>start</code> 直接抛异常，<a class="src" data-path="src/Rtp/RtpServer.cpp" data-line="223"></a>），连接超时固定 5 秒。</p>
+
+<h3>RTP over TCP 的拆包与上下文恢复</h3>
+<p>TCP 是字节流，需要长度头。<code>RtpSplitter</code> 继承 <code>HttpRequestSplitter</code>（zl 里通用的"找包尾"框架，HTTP、RTSP 都用它），在 <code>onSearchPacketTail</code> 里兼容三种格式：</p>
+<div class="code-title"><a class="src" data-path="src/Rtp/RtpSplitter.cpp" data-line="45">RtpSplitter.cpp:45</a> 三种长度头</div>
+<pre><code>const char *RtpSplitter::onSearchPacketTail(const char *data, size_t len) {
+    if (len &lt; 4) {
+        <span class="c">// 数据不够</span>
+        return nullptr;
+    }
+
+    if (_check_ehome_count) {
+        if (isEhome(data, len)) {
+            <span class="c">// ... 海康 EHOME：跳过 256 字节私有头，之后是 rtsp 样式的 rtp</span>
+        }
+        _check_ehome_count--;
+    }
+
+    if ( _is_rtsp_interleaved ) {
+        if (data[0] == '$') {
+            <span class="c">// 可能是4个字节的rtp头</span>
+            _offset = 4;
+            return onSearchPacketTail_l(data + 2, len - 2);
+        }
+        _is_rtsp_interleaved = false;
+    }
+
+    <span class="c">// 两个字节的rtp头</span>
+    _offset = 2;
+    return onSearchPacketTail_l(data, len);
+}</code></pre>
+<p>格式只在开头几个包里判定：EHOME 检查 3 次，<code>$</code> 头只要有一次不是 <code>$</code> 就永久关闭。GB28181 标准的 TCP 传输是 RFC 4571 的 2 字节大端长度，走最后一个分支。</p>
+<p>长度头一旦错位（发送端缓冲溢出覆盖了数据是常见原因），后面每个"包"都是错的。<code>RtpSession</code> 重写了 <code>onSearchPacketTail</code>（<a class="src" data-path="src/Rtp/RtpSession.cpp" data-line="188"></a>）来自救：
+在 <code>onRtpPacket</code> 里发现 TCP 包长超过 <code>[rtp] rtpMaxSize</code>（默认 10，单位 KB，<a class="src" data-path="src/Rtp/RtpSession.cpp" data-line="104"></a>），或者 RTP 解析抛 <code>BadRtpException</code> 时，置 <code>_search_rtp=true</code>，进入搜索模式：</p>
+<ul>
+  <li><a class="src" data-path="src/Rtp/RtpSession.cpp" data-line="209">searchBySSRC</a>：在数据里找已知 SSRC 的 4 个字节，往前退 10 字节（2 字节长度 + RTP 头前 8 字节）就是候选包头；再按这个长度往后找第二个 SSRC，两者间距恰好等于"包长 + 长度头"才认为对齐了。</li>
+  <li><a class="src" data-path="src/Rtp/RtpSession.cpp" data-line="255">searchByPsHeaderFlag</a>：还没有 SSRC 时（或按 SSRC 找不到），找 PS system header <code>00 00 01 BB</code>，假定它前面正好是 2 字节长度 + 12 字节 RTP 头 + 20 字节 PS pack header，倒推出包头。这一招只在关键帧处有效，并且会用找到的包更新 <code>_ssrc</code>。</li>
+</ul>
+<p>日志关键字：<code>rtp包长度异常</code>、<code>开始搜索ssrc以便恢复上下文</code>、<code>tcp上下文恢复成功</code>。</p>
+
+<h3>推流鉴权与鉴权前的帧缓存</h3>
+<p><code>RtpProcess</code> 收到第一个包就广播 <code>kBroadcastMediaPublish</code>，WebHook 会把它转成 <code>on_publish</code> 请求（schema 为 <code>rtp</code>，origin 类型为 <code>rtp_push</code>）。HTTP 往返需要时间，这期间设备在持续推流，丢掉就会丢关键帧。所以 <a class="src" data-path="src/Rtp/RtpProcess.cpp" data-line="271">emitOnPublish</a> 采用"先缓存、后回放"：</p>
+<div class="code-title"><a class="src" data-path="src/Rtp/RtpProcess.cpp" data-line="279">RtpProcess.cpp:279</a> 鉴权回调：在归属线程里创建 Muxer 并回放缓存</div>
+<pre><code>        poller-&gt;async([weak_self, err, option, ssrc]() {
+            auto strong_self = weak_self.lock();
+            if (!strong_self) {
+                return;
+            }
+            if (err.empty()) {
+<span class="hl">                strong_self-&gt;_muxer = std::make_shared&lt;MultiMediaSourceMuxer&gt;(strong_self-&gt;_media_info, 0.0f, option);</span>
+                switch (strong_self-&gt;_only_track) {
+                    case kOnlyAudio: strong_self-&gt;_muxer-&gt;setOnlyAudio(); break;
+                    case kOnlyVideo: strong_self-&gt;_muxer-&gt;enableAudio(false); break;
+                    default: break;
+                }
+                strong_self-&gt;_muxer-&gt;setMediaListener(strong_self);
+<span class="hl">                strong_self-&gt;doCachedFunc();</span>
+                InfoP(strong_self) &lt;&lt; "允许RTP推流，ssrc: " &lt;&lt; printSSRC(ssrc);
+            } else {
+                strong_self-&gt;_auth_err = err;
+                WarnP(strong_self) &lt;&lt; "禁止RTP推流:" &lt;&lt; err;
+            }
+        });
+    };
+
+    <span class="c">// 触发推流鉴权事件</span>
+    auto flag = NOTICE_EMIT(BroadcastMediaPublishArgs, Broadcast::kBroadcastMediaPublish, MediaOriginType::rtp_push, _media_info, invoker, *this);
+    if (!flag) {
+        <span class="c">// 该事件无人监听,默认不鉴权</span>
+        invoker("", ProtocolOption());
+    }</code></pre>
+<p>缓存发生在 <a class="src" data-path="src/Rtp/RtpProcess.cpp" data-line="152">RtpProcess::inputFrame</a> / <code>addTrack</code> / <code>addTrackCompleted</code>：<code>_muxer</code> 还没有时，把调用包成 lambda 塞进 <code>_cached_func</code>，帧先转成 <code>CacheAbleFrame</code>（因为原始帧可能引用解复用器内部的缓冲）。
+缓存上限是时间而不是个数：从首包起超过 <code>kMaxCachedFrameMS</code>（10 秒，<a class="src" data-path="src/Rtp/RtpProcess.cpp" data-line="24"></a>）后新帧直接丢弃，并打印 <code>your on_publish hook responded too late!</code>。
+鉴权拒绝时只是记下 <code>_auth_err</code>，下一个 RTP 包进 <code>inputRtp</code> 时抛异常，由上层（<code>RtcpHelper</code> 或 <code>RtpSession</code>）关流。</p>
+<p>鉴权回复里的 <code>ProtocolOption</code>（是否转 HLS、是否录 MP4 等）就在这里传给 Muxer，这是 RTP 流控制"转哪些协议"的唯一入口；<code>only_track</code> 参数也在这里生效：1 只要音频，2 不要音频，可以让单轨的流不必等另一条轨道，更快就绪。</p>
+
+<h3>超时检测与几种关闭路径</h3>
+<p>每个 <code>RtpProcess</code> 在 <a class="src" data-path="src/Rtp/RtpProcess.cpp" data-line="88">createTimer</a> 里建一个 3 秒的定时器（在 poller 池里随便取一个线程），每次调用 <code>onManager</code> 检查 <code>alive()</code>：</p>
+<div class="code-title"><a class="src" data-path="src/Rtp/RtpProcess.cpp" data-line="205">RtpProcess.cpp:205</a> 超时判断：最后一帧距今是否超过 timeoutSec</div>
+<pre><code>bool RtpProcess::alive() {
+    if (_pause_timeout) {
+        if (_last_check_alive.elapsedTime() &lt; _pause_seconds * 1000) {
+            return true;
+        }
+        <span class="c">// 最多暂停_pause_seconds秒的rtp超时检测，因为NAT映射有效期一般不会太长</span>
+        _pause_timeout = false;
+    }
+
+    _last_check_alive.resetTime();
+    GET_CONFIG(uint64_t, timeoutSec, RtpProxy::kTimeoutSec)
+<span class="hl">    return _last_frame_time.elapsedTime() &lt; timeoutSec * 1000;</span>
+}</code></pre>
+<p><code>_last_frame_time</code> 在<b>解出帧并送进 Muxer 时</b>才刷新（以及"无人观看直接丢弃"的分支），不是收到 RTP 包就刷新。所以设备一直在发包、但内容解不出帧（例如 PT 配错、PS 格式异常）时，流也会在 <code>timeoutSec</code>（默认 15 秒）后被判超时。超时后 <code>onDetach(Err_timeout, "RtpProcess timeout")</code>，日志形如 <code>2(RtpProcess timeout), stream_id: xxx</code>。</p>
+<p>汇总一下 <code>onDetach</code> 的几个来源：</p>
+<table>
+<tr><th>来源</th><th>错误码</th><th>后果</th></tr>
+<tr><td>定时器发现超时</td><td><code>Err_timeout</code></td><td>单流模式：删 RtpServer 并广播 <code>on_rtp_server_timeout</code>；多流模式：关会话</td></tr>
+<tr><td>TCP 连接断开（<code>RtpSession::onError</code>）</td><td>socket 的错误</td><td>同上，但不广播超时</td></tr>
+<tr><td>鉴权失败后的下一个包、<code>inputRtp</code> 抛其他异常</td><td><code>Err_shutdown</code></td><td>同上</td></tr>
+<tr><td>有人关闭这路流（<code>close_streams</code> API、无人观看自动关闭）</td><td><code>Err_shutdown</code>，<a class="src" data-path="src/Rtp/RtpProcess.cpp" data-line="327">RtpProcess::close</a></td><td>同上</td></tr>
+<tr><td><code>closeRtpServer</code></td><td>—</td><td>直接从 <code>s_rtp_server</code> 删除 RtpServer，不经过 <code>onDetach</code></td></tr>
+</table>
+<p><code>pauseRtpCheck</code> / <code>resumeRtpCheck</code>（<a class="src" data-path="src/Rtp/RtpProcess.cpp" data-line="219">pauseRtpTimeout</a>）用于设备暂停推流的场景（如国标回放暂停）：暂停期间不判超时，但最多暂停 <code>pause_seconds</code>（不传时 300 秒）。另外 <a class="src" data-path="src/Rtp/RtpProcess.cpp" data-line="332">RtpProcess::pause</a> 实现了 <code>MediaSourceEvent::pause</code>，通过 <code>enableRecv(false)</code> 停止读 socket——这是 TCP 级联背压用的，见下文。</p>
+
+<h3>无人观看时连解码都省掉</h3>
+<p><code>RtpProcess::inputRtp</code> 里那段高亮代码：Muxer 已经建好，但 <a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="931">isEnabled()</a> 返回 false（没有任何协议的播放器、没有 HLS/MP4 录制、<code>_ring</code> 也没有读取器），且调用方不需要 dts、也没开调试导出，就直接丢弃 RTP，不排序、不解 PS。
+GB28181 场景下一台服务器常挂着上千路"平台点了但没人看"的流，这一刀省掉的 CPU 很可观。为了不被超时检测误杀，丢弃分支里也刷新 <code>_last_frame_time</code>。</p>
+<p>代价是：有人开始播放的瞬间，解复用器要从中间开始解，必须等下一个关键帧才能出画面；<code>startSendRtp</code> 和录制会让 <code>isEnabled()</code> 为真，不受影响。</p>
+
+<h3>Payload type 决定怎么解</h3>
+<p>裸 RTP 没有 SDP，zl 只能看 PT。<a class="src" data-path="src/Rtp/GB28181Process.cpp" data-line="71">GB28181Process::inputRtp</a> 第一次见到一个 PT 时按下面的顺序判断：</p>
+<div class="code-title"><a class="src" data-path="src/Rtp/GB28181Process.cpp" data-line="87">GB28181Process.cpp:87</a> 按 PT 选择解码方式（节选）</div>
+<pre><code>        do {
+            if (pt &lt; 96) {
+                auto codec = RtpPayload::getCodecId(pt);
+                if (codec != CodecInvalid &amp;&amp; codec != CodecTS) {
+                    auto sample_rate = RtpPayload::getClockRate(pt);
+                    auto channels = RtpPayload::getAudioChannel(pt);
+                    ref = std::make_shared&lt;RtpReceiverImp&gt;(sample_rate, [this](RtpPacket::Ptr rtp) { onRtpSorted(std::move(rtp)); });
+                    auto track = Factory::getTrackByCodecId(codec, sample_rate, channels);
+                    CHECK(track);
+                    track-&gt;setIndex(pt);
+                    _interface-&gt;addTrack(track);
+                    _rtp_decoder[pt] = Factory::getRtpDecoderByCodecId(track-&gt;getCodecId());
+                    break;
+                }
+            }
+            <span class="c">// ... pt == opus_pt / h265_pt / h264_pt 时同理：建 Track + 对应编码的 RTP 解包器</span>
+
+            if (pt != Rtsp::PT_MP2T &amp;&amp; pt != ps_pt) {
+                WarnL &lt;&lt; "Unknown rtp payload type(" &lt;&lt; (int)pt &lt;&lt; "), decode it as mpeg-ps or mpeg-ts";
+            }
+            ref = std::make_shared&lt;RtpReceiverImp&gt;(90000, [this](RtpPacket::Ptr rtp) { onRtpSorted(std::move(rtp)); });
+            <span class="c">// ts或ps负载</span>
+<span class="hl">            _rtp_decoder[pt] = std::make_shared&lt;CommonRtpDecoder&gt;(CodecInvalid, 32 * 1024);</span>
+            <span class="c">// ... 开了 dumpDir 时同时打开 &lt;stream&gt;.mpeg 导出文件</span>
+        } while (false);</code></pre>
+<table>
+<tr><th>PT</th><th>处理</th></tr>
+<tr><td>0–95 中的静态类型（0=G711U，8=G711A，9=G722，26=JPEG…，表在 <a class="src" data-path="src/Rtsp/Rtsp.h" data-line="35">Rtsp.h:35</a>）</td><td>当作对应编码的裸 RTP，直接解包成帧</td></tr>
+<tr><td>33（MP2T）</td><td>当 PS/TS 处理，第一段负载判断出是 TS</td></tr>
+<tr><td><code>opus_pt</code>（100）、<code>h265_pt</code>（99）、<code>h264_pt</code>（98）</td><td>裸 Opus / H265 / H264 RTP</td></tr>
+<tr><td><code>ps_pt</code>（96）及其他未知 PT</td><td>当 PS/TS 处理；未知 PT 会先打一条 <code>Unknown rtp payload type</code> 警告</td></tr>
+</table>
+<p>这套规则的意义：GB28181 设备常见"PS 走 96，同时单独用 PT=8 发 G711A 音频"，两者共用一个端口和 SSRC，在这里会各自建一个排序器，最后汇进同一个 <code>RtpProcess</code>。反过来的坑：<b>如果设备把 PS 打在 98 上，zl 会把它当 H264 解</b>，一帧也出不来，最后超时；遇到这种设备只能改 <code>[rtp_proxy] h264_pt</code>。
+<code>_rtp_receiver</code> 超过两种 PT 时只打警告（<code>Rtp payload type more than 2 types</code>），不会拒绝。</p>
+<p>每个 PT 的排序器 <code>RtpReceiverImp</code>（<a class="src" data-path="src/Rtp/GB28181Process.cpp" data-line="32"></a>）继承 RTSP 用的 <code>RtpTrackImp</code>（排序算法见 <a href="03-rtsp.html">03</a>），构造时 <code>setNtpStamp(0, 0)</code> 关掉 NTP 时间戳。它内部还会锁定 SSRC：收到不同 SSRC 的包时，若正确 SSRC 的包 3 秒内还在来，就当成"多路混入"丢弃（<a class="src" data-path="src/Rtsp/RtpReceiver.cpp" data-line="73"></a>），否则认为 SSRC 换了。</p>
+
+<h3>PS 是按 RTP 时间戳拼出来的</h3>
+<p>一帧视频的 PS 包通常被切成几十个 RTP 包，<code>CommonRtpDecoder</code> 要先把它们拼回去：</p>
+<div class="code-title"><a class="src" data-path="src/Extension/CommonRtp.cpp" data-line="39">CommonRtp.cpp:39</a> CommonRtpDecoder::inputRtp：时间戳变了才输出上一段</div>
+<pre><code>    if (_last_stamp != stamp || _frame-&gt;_buffer.size() &gt; _max_frame_size) {
+        <span class="c">// 时间戳发生变化或者缓存超过MAX_FRAME_SIZE，则清空上帧数据</span>
+        if (!_frame-&gt;_buffer.empty()) {
+            <span class="c">// 有有效帧，则输出</span>
+            RtpCodec::inputFrame(_frame);
+        }
+
+        <span class="c">// 新的一帧数据</span>
+        obtainFrame();
+        _frame-&gt;_dts = rtp-&gt;getStampMS();
+        _last_stamp = stamp;
+        _drop_flag = false;
+    } else if (_last_seq != 0 &amp;&amp; (uint16_t)(_last_seq + 1) != seq) {
+        <span class="c">// 时间戳未发生变化，但是seq却不连续，说明中间rtp丢包了，那么整帧应该废弃</span>
+<span class="hl">        WarnL &lt;&lt; "rtp丢包:" &lt;&lt; _last_seq &lt;&lt; " -&gt; " &lt;&lt; seq;</span>
+        _drop_flag = true;
+        _frame-&gt;_buffer.clear();
+    }</code></pre>
+<p>三个推论：</p>
+<ul>
+  <li><b>至少一帧延迟</b>：第 N 帧要等第 N+1 帧的第一个 RTP 包到达才输出（不看 marker 位）。</li>
+  <li><b>丢一个包丢一整帧</b>：同一时间戳内 seq 不连续，整段 PS 数据被清掉。丢的若是关键帧，后续 P 帧都会花屏或被丢，直到下一个 I 帧。UDP 丢包严重时花屏、卡顿的根源多在这里，日志里会有 <code>rtp丢包</code>。</li>
+  <li><b>时间戳不变的设备</b>：有些设备所有包时间戳相同，这时靠 32 KB 上限（<code>_max_frame_size</code>）强制切段。PS 解复用器是流式解析，切段位置不影响正确性，只影响延迟。</li>
+</ul>
+<p>RTP 时间戳在这里只用于切段。<b>最终帧的 dts/pts 取自 PS 里 PES 头的 PTS/DTS</b>，不是 RTP 时间戳。</p>
+
+<h3>DecoderImp：把 libmpeg 的回调翻译成 Track 和 Frame</h3>
+<p><code>Decoder</code> 是一个很薄的抽象：<code>input(data, bytes)</code> 输入字节流，通过两个回调输出——<code>onStream</code>（发现一路流）和 <code>onDecode</code>（解出一个 ES 帧）。参数直接沿用 libmpeg 的回调签名（<a class="src" data-path="src/Rtp/Decoder.h" data-line="24"></a>）。<code>PSDecoder</code> 和 <code>TSDecoder</code> 各自把 libmpeg 的回调接到这两个 <code>std::function</code> 上。</p>
+
+<p><a class="src" data-path="src/Rtp/PSDecoder.cpp" data-line="56">PSDecoder::onSearchPacketTail</a> 每次把手头的数据尽量多地喂给 <code>ps_demuxer_input</code>：返回值在 0 到 len 之间表示解析了全部或一部分，剩下的留到下次和新数据拼在一起；其他返回值表示解析失败，整段丢弃；libmpeg 内部断言失败时抛出的 <code>AssertFailedException</code> 被捕获，打印 <code>解析 ps 异常</code> 和前 32 字节的十六进制，这段数据同样丢弃。</p>
+<p><code>PSDecoder</code> 借用 <code>HttpRequestSplitter</code> 的缓冲：<code>ps_demuxer_input</code> 返回消费了多少字节，没消费完的部分由 splitter 保留，和下一段拼起来再试。zl 用到的 libmpeg PS 接口只有四个：<code>ps_demuxer_create</code>、<code>ps_demuxer_set_notify</code>、<code>ps_demuxer_input</code>、<code>ps_demuxer_destroy</code>（<a class="src" data-path="src/Rtp/PSDecoder.cpp" data-line="20"></a>）；TS 对应 <code>ts_demuxer_*</code> 四个（<a class="src" data-path="src/Rtp/TSDecoder.cpp" data-line="103"></a>），并且会丢掉带 <code>MPEG_FLAG_PACKET_CORRUPT</code> 标记的包。<code>TSSegment</code> 负责找 0x47 同步字节、按 188 字节对齐，连续两个同步字节才认为锁定。</p>
+
+<p><code>DecoderImp</code> 处理轨道识别和时间戳：</p>
+<div class="code-title"><a class="src" data-path="src/Rtp/Decoder.cpp" data-line="92">Decoder.cpp:92</a> DecoderImp::onStream：有视频才宣布"轨道齐了"</div>
+<pre><code>void DecoderImp::onStream(int stream, int codecid, const void *extra, size_t bytes, int finish) {
+    if (_finished) {
+        return;
+    }
+    <span class="c">// G711传统只支持 8000/1/16的规格，FFmpeg貌似做了扩展，但是这里不管它了</span>
+    auto codec = getCodecByMpegId(codecid);
+    if (codec != CodecInvalid) {
+        auto track = Factory::getTrackByCodecId(codec);
+        if (track) {
+            onTrack(stream, std::move(track));
+        }
+    }
+    <span class="c">// 防止未获取视频track提前complete导致忽略后续视频的问题，用于兼容一些不太规范的ps流</span>
+<span class="hl">    if (finish &amp;&amp; _have_video) {</span>
+        _finished = true;
+        _sink-&gt;addTrackCompleted();
+        InfoL &lt;&lt; "Add track finished";
+    }
+}</code></pre>
+<p>在 <a class="src" data-path="src/Rtp/Decoder.cpp" data-line="114">onDecode</a> 里：</p>
+<ul>
+  <li><code>pts /= 90; dts /= 90;</code>——PES 的 90 kHz 时间戳换成毫秒，这是 RTP 流里帧时间戳的唯一来源。</li>
+  <li>PSM 里没声明、但数据里出现了的流，也会在第一次 <code>onDecode</code> 时补建 Track。</li>
+  <li><code>[rtp_proxy] merge_frame=1</code>（默认）时，视频帧先进 <code>FrameMerger</code>，等到下一帧（时间戳变化）或收到音频帧才输出，用来把被拆成多个 PES 的一帧合起来，提高兼容性，代价是再多一帧延迟。</li>
+</ul>
+<p>只有音频、没有视频的 PS 流永远不会调用 <code>addTrackCompleted</code>，这时靠 <code>MediaSink</code> 的 <code>wait_add_track_ms</code>（3 秒）兜底才就绪；如果明确只有音频，<code>openRtpServer</code> 传 <code>only_track=1</code> 更快。反过来，PSM 声明了音频但设备从不发音频的情况很常见，<code>[general] wait_audio_track_data_ms</code>（默认 1000 ms，<a class="src" data-path="src/Common/MediaSink.cpp" data-line="122"></a>）就是为它设计的：超时仍没收到音频数据就忽略这条音频轨。</p>
+
+<h3>RTCP：只回 RR，不发 SR</h3>
+<p>单流模式的 <code>RtcpHelper</code> 绑定 RTP 端口 +1。它在 <a class="src" data-path="src/Rtp/RtpServer.cpp" data-line="77">startRtcp</a> 里接收对端的 RTCP（记下第一次的来源地址作为回 RR 的目标），在 <a class="src" data-path="src/Rtp/RtpServer.cpp" data-line="103">sendRtcp</a> 里每 5 秒最多发一个 RR（由收到 RTP 或 RTCP 驱动，不是定时器）。
+没收到过对端 RTCP 时，RR 发往"RTP 来源端口 +1"。RR 的内容来自 <code>RtpProcess</code> 继承的 <code>RtcpContextForRecv</code>（见 <a href="03-rtsp.html">03</a> 的 RTCP 部分）。一些设备靠 RR 判断接收端还活着，这就是它存在的原因。</p>
+
+<h3>五种连接方式</h3>
+<p><code>SendRtpArgs::ConType</code>（<a class="src" data-path="src/Common/MediaSource.h" data-line="112"></a>）对应 <a class="src" data-path="src/Rtp/RtpSender.cpp" data-line="38">RtpSender::startSend</a> 的五个分支：</p>
+<table>
+<tr><th>con_type</th><th>API</th><th>行为</th><th>回调里的 local_port</th></tr>
+<tr><td><code>kUdpActive</code>（1）</td><td><code>startSendRtp</code> + <code>is_udp=1</code></td><td>在工作线程做 DNS 解析，再绑定本地端口（<code>src_port</code> 或从端口池取）并 <code>bindPeerAddr</code> 到目标，立即可发</td><td>本地 UDP 端口</td></tr>
+<tr><td><code>kTcpActive</code>（0）</td><td><code>startSendRtp</code> + <code>is_udp=0</code></td><td>TCP 连接目标，超时为 <code>close_delay_ms</code>（默认 5000）</td><td>本地 TCP 端口</td></tr>
+<tr><td><code>kUdpPassive</code>（3）</td><td><code>startSendRtpPassive</code> + <code>is_udp=1</code></td><td>开 UDP 端口等对方先发一个"打洞包"，收到后回发到那个源地址；<code>close_delay_ms</code> 内没等到就关闭</td><td>等待的端口（API 立即返回）</td></tr>
+<tr><td><code>kTcpPassive</code>（2）</td><td><code>startSendRtpPassive</code> + <code>is_udp=0</code></td><td>开 TCP 监听等对方来连，超时同上</td><td>监听端口</td></tr>
+<tr><td><code>kVoiceTalk</code>（4）</td><td><code>startSendRtpTalk</code></td><td>不建新连接，借用 <code>recv_stream_id</code> 那路 RTP 推流的 socket 原路回发（<a class="src" data-path="src/Rtp/RtpSender.cpp" data-line="194"></a>）</td><td>那个 socket 的本地端口</td></tr>
+</table>
+<p>语音对讲的典型流程：设备先把自己的音频（或音视频）推到 zl，成为 <code>rtp/&lt;recv_stream_id&gt;</code>；然后把浏览器/App 采集的音频作为另一路流推到 zl，再 <code>startSendRtpTalk</code> 把它从设备那条链路发回去。对设备来说，收发是同一个 ip:port，穿 NAT 最省事。</p>
+<p>普通 <code>startSendRtp</code> 也可以带 <code>recv_stream_id</code>：<a class="src" data-path="src/Rtp/RtpSender.cpp" data-line="285">onConnect</a> 会在同一个 socket 上建一个 <code>RtpSession</code>，把对方回发的 RTP 当作一路新流 <code>&lt;app&gt;/&lt;recv_stream_id&gt;</code> 接收，实现双向对讲。</p>
+
+<h3>ES 模式只发一路、PS 模式攒包合并写</h3>
+<p><code>type=0</code>（ES）时用 <code>RawEncoderImp</code>，它只建一个 RTP 打包器：<code>only_audio=1</code> 时只发音频，否则<b>只发视频</b>（<a class="src" data-path="src/Rtp/RawEncoder.cpp" data-line="31"></a>）。G711 音频的每包时长取 <code>[rtp_proxy] rtp_g711_dur_ms</code>（默认 100 ms，GB28181-2016 C.2.4 规定 20~180 ms）。
+PS/TS 模式音视频封在一起发；TS 模式下 PT 固定为 33，并且 <code>PSEncoderImp</code> 会把 RTP 负载长度调成 188 的整数倍（<a class="src" data-path="src/Rtp/PSEncoder.cpp" data-line="26"></a>），接收方才能整包切 TS。</p>
+<p>编码器吐出的 RTP 包不是一个一个发的。<code>RtpCache</code> 继承 <code>PacketCache</code>（和 RTSP / RTMP 的合并写是同一套机制），攒够一组再回调 <code>onFlushRtpList</code>。发送时还要剥掉 zl 内部 RTP 包自带的 4 字节 RTSP interleaved 头：</p>
+<div class="code-title"><a class="src" data-path="src/Rtp/RtpSender.cpp" data-line="423">RtpSender.cpp:423</a> UDP 剥 4 字节，TCP 保留 2 字节长度</div>
+<pre><code>            switch (_args.con_type) {
+                case MediaSourceEvent::SendRtpArgs::kUdpActive:
+                case MediaSourceEvent::SendRtpArgs::kUdpPassive: {
+                    onSendRtpUdp(packet, i == 0);
+                    <span class="c">// udp模式，rtp over tcp前4个字节可以忽略</span>
+                    _socket_rtp-&gt;send(std::make_shared&lt;BufferRtp&gt;(std::move(packet), RtpPacket::kRtpTcpHeaderSize), nullptr, 0, ++i == size);
+                    break;
+                }
+                case MediaSourceEvent::SendRtpArgs::kTcpActive:
+                case MediaSourceEvent::SendRtpArgs::kTcpPassive: {
+                    <span class="c">// tcp模式, rtp over tcp前2个字节可以忽略,只保留后续rtp长度的2个字节</span>
+                    _socket_rtp-&gt;send(std::make_shared&lt;BufferRtp&gt;(std::move(packet), 2), nullptr, 0, ++i == size);
+                    break;
+                }
+                <span class="c">// ... kVoiceTalk 按借来的 socket 类型二选一</span></code></pre>
+<p>内部的 4 字节头是 <code>$</code> + 通道号 + 2 字节长度，后两个字节正好就是 RFC 4571 的长度头，所以 TCP 发送只需偏移 2 字节，零拷贝。</p>
+
+<h3>TCP 级联的背压</h3>
+<p>上级平台收得慢时，TCP 发送缓冲会堆积。<code>enable_origin_recv_limit=1</code> 时，<code>onFlushRtpList</code> 发现 socket 忙（<a class="src" data-path="src/Rtp/RtpSender.cpp" data-line="452"></a>）就调用源 Muxer 的 <code>pause(true)</code>，层层转到生产者的 <code>MediaSourceEvent::pause</code>——源若是 RTP 推流，就是 <code>RtpProcess::pause</code> 停止读 socket；发送缓冲清空后的 <code>setOnFlush</code> 回调（<a class="src" data-path="src/Rtp/RtpSender.cpp" data-line="318"></a>）再 <code>pause(false)</code> 恢复。
+这适合源是文件、录像回放这类"读多快都行"的场景；源是实时流时暂停读会导致源端丢数据，所以默认关闭。</p>
+
+<h3>UDP 发送的 RTCP 保活</h3>
+<p>UDP 发送默认不开 RTCP。<code>udp_rtcp_timeout=1</code> 时 <a class="src" data-path="src/Rtp/RtpSender.cpp" data-line="218">createRtcpSocket</a> 在"本地 RTP 端口 +1"开 RTCP socket，目标为"对端 RTP 端口 +1"；
+<a class="src" data-path="src/Rtp/RtpSender.cpp" data-line="369">onSendRtpUdp</a> 每 <code>rtcp_send_interval_ms</code>（5 秒）发一个 SR（SSRC = RTP SSRC + 1），超过 <code>rtcp_timeout_ms</code>（30 秒）没收到对方 RR 就认为对方已经不要了，停止发送（<code>recv rr rtcp timeout</code>）。这两个间隔是 <code>SendRtpArgs</code> 的默认值，HTTP API 没有暴露。</p>
+
+<h2>常见问题排查</h2>
+<table>
+<tr><th>现象</th><th>常见原因</th><th>怎么确认 / 怎么办</th></tr>
+<tr><td>端口有包，但流始终不注册</td><td>SSRC 不匹配：<code>openRtpServer</code> 传的 <code>ssrc</code> 和设备实际填的不一致（常见于十进制/十六进制搞混、平台重发 INVITE 换了 SSRC）</td><td>日志 <code>ssrc mismatched, rtp dropped: 实际 != 期望</code>（两边都是十进制）。用 <code>updateRtpServerSSRC</code> 改，或开端口时不传 <code>ssrc</code></td></tr>
+<tr><td><code>openRtpServer</code> 返回 <code>This stream already exists</code></td><td>同一个 vhost/app/stream_id 的 RtpServer 还在（上一路没关，或还没超时）</td><td><code>listRtpServer</code> 查；<code>closeRtpServer</code> 后再开</td></tr>
+<tr><td>端口完全没收到包</td><td>防火墙 / NAT；SDP 里给设备的 IP 不对；TCP/UDP 传输方式和 SIP 协商的不一致</td><td>板子上 <code>tcpdump -n -i any port 端口号</code>；确认端口在 <code>port_range</code> 内且已放通</td></tr>
+<tr><td>设备重连后收不到，15 秒后流断开</td><td>单流模式锁定了第一个来源 ip:port（<code>bindPeerAddr</code>），设备换了源端口</td><td>等超时自动关闭后重新 <code>openRtpServer</code>；或改用默认 10000 端口的多流模式</td></tr>
+<tr><td>流注册了，15 秒后自己断开</td><td>设备停发、NAT 映射失效、包到了但解不出帧（<code>_last_frame_time</code> 不刷新）</td><td>日志 <code>RtpProcess timeout</code>；回放暂停场景用 <code>pauseRtpCheck</code></td></tr>
+<tr><td>出不了画面，日志 <code>Unknown rtp payload type</code> 或没有 <code>judged to be PS</code></td><td>PT 与 <code>[rtp_proxy]</code> 里的约定不一致（例如 PS 用了 98 被当成 H264）</td><td>抓包看 PT；调整 <code>h264_pt</code> / <code>h265_pt</code> / <code>ps_pt</code></td></tr>
+<tr><td>花屏、周期性卡顿</td><td>UDP 丢包，丢一个包丢一整帧 PS</td><td>日志 <code>rtp丢包</code>；改用 TCP；加大 <code>udp_recv_socket_buffer</code>；用 <code>getMediaInfo</code> 看 <code>loss</code></td></tr>
+<tr><td>流注册慢（3 秒左右）或只有视频</td><td>PSM 声明了音频但没发，或只有一路轨道，在等 <code>wait_audio_track_data_ms</code> / <code>wait_add_track_ms</code></td><td>日志 <code>Got track</code>、<code>Add track finished</code>；确定单轨时传 <code>only_track</code></td></tr>
+<tr><td>延迟比 RTSP 推流高一两帧</td><td>PS 按时间戳拼帧（+1 帧）和 <code>merge_frame</code>（再 +1 帧）</td><td>设备 PS 规范时可设 <code>merge_frame=0</code></td></tr>
+<tr><td>开头有一段画面没了</td><td><code>on_publish</code> 鉴权超过 10 秒</td><td>日志 <code>your on_publish hook responded too late!</code></td></tr>
+<tr><td>时间戳跳变、播放器卡住</td><td>设备 PES 的 PTS 回绕或跳变（RTP 时间戳不参与）</td><td>帧时间戳完全来自 PS，交给 <code>MultiMediaSourceMuxer</code> 的时间戳修正（<code>modify_stamp</code>，见 <a href="01-mediasource.html">01</a>）</td></tr>
+<tr><td>级联时上级收不到 / 很快停止</td><td>被动模式超时没人连；UDP 开了 <code>udp_rtcp_timeout</code> 但对方不回 RR；同一 SSRC 被第二次 <code>startSendRtp</code> 顶掉</td><td>日志 <code>wait tcp connection timeout</code>、<code>recv rr rtcp timeout</code>、<code>stop send rtp</code>；hook <code>on_send_rtp_stopped</code></td></tr>
+</table>
+
+<h2>和其他模块的关系</h2>
+<ul>
+  <li><b>谁调用它</b>：<code>server/WebApi.cpp</code> 的 RTP 系列 API（见下文 API 表）；<code>server/main.cpp</code> 开默认端口；C API 的 <code>mk_rtp_server_*</code>（<a href="11-c-api.html">11</a>）；<code>MultiMediaSourceMuxer::startSendRtp</code> 创建 <code>RtpSender</code>。</li>
+  <li><b>它调用谁</b>：
+    <ul>
+      <li><a href="03-rtsp.html">03 RTSP</a>：复用 <code>RtpTrackImp</code> 排序、<code>RtcpContext</code> 统计、<code>makeSockPair</code> 端口池、<code>isRtp</code>/<code>printSSRC</code> 等工具函数。</li>
+      <li><a href="02-frame-track-codec.html">02 编码插件</a>：<code>Factory::getRtpDecoderByCodecId</code> / <code>getRtpEncoderByCodecId</code> 处理裸 ES，<code>CommonRtpDecoder</code>/<code>CommonRtpEncoder</code> 处理 PS/TS 负载，<code>getCodecByMpegId</code> 映射 libmpeg 的 codec id。</li>
+      <li><a href="01-mediasource.html">01 流的骨架</a>：<code>MultiMediaSourceMuxer</code>、<code>MediaSourceEvent</code>、<code>on_publish</code> 鉴权、无人观看事件。</li>
+      <li><a href="06-record.html">06 录制</a>：<code>MpegMuxer</code>（<code>src/Record/MPEG.cpp</code>）是 TS 切片和 PS 发送的共同基类。</li>
+      <li><a href="05-http.html">05 HTTP</a>：<code>HttpRequestSplitter</code> 是 <code>RtpSplitter</code>、<code>PSDecoder</code>、<code>TSSegment</code> 的拆包基类。</li>
+    </ul></li>
+  <li><b>被别人复用</b>：<code>DecoderImp</code> + <code>TSDecoder</code> 也被 HTTP-TS / HLS 拉流（<code>TsPlayerImp</code>、<code>HlsPlayerImp</code>）和 SRT（<code>SrtPlayerImp</code>、<code>SrtTransportImp</code>）用来解 TS，见 <a href="08-player-pusher.html">08</a>、<a href="10-srt.html">10</a>。</li>
+  <li><b>事件</b>：<code>on_publish</code>、<code>on_rtp_server_timeout</code>（<a class="src" data-path="server/WebHook.cpp" data-line="834"></a>）、<code>on_send_rtp_stopped</code>、<code>on_flow_report</code>（<code>RtpProcess</code> 析构时上报，<a class="src" data-path="src/Rtp/RtpProcess.cpp" data-line="64"></a>）。WebHook 的整体实现见 <a href="12-mediaserver.html">12</a>。</li>
+</ul>
+
+<h2>HTTP API 一览</h2>
+<p>参数名以 <code>server/WebApi.cpp</code> 为准。所有接口都要带 <code>secret</code>；<code>vhost</code> 不传时为 <code>__defaultVhost__</code>，收流类接口的 <code>app</code> 不传时为 <code>rtp</code>。</p>
+<table>
+<tr><th>接口</th><th>必填参数</th><th>常用可选参数</th><th>作用 / 返回</th></tr>
+<tr><td><a class="src" data-path="server/WebApi.cpp" data-line="1491">openRtpServer</a></td><td><code>port</code>（0=随机）、<code>stream_id</code></td><td><code>tcp_mode</code>（0/1/2）、<code>ssrc</code>（十进制）、<code>only_track</code>（0/1/2）、<code>local_ip</code>、<code>re_use_port</code>、<code>app</code>、<code>vhost</code>；兼容旧参数 <code>enable_tcp</code>、<code>only_audio</code></td><td>单流收流端口，返回 <code>port</code></td></tr>
+<tr><td><a class="src" data-path="server/WebApi.cpp" data-line="1531">openRtpServerMultiplex</a></td><td><code>port</code>、<code>stream_id</code></td><td><code>tcp_mode</code>、<code>only_track</code>、<code>local_ip</code></td><td>多流复用端口，返回 <code>port</code></td></tr>
+<tr><td><a class="src" data-path="server/WebApi.cpp" data-line="1570">connectRtpServer</a></td><td><code>stream_id</code>、<code>dst_url</code>、<code>dst_port</code></td><td></td><td>TCP 主动模式下去连设备</td></tr>
+<tr><td><a class="src" data-path="server/WebApi.cpp" data-line="1599">closeRtpServer</a></td><td><code>stream_id</code></td><td></td><td>关闭，返回 <code>hit</code>（0/1）</td></tr>
+<tr><td><a class="src" data-path="server/WebApi.cpp" data-line="1620">updateRtpServerSSRC</a></td><td><code>stream_id</code>、<code>ssrc</code></td><td></td><td>改 SSRC 过滤值</td></tr>
+<tr><td><a class="src" data-path="server/WebApi.cpp" data-line="1641">listRtpServer</a></td><td></td><td></td><td>列出 API 打开的 RtpServer（不含默认 10000 端口）</td></tr>
+<tr><td><a class="src" data-path="server/WebApi.cpp" data-line="1470">getRtpInfo</a></td><td><code>stream_id</code></td><td></td><td>是否存在、对端/本地地址</td></tr>
+<tr><td><a class="src" data-path="server/WebApi.cpp" data-line="1801">pauseRtpCheck</a> / <a class="src" data-path="server/WebApi.cpp" data-line="1823">resumeRtpCheck</a></td><td><code>stream_id</code></td><td><code>pause_seconds</code></td><td>暂停 / 恢复超时检测</td></tr>
+<tr><td><a class="src" data-path="server/WebApi.cpp" data-line="1709">startSendRtp</a></td><td><code>vhost</code>、<code>app</code>、<code>stream</code>、<code>ssrc</code>、<code>dst_url</code>、<code>dst_port</code>、<code>is_udp</code></td><td><code>type</code>（0 ES / 1 PS / 2 TS，默认 1）、<code>pt</code>（默认 96）、<code>src_port</code>、<code>only_audio</code>、<code>udp_rtcp_timeout</code>、<code>recv_stream_id</code>、<code>close_delay_ms</code>、<code>ssrc_multi_send</code>、<code>enable_origin_recv_limit</code>、<code>from_mp4</code>；兼容旧参数 <code>use_ps</code></td><td>主动发送，返回 <code>local_port</code></td></tr>
+<tr><td><a class="src" data-path="server/WebApi.cpp" data-line="1715">startSendRtpPassive</a></td><td><code>vhost</code>、<code>app</code>、<code>stream</code>、<code>ssrc</code></td><td><code>is_udp</code> 及上面的其他参数</td><td>被动发送，返回等待的 <code>local_port</code></td></tr>
+<tr><td><a class="src" data-path="server/WebApi.cpp" data-line="1721">startSendRtpTalk</a></td><td><code>vhost</code>、<code>app</code>、<code>stream</code>、<code>ssrc</code>、<code>recv_stream_id</code></td><td><code>type</code>、<code>pt</code>、<code>only_audio</code></td><td>对讲：借 <code>recv_stream_id</code> 的链路回发</td></tr>
+<tr><td><a class="src" data-path="server/WebApi.cpp" data-line="1757">listRtpSender</a></td><td><code>vhost</code>、<code>app</code>、<code>stream</code></td><td></td><td>该流正在发送的 SSRC 列表</td></tr>
+<tr><td><a class="src" data-path="server/WebApi.cpp" data-line="1779">stopSendRtp</a></td><td><code>vhost</code>、<code>app</code>、<code>stream</code></td><td><code>ssrc</code>（不传则全停）</td><td>停止发送</td></tr>
+</table>
+
+<h2>相关配置项</h2>
+<p>默认值取自 <code>conf/config.ini</code>，并与 <code>src/Common/config.cpp</code>（<a class="src" data-path="src/Common/config.cpp" data-line="383">RtpProxy 段</a>）核对过。</p>
+<table>
+<tr><th>配置项</th><th>默认值</th><th>作用</th><th>代码中读取的位置</th></tr>
+<tr><td><code>rtp_proxy.port</code></td><td>10000</td><td>默认收流端口（UDP+TCP，多流模式），0 为不开</td><td><a class="src" data-path="server/main.cpp" data-line="342"></a></td></tr>
+<tr><td><code>rtp_proxy.timeoutSec</code></td><td>15</td><td>多久没解出帧算超时</td><td><a class="src" data-path="src/Rtp/RtpProcess.cpp" data-line="215"></a></td></tr>
+<tr><td><code>rtp_proxy.port_range</code></td><td>30000-35000</td><td><code>port=0</code> 时的随机端口范围，也用于 RTSP UDP 和 <code>startSendRtp</code> 的本地端口</td><td><a class="src" data-path="src/Rtsp/Rtsp.cpp" data-line="401"></a></td></tr>
+<tr><td><code>rtp_proxy.ps_pt</code></td><td>96</td><td>PS 负载的 PT</td><td><a class="src" data-path="src/Rtp/GB28181Process.cpp" data-line="74"></a></td></tr>
+<tr><td><code>rtp_proxy.h264_pt</code> / <code>h265_pt</code> / <code>opus_pt</code></td><td>98 / 99 / 100</td><td>裸 ES 负载的 PT</td><td><a class="src" data-path="src/Rtp/GB28181Process.cpp" data-line="72"></a></td></tr>
+<tr><td><code>rtp_proxy.dumpDir</code></td><td>空</td><td>非空时把每路流导出为 <code>&lt;stream&gt;.rtp</code>（2 字节长度 + RTP）、<code>&lt;stream&gt;.mpeg</code>（拼好的 PS/TS）、<code>&lt;stream&gt;.video</code>（视频 ES）</td><td><a class="src" data-path="src/Rtp/RtpProcess.cpp" data-line="38"></a>、<a class="src" data-path="src/Rtp/GB28181Process.cpp" data-line="145"></a></td></tr>
+<tr><td><code>rtp_proxy.merge_frame</code></td><td>1</td><td>PS/TS 解出的视频帧是否等下一帧再输出</td><td><a class="src" data-path="src/Rtp/Decoder.cpp" data-line="130"></a></td></tr>
+<tr><td><code>rtp_proxy.udp_recv_socket_buffer</code></td><td>4194304</td><td>UDP 接收缓冲</td><td><a class="src" data-path="src/Rtp/RtpServer.cpp" data-line="161"></a></td></tr>
+<tr><td><code>rtp_proxy.gop_cache</code></td><td>1</td><td><code>startSendRtp</code> / 录制用的 Frame 环形缓冲保留几个 GOP</td><td><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="801"></a></td></tr>
+<tr><td><code>rtp_proxy.rtp_g711_dur_ms</code></td><td>100</td><td>ES 模式发 G711 时每包时长</td><td><a class="src" data-path="src/Rtp/RawEncoder.cpp" data-line="38"></a></td></tr>
+<tr><td><code>rtp.rtpMaxSize</code></td><td>10（KB）</td><td>TCP 收到超过此长度的 RTP 认为上下文错乱</td><td><a class="src" data-path="src/Rtp/RtpSession.cpp" data-line="104"></a></td></tr>
+<tr><td><code>rtp.videoMtuSize</code> / <code>audioMtuSize</code></td><td>1400 / 600</td><td>发送时 RTP 包大小</td><td><a class="src" data-path="src/Rtp/PSEncoder.cpp" data-line="23"></a>、<a class="src" data-path="src/Rtp/RawEncoder.cpp" data-line="72"></a></td></tr>
+<tr><td><code>general.wait_audio_track_data_ms</code></td><td>1000</td><td>声明了音频但迟迟没有数据时，多久后忽略音频轨</td><td><a class="src" data-path="src/Common/MediaSink.cpp" data-line="122"></a></td></tr>
+<tr><td><code>hook.on_rtp_server_timeout</code></td><td>空</td><td>单流 RtpServer 超时回调</td><td><a class="src" data-path="server/WebHook.cpp" data-line="840"></a></td></tr>
+<tr><td><code>hook.on_send_rtp_stopped</code></td><td>空</td><td>发送被动停止回调</td><td><a class="src" data-path="server/WebHook.cpp" data-line="736"></a></td></tr>
+</table>
+
+<h2>动手验证</h2>
+<p>以下命令里板子是 <code>192.168.1.63</code>，HTTP 端口 <code>8080</code>，<code>secret=你的secret</code> 换成 config.ini <code>[api] secret</code> 的值。命令都在 Mac 上执行。
+第 1~4 步的流程（端口、日志、超时时间）在 Mac 本机的 <code>release/darwin/Release/MediaServer</code> 上用 127.0.0.1 跑通过；板子上没有实测，端口能否从 Mac 访问取决于板子的防火墙。</p>
+
+<h3>1. 用 ffmpeg 往默认 10000 端口推 RTP（TS 负载）</h3>
+<p>ffmpeg 没有"PS over RTP"的输出格式，但有 <code>rtp_mpegts</code>（PT=33），正好走同一条路径，只是最后判为 TS。你的 Mac 上的 ffmpeg 没有 libx264，用 VideoToolbox 编码：</p>
+<pre><code>ffmpeg -re -f lavfi -i testsrc2=size=1280x720:rate=25 \
+  -c:v h264_videotoolbox -b:v 2M -g 50 \
+  -f rtp_mpegts -rtp_muxer_options ssrc=200000001 \
+  "rtp://192.168.1.63:10000"</code></pre>
+<p>SSRC 200000001 = <code>0x0BEBC201</code>，所以流 id 是 <code>0BEBC201</code>：</p>
+<pre><code>curl "http://192.168.1.63:8080/index/api/getMediaList?secret=你的secret&amp;app=rtp"
+ffplay "http://192.168.1.63:8080/rtp/0BEBC201.live.flv"</code></pre>
+<p>板子上的日志应依次出现：<code>允许RTP推流，ssrc: 0BEBC201</code> → <code>0BEBC201 judged to be TS</code> → <code>Got track: H264</code> → <code>Add track finished</code> → <code>媒体注册:rtsp://__defaultVhost__/rtp/0BEBC201</code>。<code>getMediaList</code> 里 <code>originTypeStr</code> 为 <code>rtp_push</code>，<code>originSock.local_port</code> 为 10000。</p>
+
+<h3>2. zl 自己发 PS 给自己：openRtpServer + startSendRtp</h3>
+<p>用你已经验证过的 gst RTSP 推流 <code>live/test</code> 当源，让 zl 把它打成 PS，用 TCP 主动方式发到自己新开的 TCP 被动端口，收发两个方向一次都验证了：</p>
+<pre><code># 开一个单流端口，同时监听 TCP（被动）
+curl "http://192.168.1.63:8080/index/api/openRtpServer?secret=你的secret&amp;port=0&amp;stream_id=gb_test&amp;tcp_mode=1"
+# 返回 {"code":0,"port":3xxxx}，把端口填到下面的 dst_port
+
+# 把 live/test 以 PS over TCP 发过去（SSRC 用十进制）
+curl "http://192.168.1.63:8080/index/api/startSendRtp?secret=你的secret&amp;vhost=__defaultVhost__&amp;app=live&amp;stream=test&amp;ssrc=1234&amp;dst_url=127.0.0.1&amp;dst_port=3xxxx&amp;is_udp=0"
+
+curl "http://192.168.1.63:8080/index/api/listRtpServer?secret=你的secret"
+ffplay "http://192.168.1.63:8080/rtp/gb_test.live.flv"</code></pre>
+<p>日志关键字：<code>start tcp active send rtp to</code>、<code>startSendRtp rtp success</code>、<code>gb_test judged to be PS</code>、<code>允许RTP推流，ssrc: 000004D2</code>（1234 的十六进制）。</p>
+<div class="callout warn"><div class="title">本地验证时遇到的一个现象</div>
+<p>在同一个源上用相同的 <code>ssrc</code> 再调一次 <code>startSendRtp</code>（发往别处），第一次的发送会被顶掉（<code>ssrc_multi_send</code> 默认 false）；它的 TCP 连接一断，<code>gb_test</code> 这个单流 RtpServer 立刻被删除，日志是 <code>1(end of file), stream_id: gb_test</code>，而不是等 15 秒超时。做多路级联时每路要用不同的 SSRC。</p></div>
+
+<h3>3. 观察 SSRC 过滤</h3>
+<pre><code>curl "http://192.168.1.63:8080/index/api/openRtpServer?secret=你的secret&amp;port=0&amp;stream_id=ssrc_test&amp;ssrc=999"
+curl "http://192.168.1.63:8080/index/api/startSendRtp?secret=你的secret&amp;vhost=__defaultVhost__&amp;app=live&amp;stream=test&amp;ssrc=5678&amp;dst_url=127.0.0.1&amp;dst_port=上一步的port&amp;is_udp=1"
+# 日志：ssrc mismatched, rtp dropped: 5678 != 999 ，流不会注册
+curl "http://192.168.1.63:8080/index/api/updateRtpServerSSRC?secret=你的secret&amp;stream_id=ssrc_test&amp;ssrc=5678"
+# 之后马上出现 judged to be PS 和 媒体注册:...rtp/ssrc_test</code></pre>
+
+<h3>4. 观察超时</h3>
+<pre><code>curl "http://192.168.1.63:8080/index/api/stopSendRtp?secret=你的secret&amp;vhost=__defaultVhost__&amp;app=live&amp;stream=test&amp;ssrc=5678"
+# 大约 15~18 秒后（timeoutSec + 3 秒的检查周期）：
+#   onDetach | 2(RtpProcess timeout), stream_id: ssrc_test
+#   RTP推流器(__defaultVhost__/rtp/ssrc_test)断开,耗时(s):...
+curl "http://192.168.1.63:8080/index/api/listRtpServer?secret=你的secret"   # ssrc_test 已经不在了</code></pre>
+<p>如果配置了 <code>hook.enable=1</code> 和 <code>on_rtp_server_timeout</code>，这时还会收到一个带 <code>local_port</code>、<code>stream_id</code>、<code>tcp_mode</code>、<code>ssrc</code> 的 POST。</p>
+
+<h3>5. 抓问题现场：dumpDir 与 test_rtp</h3>
+<p>接真实国标设备出问题时，把 <code>[rtp_proxy] dumpDir</code> 设成一个目录（例如 <code>/tmp/rtpdump/</code>），复现后拿到 <code>&lt;stream_id&gt;.rtp</code>。这个文件的格式就是"2 字节大端长度 + RTP 包"，<code>tests/test_rtp.cpp</code>（<a class="src" data-path="tests/test_rtp.cpp" data-line="29">loadFile</a>）能读它并按时间戳节奏重新喂给 <code>RtpProcess</code>（流名固定为 <code>rtp/test</code>），可以在 Mac 上反复调试解复用问题。<code>&lt;stream_id&gt;.mpeg</code> 可直接用 <code>ffprobe</code> 检查 PS 是否规范。</p>
+
+<h3>日志关键字速查</h3>
+<table>
+<tr><th>关键字</th><th>含义</th></tr>
+<tr><td><code>允许RTP推流</code> / <code>禁止RTP推流</code></td><td>on_publish 鉴权结果</td></tr>
+<tr><td><code>judged to be PS</code> / <code>judged to be TS</code></td><td>负载格式判定</td></tr>
+<tr><td><code>Got track</code>、<code>Add track finished</code></td><td>PS/TS 里识别出的轨道</td></tr>
+<tr><td><code>ssrc mismatched</code></td><td>SSRC 过滤丢包（RtpServer / RtpSession / RtpTrack 三处都可能打）</td></tr>
+<tr><td><code>Unknown rtp payload type</code></td><td>PT 不在约定里，按 PS/TS 尝试</td></tr>
+<tr><td><code>rtp丢包</code></td><td>PS 负载内丢包，整帧丢弃</td></tr>
+<tr><td><code>解析 ps 异常</code></td><td>libmpeg 断言失败，数据被丢弃</td></tr>
+<tr><td><code>RtpProcess timeout</code>、<code>RTP推流器(...)断开</code></td><td>流超时 / 结束</td></tr>
+<tr><td><code>开始搜索ssrc以便恢复上下文</code>、<code>tcp上下文恢复成功</code></td><td>TCP 长度头错乱与恢复</td></tr>
+<tr><td><code>startSendRtp rtp success</code>、<code>stop send rtp</code></td><td>级联发送开始 / 停止</td></tr>
+</table>
+
+<h2>读源码建议顺序</h2>
+<ol>
+  <li><a class="src" data-path="server/WebApi.cpp" data-line="1491">WebApi.cpp 的 openRtpServer</a>：先看 API 参数，对整个模块的能力有个轮廓。</li>
+  <li><a class="src" data-path="src/Rtp/RtpServer.cpp" data-line="137">RtpServer::start</a>：搞清单流 / 多流两个分支，再回头看同文件的 <code>RtcpHelper</code>。</li>
+  <li><a class="src" data-path="src/Rtp/RtpProcess.cpp" data-line="102">RtpProcess::inputRtp</a> → <code>emitOnPublish</code> → <code>inputFrame</code> → <code>alive</code>：一路流的生命周期全在这个文件里。</li>
+  <li><a class="src" data-path="src/Rtp/GB28181Process.cpp" data-line="71">GB28181Process::inputRtp</a> 和 <code>onRtpDecode</code>，配合 <a class="src" data-path="src/Extension/CommonRtp.cpp" data-line="26">CommonRtpDecoder::inputRtp</a>。</li>
+  <li><a class="src" data-path="src/Rtp/Decoder.cpp" data-line="92">DecoderImp</a>、<a class="src" data-path="src/Rtp/PSDecoder.cpp" data-line="20">PSDecoder</a>、<a class="src" data-path="src/Rtp/TSDecoder.cpp" data-line="35">TSSegment</a>。</li>
+  <li><a class="src" data-path="src/Rtp/RtpSession.cpp" data-line="85">RtpSession</a> 和 <a class="src" data-path="src/Rtp/RtpSplitter.cpp" data-line="45">RtpSplitter</a>：多流模式和 TCP 拆包。</li>
+  <li>发送方向：<a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="583">MultiMediaSourceMuxer::startSendRtp</a> → <a class="src" data-path="src/Rtp/RtpSender.cpp" data-line="38">RtpSender::startSend</a> → <code>onConnect</code> → <code>onFlushRtpList</code>，最后看 <code>RtpCache</code>、<code>PSEncoder</code>、<code>RawEncoder</code> 三个小文件。</li>
+</ol>
+
+</main>
+</body>
+</html>

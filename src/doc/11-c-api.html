@@ -1,0 +1,882 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>C API（mk_api） · zl 源码导读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+
+<h1>C API（mk_api）</h1>
+<div class="page-meta">对应代码：<code>master@d6ee9d41</code> · 涉及目录：<code>api/</code>（<code>include/</code>、<code>source/</code>、<code>tests/</code>），另引用 <code>src/Common/Device.*</code>、<code>src/Common/MediaSink.cpp</code>、<code>ext-codec/H264.cpp</code></div>
+
+<p class="lead">
+<code>api/</code> 目录把 ZLMediaKit（zl）的 C++ 内核包成一套纯 C 接口，编译产物是 <code>libmk_api.so</code>（macOS 上是 <code>libmk_api.dylib</code>）。
+用它可以把 zl 嵌进自己的程序：在本进程里起 RTSP / RTMP / HTTP 等服务，监听推流、播放、录制等事件，自己创建一路流往里写编码好的帧，由 zl 转成各种协议给别人拉。
+对你最有用的是最后一点：RK3588 上 MPP 硬编码出来的 H.264 不必再经过 gst + RTSP 推流这一圈，可以在同一个进程里直接交给 zl。
+这一页先讲 C API 的实现套路（句柄、回调、生命周期），再把 <code>mk_media</code> 这条"自己喂帧"的链路从头追到 Track 就绪。
+</p>
+
+<h2>这一块负责什么</h2>
+
+<p>为什么要有 C 接口：C++ 的类、模板、<code>std::function</code>、异常都没有稳定的二进制接口，换个编译器或标准库版本就可能链不上。C 函数 + 不透明指针的 ABI 是稳定的，任何语言只要能调 C 函数（C、Go 的 cgo、Python 的 ctypes、Java 的 JNI、C# 的 P/Invoke 等）都能用。代价是所有 C++ 对象都要包一层，回调也要从 <code>std::function</code> 转成"函数指针 + <code>void *user_data</code>"。</p>
+
+<p>在整体架构里，mk_api 和 <code>MediaServer</code> 是平级的两个"用户"，都直接调 zl 内核：</p>
+
+<div class="layers">
+  <div class="layer">
+    <div class="box">你的程序（C / Go / Python ...）</div>
+    <div class="box">MediaServer（server/，见 <a href="12-mediaserver.html">12</a>）</div>
+  </div>
+  <div class="layer">
+    <div class="box key">mk_api：api/include/*.h + api/source/*.cpp → libmk_api.so</div>
+  </div>
+  <div class="layer">
+    <div class="box">zl 内核：src/、ext-codec/、webrtc/、srt/</div>
+    <div class="box">ZLToolKit：网络、线程、日志、配置</div>
+  </div>
+</div>
+
+<div class="callout warn">
+<div class="title">mk_api 里没有 HTTP API 和 WebHook</div>
+<p><code>server/</code> 下的 <code>WebApi.cpp</code>、<code>WebHook.cpp</code> 不在 mk_api 里，<code>mk_env_init</code> 也不会调用 <code>installWebApi()</code>。用 C API 写的程序默认没有 <code>/index/api/getMediaList</code> 这类接口，也不会发 hook；事件只能通过 <code>mk_events</code> 回调拿到，HTTP 接口要自己在 <code>on_mk_http_request</code> 里实现（<code>api/tests/server.c</code> 有示例）。另外，<code>http.port</code>、<code>rtsp.port</code> 这些端口配置键是在 <code>server/main.cpp</code> 里定义的（<a class="src" data-path="server/main.cpp" data-line="61"></a>），mk_api 不读它们，端口由 <code>mk_*_server_start(port, ...)</code> 的参数决定。</p>
+</div>
+
+<p>相关编译开关（根目录 <code>CMakeLists.txt</code>）：</p>
+<table>
+<tr><th>开关</th><th>默认</th><th>作用</th><th>位置</th></tr>
+<tr><td><code>ENABLE_API</code></td><td>ON</td><td>编译 <code>api/</code>，产出 <code>mk_api</code></td><td><a class="src" data-path="CMakeLists.txt" data-line="38"></a>、<a class="src" data-path="CMakeLists.txt" data-line="573"></a></td></tr>
+<tr><td><code>ENABLE_API_STATIC_LIB</code></td><td>OFF</td><td>ON 时编成静态库 <code>libmk_api.a</code>，并定义 <code>MediaKitApi_STATIC</code></td><td><a class="src" data-path="CMakeLists.txt" data-line="39"></a>、<a class="src" data-path="api/CMakeLists.txt" data-line="39"></a></td></tr>
+<tr><td><code>ENABLE_TESTS</code></td><td>ON</td><td>编译 <code>api/tests/*.c</code>，每个文件生成一个 <code>api_tester_&lt;文件名&gt;</code></td><td><a class="src" data-path="CMakeLists.txt" data-line="58"></a>、<a class="src" data-path="api/tests/CMakeLists.txt" data-line="26"></a></td></tr>
+</table>
+
+<p>默认（非 iOS、未开静态库）编成动态库 <a class="src" data-path="api/CMakeLists.txt" data-line="45">api/CMakeLists.txt:45</a>，输出到 <code>release/&lt;系统&gt;/&lt;构建类型&gt;/</code>。你在 Mac 上的 <code>release/darwin/Release/</code> 里已经有 <code>libmk_api.dylib</code> 和 <code>api_tester_*</code>；板子的交叉编译用了 <code>-DENABLE_TESTS=OFF</code>，所以只有 <code>libmk_api.so</code>，没有测试程序。注意 <code>MediaServer</code> 并不链接 <code>libmk_api.so</code>（<code>server/CMakeLists.txt</code> 只链接 <code>MK_LINK_LIBRARIES</code>，mk_api 没有把自己加进这个列表），板子上推这个 .so 只有在跑 C API 程序时才需要。</p>
+
+<p>配置方面，mk_api 和 MediaServer 共用同一个全局配置表 <code>mINI::Instance()</code>，<code>mk_env_init</code> 时可以传入 config.ini 的路径或内容。对"自己喂帧"影响最大的是 <code>[general]</code> 段的几个 track 等待参数和 <code>[protocol]</code> 段，见文末<a href="#相关配置项">相关配置项</a>。</p>
+
+<h2>文件地图</h2>
+
+<p>头文件和实现基本一一对应。<code>mk_mediakit.h</code> 是总头文件，把其余头文件全部 include 进来，用户只需 <code>#include "mk_mediakit.h"</code>。</p>
+
+<table>
+<tr><th>头文件 / 实现</th><th>主要句柄 / 函数</th><th>包装的 C++ 对象</th><th>职责</th></tr>
+<tr><td><code>mk_common.h / .cpp</code></td><td><code>mk_config</code>、<code>mk_env_init</code>、<code>mk_*_server_start</code>、<code>mk_stop_all_server</code>、<code>mk_set_option</code></td><td><code>TcpServer</code>、<code>UdpServer</code>、<code>RtpServer</code></td><td>初始化日志、线程池、配置、证书；启动 / 停止各协议服务</td></tr>
+<tr><td><code>mk_events.h / .cpp</code></td><td><code>mk_events</code> 结构体、<code>mk_events_listen</code></td><td><code>NoticeCenter</code> 监听器</td><td>把 zl 的内部广播转成 C 回调</td></tr>
+<tr><td><code>mk_events_objects.h / .cpp</code></td><td><code>mk_media_info</code>、<code>mk_media_source</code>、<code>mk_parser</code>、<code>mk_*_invoker</code>、<code>mk_http_body</code></td><td><code>MediaInfo</code>、<code>MediaSource</code>、<code>Parser</code>、各种 <code>std::function</code></td><td>事件回调参数的访问器；invoker 的执行 / 克隆</td></tr>
+<tr><td><code>mk_media.h / .cpp</code></td><td><code>mk_media</code></td><td><code>MediaHelper</code> → <code>DevChannel</code></td><td>自己创建一路流并喂帧（本页重点）</td></tr>
+<tr><td><code>mk_frame.h / .cpp</code></td><td><code>mk_frame</code>、<code>MKCodecXXX</code>、<code>mk_frame_merger</code>、<code>mk_mpeg_muxer</code>、<code>mk_ps_decoder</code></td><td><code>Frame::Ptr</code></td><td>帧对象；帧合并、TS/PS 封装解封装</td></tr>
+<tr><td><code>mk_track.h / .cpp</code></td><td><code>mk_track</code>、<code>codec_args</code></td><td><code>Track::Ptr</code>、<code>VideoTrackForC</code>、<code>AudioTrackForC</code></td><td>描述一路音频或视频；可挂帧回调</td></tr>
+<tr><td><code>mk_h264_splitter.h / .cpp</code></td><td><code>mk_h264_splitter</code></td><td><code>H264Splitter</code>（继承 <code>HttpRequestSplitter</code>）</td><td>从 H.264 / H.265 裸流里按起始码切出帧</td></tr>
+<tr><td><code>mk_player.h / .cpp</code></td><td><code>mk_player</code></td><td><code>MediaPlayerForC</code> → <code>MediaPlayer</code></td><td>拉流播放器（拿到解封装后的帧）</td></tr>
+<tr><td><code>mk_proxyplayer.h / .cpp</code></td><td><code>mk_proxy_player</code></td><td><code>PlayerProxy</code></td><td>拉流代理：拉进来注册成本地流</td></tr>
+<tr><td><code>mk_pusher.h / .cpp</code></td><td><code>mk_pusher</code></td><td><code>MediaPusher</code></td><td>把本地流推到别的服务器</td></tr>
+<tr><td><code>mk_recorder.h / .cpp</code></td><td><code>mk_flv_recorder</code>、<code>mk_recorder_start</code>、<code>mk_load_mp4_file</code></td><td><code>FlvRecorder</code>、<code>MediaSource::setupRecord</code>、<code>MP4Reader</code></td><td>录制 FLV / HLS / MP4；加载 MP4 点播</td></tr>
+<tr><td><code>mk_rtp_server.h / .cpp</code></td><td><code>mk_rtp_server</code></td><td><code>RtpServer</code></td><td>GB28181 / RTP 收流端口（需 <code>ENABLE_RTPPROXY</code>）</td></tr>
+<tr><td><code>mk_webrtc.h / .cpp</code></td><td><code>mk_webrtc_get_answer_sdp</code>、room keeper</td><td><code>WebRtcPluginManager</code> 等</td><td>WebRTC 信令交换（需 <code>ENABLE_WEBRTC</code>）</td></tr>
+<tr><td><code>mk_httpclient.h / .cpp</code></td><td><code>mk_http_downloader</code>、<code>mk_http_requester</code></td><td><code>HttpDownloader</code>、<code>HttpRequester</code></td><td>HTTP 客户端</td></tr>
+<tr><td><code>mk_tcp.h / .cpp</code>、<code>mk_tcp_private.h</code></td><td><code>mk_tcp_session</code>、<code>mk_tcp_client</code>、<code>mk_buffer</code>、<code>mk_sock_info</code></td><td><code>SessionForC</code>、<code>TcpClientForC</code></td><td>自定义 TCP / WebSocket 服务端和客户端</td></tr>
+<tr><td><code>mk_thread.h / .cpp</code></td><td><code>mk_thread</code>、<code>mk_async_do</code>、<code>mk_sync_do</code>、<code>mk_timer</code>、<code>mk_sem</code>、<code>mk_thread_pool</code></td><td><code>EventPoller</code>、<code>Timer</code>、<code>semaphore</code></td><td>线程切换、定时器、信号量</td></tr>
+<tr><td><code>mk_util.h / .cpp</code></td><td><code>mk_free</code>、<code>mk_ini_*</code>、<code>mk_get_statistic</code>、<code>log_info</code> 等宏</td><td><code>mINI</code>、<code>Logger</code></td><td>杂项工具、配置对象、日志</td></tr>
+<tr><td><code>mk_transcode.h / .cpp</code></td><td><code>mk_decoder</code>、<code>mk_swscale</code>、<code>mk_frame_pix</code></td><td><code>FFmpegDecoder</code>、<code>FFmpegSws</code></td><td>软解码、像素格式转换（需 <code>ENABLE_FFMPEG</code>）</td></tr>
+<tr><td><code>api/tests/*.c</code></td><td>见<a href="#示例程序-api-tests">示例程序</a></td><td>—</td><td>用法示例，兼作冒烟测试</td></tr>
+</table>
+
+<h2>核心关系图</h2>
+
+<p>下图是 C 句柄和 C++ 对象之间的对应关系。左边是你手里的指针，右边是它实际指向的东西：</p>
+
+<figure class="svg-fig">
+  <img src="assets/svg/11-handle-wrap.svg" alt="mk_media、mk_track、mk_frame 是堆上 new 出来的 shared_ptr，分别指向 MediaHelper→DevChannel、VideoTrackForC、FrameFromPtr 或 BufferFromPtr；回调参数是临时对象地址；mk_events_listen 把结构体拷贝到 s_events">
+  <figcaption>图 1 · C 句柄与 C++ 对象：需要释放的句柄都是堆上的 shared_ptr，回调参数只是临时对象的地址</figcaption>
+</figure>
+
+<p>记住两件事就能读懂 api/source 的绝大部分代码：</p>
+<ol>
+  <li>需要你释放的句柄，底层几乎都是 <code>new</code> 出来的 <code>shared_ptr</code>（<code>new X::Ptr(...)</code>），<code>*_release</code> / <code>*_unref</code> 就是 <code>delete</code> 这个 <code>shared_ptr</code>，只减一次引用，对象本身可能还被 zl 内部持有。</li>
+  <li>回调里传给你的句柄（<code>mk_media_info</code>、<code>mk_media_source</code>、各种 invoker），底层是栈上或临时对象的地址，只在回调执行期间有效。</li>
+</ol>
+
+<h2>实现方式：句柄、回调与生命周期</h2>
+
+<h3>不透明句柄</h3>
+
+<p>头文件里每种对象都声明成指向不完整结构体的指针，例如 <a class="src" data-path="api/include/mk_media.h" data-line="25">mk_media.h:25</a> 的 <code>typedef struct mk_media_t *mk_media;</code>。<code>mk_media_t</code> 从来没有定义，用户代码只能传递这个指针、不能解引用。好处是 C++ 侧可以随意改类的成员而不影响 ABI；坏处是类型检查很弱，实现里全靠强转。以 <code>mk_media_create</code> 为例：</p>
+
+<div class="code-title"><a class="src" data-path="api/source/mk_media.cpp" data-line="187">mk_media.cpp:187</a> 句柄就是堆上的 shared_ptr</div>
+<pre><code>API_EXPORT mk_media API_CALL mk_media_create(const char *vhost, const char *app, const char *stream,
+                                             float duration, int hls_enabled, int mp4_enabled) {
+    assert(vhost &amp;&amp; app &amp;&amp; stream);
+    ProtocolOption option;
+    option.enable_hls = hls_enabled;
+    option.enable_mp4 = mp4_enabled;
+
+<span class="hl">    MediaHelper::Ptr *obj(new MediaHelper::Ptr(new MediaHelper(vhost, app, stream, duration, option)));</span>
+    (*obj)-&gt;attachEvent();
+    return (mk_media) obj;
+}</code></pre>
+
+<p>对应的释放：<a class="src" data-path="api/source/mk_media.cpp" data-line="207">mk_media_release</a> 就是 <code>delete obj;</code>。<code>mk_track</code>（<code>new Track::Ptr</code>，<a class="src" data-path="api/source/mk_track.cpp" data-line="79"></a>）、<code>mk_frame</code>（<code>new Frame::Ptr</code>）、<code>mk_player</code>、<code>mk_proxy_player</code>、<code>mk_pusher</code> 都是同一个套路。为什么包一层 <code>shared_ptr</code> 而不是直接返回裸指针：zl 内部大量使用 <code>shared_from_this()</code> 和 <code>weak_ptr</code> 判断对象是否还活着（例如 <code>DevChannel::inputFrame</code> 里的 <code>weak_self</code>），对象必须由 <code>shared_ptr</code> 管理。</p>
+
+<p>由此得出 <code>*_ref</code> 的含义：<code>mk_track_ref</code> / <code>mk_frame_ref</code> 是再 <code>new</code> 一个 <code>shared_ptr</code> 副本（<a class="src" data-path="api/source/mk_track.cpp" data-line="92"></a>、<a class="src" data-path="api/source/mk_frame.cpp" data-line="76"></a>），每个副本都要单独 unref。</p>
+
+<p>也有少数句柄不经过 <code>shared_ptr</code>：<code>mk_h264_splitter</code> 直接是 <code>new H264Splitter</code>（<a class="src" data-path="api/source/mk_h264_splitter.cpp" data-line="84"></a>）；<code>mk_thread</code> 是 <code>EventPoller *</code> 裸指针；事件回调里的句柄是临时对象地址（见下文）。</p>
+
+<h3>导出宏与调用约定</h3>
+
+<div class="code-title"><a class="src" data-path="api/include/mk_common.h" data-line="17">mk_common.h:17</a> API_CALL / API_EXPORT</div>
+<pre><code>#if defined(GENERATE_EXPORT)
+#include "mk_export.h"
+#endif
+
+#if defined(_WIN32) &amp;&amp; defined(_MSC_VER)
+#    define API_CALL __cdecl
+#else
+#    define API_CALL
+#endif
+<span class="c">// ...</span>
+#if defined(_WIN32) &amp;&amp; defined(_MSC_VER)
+#    if !defined(GENERATE_EXPORT)
+#        if defined(MediaKitApi_EXPORTS)
+#            define API_EXPORT __declspec(dllexport)
+#        else
+#            define API_EXPORT __declspec(dllimport)
+#        endif
+#    endif
+#elif !defined(GENERATE_EXPORT)
+<span class="hl">#   define API_EXPORT __attribute__((visibility("default")))</span>
+#endif</code></pre>
+
+<p>在 Linux / macOS 上 <code>API_EXPORT</code> 就是 <code>visibility("default")</code>，<code>API_CALL</code> 为空。MSVC 下 <code>api/CMakeLists.txt</code> 会定义 <code>GENERATE_EXPORT</code>（<a class="src" data-path="api/CMakeLists.txt" data-line="35"></a>），改用 CMake <code>generate_export_header</code> 生成的 <code>mk_export.h</code>（<a class="src" data-path="api/CMakeLists.txt" data-line="66"></a>）。所有头文件都包在 <code>extern "C"</code> 里，导出的是不带 C++ 名字修饰的符号。</p>
+
+<h3>回调：函数指针 + user_data</h3>
+
+<p>C 没有闭包，所以每个回调都配一个 <code>void *user_data</code>，zl 在调用回调时原样传回。带 <code>2</code> 后缀的版本（<code>mk_media_set_on_close2</code>、<code>mk_frame_create2</code>、<code>mk_async_do2</code> ……）多一个 <code>on_user_data_free</code> 参数（<a class="src" data-path="api/include/mk_common.h" data-line="64"></a>），由 zl 在不再需要 user_data 时帮你释放。实现统一用 <code>shared_ptr&lt;void&gt;</code> 加自定义删除器：</p>
+
+<div class="code-title"><a class="src" data-path="api/source/mk_media.cpp" data-line="130">mk_media.cpp:130</a> user_data 交给 shared_ptr&lt;void&gt; 管理</div>
+<pre><code>API_EXPORT void API_CALL mk_media_set_on_close2(mk_media ctx, on_mk_media_close cb, void *user_data, on_user_data_free user_data_free) {
+    assert(ctx);
+    MediaHelper::Ptr *obj = (MediaHelper::Ptr *) ctx;
+<span class="hl">    std::shared_ptr&lt;void&gt; ptr(user_data, user_data_free ? user_data_free : [](void *) {});</span>
+    (*obj)-&gt;setOnClose(cb, std::move(ptr));
+}</code></pre>
+
+<p>没传 <code>user_data_free</code> 时删除器是空函数，user_data 的生命周期由你负责：它必须活得比句柄长（准确地说，要活到最后一次回调结束）。C++ 侧触发回调的地方再把函数指针和 <code>ptr.get()</code> 拼起来调用，例如 <code>MediaHelper::close</code> 里的 <code>_on_close(_on_close_data.get())</code>（<a class="src" data-path="api/source/mk_media.cpp" data-line="64"></a>）。</p>
+
+<h3>回调参数只在回调期间有效</h3>
+
+<p>事件回调给你的句柄是对 C++ 临时对象取地址后强转来的，例如 <code>(mk_media_info) &amp;args</code>、<code>(mk_auth_invoker) &amp;invoker</code>（<a class="src" data-path="api/source/mk_events.cpp" data-line="121"></a>）。回调返回后这些对象就没了。具体规则：</p>
+<ul>
+  <li><b>字符串</b>：<code>mk_media_info_get_app</code> 这类访问器返回的 <code>const char *</code> 指向对象内部，回调外不能用，需要就自己拷贝。少数函数返回 <code>_strdup</code> 出来的新字符串，必须 <code>mk_free</code>，例如 <code>mk_media_source_get_origin_url</code>（<a class="src" data-path="api/source/mk_events_objects.cpp" data-line="256"></a>）。</li>
+  <li><b>invoker</b>：想在别的线程、稍后再回复鉴权结果，先 <code>*_clone</code> 拿一个堆上的副本，用完 <code>*_clone_release</code>。克隆就是 <code>new</code> 一份 <code>std::function</code>：
+<div class="code-title"><a class="src" data-path="api/source/mk_events_objects.cpp" data-line="494">mk_events_objects.cpp:494</a> invoker 克隆 = 堆上拷贝 std::function</div>
+<pre><code>API_EXPORT mk_http_response_invoker API_CALL mk_http_response_invoker_clone(const mk_http_response_invoker ctx){
+    assert(ctx);
+    HttpSession::HttpResponseInvoker *invoker = (HttpSession::HttpResponseInvoker *)ctx;
+    return (mk_http_response_invoker)new HttpSession::HttpResponseInvoker (*invoker);
+}
+
+API_EXPORT void API_CALL mk_http_response_invoker_clone_release(const mk_http_response_invoker ctx){
+    assert(ctx);
+    HttpSession::HttpResponseInvoker *invoker = (HttpSession::HttpResponseInvoker *)ctx;
+    delete invoker;
+}</code></pre>
+  </li>
+  <li><b>mk_track / mk_frame</b>：<code>mk_player</code> 的播放结果回调里的 <code>tracks[]</code> 是 <code>(mk_track) &amp;track</code>（<a class="src" data-path="api/source/mk_player.cpp" data-line="75"></a>），<code>mk_track_add_delegate</code> 回调里的 <code>frame</code> 是 <code>(mk_frame) &amp;frame</code>（<a class="src" data-path="api/source/mk_track.cpp" data-line="135"></a>）。要在回调外使用，调用 <code>mk_track_ref</code> / <code>mk_frame_ref</code>，用完再 unref。</li>
+  <li><b>mk_media_source</b>：<code>mk_media_source_find2</code> 返回的也是裸指针，不持有引用（<a class="src" data-path="api/source/mk_events_objects.cpp" data-line="397"></a>），流一注销就悬空。需要在回调里同步用的场景，优先用带回调的 <code>mk_media_source_find</code>。</li>
+</ul>
+
+<h2>初始化与启动服务</h2>
+
+<p>任何 C API 调用之前，先调一次 <code>mk_env_init</code>。它把 <code>mk_config</code> 结构体（<a class="src" data-path="api/include/mk_common.h" data-line="66"></a>）展开成 <code>mk_env_init2</code> 的 10 个参数：</p>
+
+<table>
+<tr><th>字段</th><th>含义</th></tr>
+<tr><td><code>thread_num</code></td><td>EventPoller（网络线程）和 WorkThreadPool（后台线程）的线程数</td></tr>
+<tr><td><code>log_level</code></td><td>0~4，对应 LTrace ~ LError</td></tr>
+<tr><td><code>log_mask</code></td><td><code>LOG_CONSOLE</code> / <code>LOG_FILE</code> / <code>LOG_CALLBACK</code> 的组合（<a class="src" data-path="api/include/mk_common.h" data-line="50"></a>）</td></tr>
+<tr><td><code>log_file_path</code>、<code>log_file_days</code></td><td>文件日志目录（NULL 时为可执行文件目录下的 <code>log/</code>）、保留天数（0 时按 1 天）</td></tr>
+<tr><td><code>ini_is_path</code>、<code>ini</code></td><td>配置是文件路径还是内容；文件不存在时会把默认配置导出到该路径</td></tr>
+<tr><td><code>ssl_is_path</code>、<code>ssl</code>、<code>ssl_pwd</code></td><td>证书是路径还是内容、证书密码</td></tr>
+</table>
+
+<div class="code-title"><a class="src" data-path="api/source/mk_common.cpp" data-line="95">mk_common.cpp:95</a> mk_env_init2：只会生效一次</div>
+<pre><code>API_EXPORT void API_CALL mk_env_init2(int thread_num,
+                                      <span class="c">// ... 其余参数</span>
+                                      const char *ssl_pwd) {
+    // 确保只初始化一次
+<span class="hl">    static onceToken token([&amp;]() {</span>
+        if (log_mask &amp; LOG_CONSOLE) {
+            // 控制台日志
+            Logger::Instance().add(std::make_shared&lt;ConsoleChannel&gt;("ConsoleChannel", (LogLevel) log_level));
+        }
+        <span class="c">// ... LOG_CALLBACK -&gt; EventChannel，LOG_FILE -&gt; FileChannel</span>
+
+        // 异步日志线程
+        Logger::Instance().setWriter(std::make_shared&lt;AsyncLogWriter&gt;());
+
+        // 设置线程数
+        EventPollerPool::setPoolSize(thread_num);
+        WorkThreadPool::setPoolSize(thread_num);
+
+        if (ini &amp;&amp; ini[0]) {
+            // 设置配置文件
+            if (ini_is_path) {
+                try {
+                    mINI::Instance().parseFile(ini);
+                } catch (std::exception &amp;) {
+                    InfoL &lt;&lt; "dump ini file to:" &lt;&lt; ini;
+                    mINI::Instance().dumpFile(ini);
+                }
+            } else {
+                mINI::Instance().parse(ini);
+            }
+        }
+        <span class="c">// ... ssl: SSL_Initor::Instance().loadCertificate(...)</span>
+    });
+}</code></pre>
+
+<p>几点说明：</p>
+<ul>
+  <li><b>只生效一次</b>：函数体包在 <code>static onceToken</code> 里，第二次调用时参数被静默忽略，不报错。</li>
+  <li><b>线程数必须先定</b>：<code>EventPollerPool::setPoolSize</code> 只有在线程池第一次被使用前调用才有效，所以 <code>mk_env_init</code> 要在任何创建会话、播放器、<code>mk_media</code> 的调用之前。</li>
+  <li><b>配置是合并而不是替换</b>：<code>mINI::parse</code> 只往表里写键值（<a class="src" data-path="3rdpart/ZLToolKit/src/Util/mini.h" data-line="37"></a>），各模块用 <code>onceToken</code> 注册的默认值仍在，ini 里没写的键保持默认。</li>
+  <li><b>和 MediaServer 的差别</b>：MediaServer 用 <code>loadIniConfig</code> 加载配置并广播 <code>kBroadcastReloadConfig</code>（<a class="src" data-path="src/Common/config.cpp" data-line="25"></a>）；这里直接 <code>parseFile</code>，不广播。之后运行时改配置用 <code>mk_ini_set_option</code> / <code>mk_set_option</code>，<code>mk_set_option</code> 会广播热加载（<a class="src" data-path="api/source/mk_common.cpp" data-line="170"></a>），但不存在的键会被拒绝。</li>
+</ul>
+
+<p>启动服务的函数都在 <code>mk_common.h</code>，返回实际监听的端口，失败返回 0（内部 catch 了异常并打 <code>WarnL</code>）。服务器对象存在 <code>mk_common.cpp</code> 顶部的静态变量里（<a class="src" data-path="api/source/mk_common.cpp" data-line="29"></a>），所以每种协议同一时间只能有一个（再调一次会替换旧的）。</p>
+
+<table>
+<tr><th>函数</th><th>声明</th><th>会话类型</th><th>备注</th></tr>
+<tr><td><code>mk_http_server_start(port, ssl)</code></td><td><a class="src" data-path="api/include/mk_common.h" data-line="208"></a></td><td><code>HttpSession</code> / <code>SessionWithSSL&lt;HttpSession&gt;</code></td><td>同时承载 HTTP-FLV、HLS、WebSocket 和你的 <code>on_mk_http_request</code></td></tr>
+<tr><td><code>mk_rtsp_server_start(port, ssl)</code></td><td><a class="src" data-path="api/include/mk_common.h" data-line="222"></a></td><td><code>RtspSession</code></td><td>ssl 取 0 / 1，实现里会被夹到这个范围</td></tr>
+<tr><td><code>mk_rtmp_server_start(port, ssl)</code></td><td><a class="src" data-path="api/include/mk_common.h" data-line="236"></a></td><td><code>RtmpSession</code></td><td></td></tr>
+<tr><td><code>mk_rtp_server_start(port)</code></td><td><a class="src" data-path="api/include/mk_common.h" data-line="248"></a></td><td><code>RtpServer</code></td><td>需 <code>ENABLE_RTPPROXY</code></td></tr>
+<tr><td><code>mk_rtc_server_start(port)</code></td><td><a class="src" data-path="api/include/mk_common.h" data-line="260"></a></td><td><code>WebRtcSession</code>（UDP + TCP 同端口）</td><td>需 <code>ENABLE_WEBRTC</code></td></tr>
+<tr><td><code>mk_signaling_server_start(port, ssl)</code></td><td><a class="src" data-path="api/include/mk_common.h" data-line="270"></a></td><td>WebSocket 信令</td><td></td></tr>
+<tr><td><code>mk_ice_server_start(port)</code></td><td><a class="src" data-path="api/include/mk_common.h" data-line="278"></a></td><td><code>IceSession</code></td><td>成功时也返回 0（<a class="src" data-path="api/source/mk_common.cpp" data-line="330"></a>），不能用返回值判断</td></tr>
+<tr><td><code>mk_srt_server_start(port)</code></td><td><a class="src" data-path="api/include/mk_common.h" data-line="291"></a></td><td><code>SrtSession</code></td><td>需 <code>ENABLE_SRT</code></td></tr>
+<tr><td><code>mk_shell_server_start(port)</code></td><td><a class="src" data-path="api/include/mk_common.h" data-line="305"></a></td><td><code>ShellSession</code></td><td>telnet 调试控制台，见 <a href="12-mediaserver.html">12</a></td></tr>
+<tr><td><code>mk_stop_all_server()</code></td><td><a class="src" data-path="api/include/mk_common.h" data-line="118"></a></td><td>—</td><td>清空上述静态对象，再调用 <code>mk_tcp.cpp</code> 里的 <code>stopAllTcpServer()</code></td></tr>
+</table>
+
+<div class="code-title"><a class="src" data-path="api/source/mk_common.cpp" data-line="193">mk_common.cpp:193</a> 启动 HTTP 服务：失败返回 0</div>
+<pre><code>API_EXPORT uint16_t API_CALL mk_http_server_start(uint16_t port, int ssl) {
+    ssl = MAX(0,MIN(ssl,1));
+    try {
+        http_server[ssl] = std::make_shared&lt;TcpServer&gt;();
+        if(ssl){
+            http_server[ssl]-&gt;start&lt;SessionWithSSL&lt;HttpSession&gt; &gt;(port);
+        } else{
+            http_server[ssl]-&gt;start&lt;HttpSession&gt;(port);
+        }
+        return http_server[ssl]-&gt;getPort();
+    } catch (std::exception &amp;ex) {
+        http_server[ssl] = nullptr;
+        WarnL &lt;&lt; ex.what();
+        return 0;
+    }
+}</code></pre>
+
+<p>和 MediaServer 的 <code>main.cpp</code> 对比：这里没有传监听 IP（用 <code>TcpServer::start</code> 的默认值），也没有 <code>general.listen_ip</code> 的处理。</p>
+
+<h2>事件回调：mk_events</h2>
+
+<p><code>mk_events</code> 是一个函数指针结构体（<a class="src" data-path="api/include/mk_events.h" data-line="21"></a> ~ <a class="src" data-path="api/include/mk_events.h" data-line="331"></a>），填好后调 <code>mk_events_listen(&amp;events)</code>（<a class="src" data-path="api/include/mk_events.h" data-line="342"></a>）。实现分两步：把结构体整个 <code>memcpy</code> 到静态变量 <code>s_events</code>；第一次调用时用 <code>onceToken</code> 往 <code>NoticeCenter</code> 注册一批监听器，监听器里检查对应函数指针是否为空再转调。</p>
+
+<div class="code-title"><a class="src" data-path="api/source/mk_events.cpp" data-line="28">mk_events.cpp:28</a> 拷贝结构体 + 一次性注册监听</div>
+<pre><code>API_EXPORT void API_CALL mk_events_listen(const mk_events *events){
+    if (events) {
+<span class="hl">        memcpy(&amp;s_events, events, sizeof(s_events));</span>
+    } else {
+        memset(&amp;s_events, 0, sizeof(s_events));
+    }
+
+    static onceToken token([]{
+        <span class="c">// ...</span>
+        NoticeCenter::Instance().addListener(&amp;s_tag,Broadcast::kBroadcastMediaPublish,[](BroadcastMediaPublishArgs){
+            if (s_events.on_mk_media_publish) {
+                s_events.on_mk_media_publish((mk_media_info) &amp;args,
+                                             (mk_publish_auth_invoker) &amp;invoker,
+                                             (mk_sock_info) &amp;sender);
+            } else {
+<span class="hl">                invoker("", ProtocolOption());</span>  <span class="c">// ← 没设回调：直接允许推流，用 [protocol] 默认值</span>
+            }
+        });
+
+        NoticeCenter::Instance().addListener(&amp;s_tag,Broadcast::kBroadcastMediaPlayed,[](BroadcastMediaPlayedArgs){
+            if (s_events.on_mk_media_play) {
+                s_events.on_mk_media_play((mk_media_info) &amp;args,
+                                          (mk_auth_invoker) &amp;invoker,
+                                          (mk_sock_info) &amp;sender);
+            }else{
+                invoker("");
+            }
+        });
+        <span class="c">// ...</span>
+    });
+}</code></pre>
+
+<p>这就是为什么 <code>mk_events</code> 结构体可以放在栈上：zl 存的是拷贝。也意味着重新调用 <code>mk_events_listen</code> 可以整体替换回调表，传 NULL 等于全部清空。</p>
+
+<p>下表是全部事件。"对应的 hook"一列是 MediaServer 里 <code>WebHook.cpp</code> 监听同一个广播后发出的 HTTP hook（见 <a href="12-mediaserver.html">12</a>），两者是同一套事件的两种出口：</p>
+
+<table>
+<tr><th>回调</th><th>声明</th><th>内部广播</th><th>没设回调时</th><th>对应的 hook</th></tr>
+<tr><td><code>on_mk_media_changed(regist, sender)</code></td><td><a class="src" data-path="api/include/mk_events.h" data-line="32"></a></td><td><code>kBroadcastMediaChanged</code></td><td>无动作</td><td><code>on_stream_changed</code></td></tr>
+<tr><td><code>on_mk_media_publish(url_info, invoker, sender)</code></td><td><a class="src" data-path="api/include/mk_events.h" data-line="49"></a></td><td><code>kBroadcastMediaPublish</code></td><td>允许</td><td><code>on_publish</code></td></tr>
+<tr><td><code>on_mk_media_play(url_info, invoker, sender)</code></td><td><a class="src" data-path="api/include/mk_events.h" data-line="67"></a></td><td><code>kBroadcastMediaPlayed</code></td><td>允许</td><td><code>on_play</code></td></tr>
+<tr><td><code>on_mk_media_not_found(url_info, sender)</code></td><td><a class="src" data-path="api/include/mk_events.h" data-line="85"></a></td><td><code>kBroadcastNotFoundStream</code></td><td>无动作，播放器等流注册直到超时</td><td><code>on_stream_not_found</code>；返回非 0 时立即关闭播放器（<a class="src" data-path="api/source/mk_events.cpp" data-line="152"></a>）</td></tr>
+<tr><td><code>on_mk_media_no_reader(sender)</code></td><td><a class="src" data-path="api/include/mk_events.h" data-line="96"></a></td><td><code>kBroadcastStreamNoneReader</code></td><td>无动作</td><td><code>on_stream_none_reader</code></td></tr>
+<tr><td><code>on_mk_http_request(parser, invoker, &amp;consumed, sender)</code></td><td><a class="src" data-path="api/include/mk_events.h" data-line="112"></a></td><td><code>kBroadcastHttpRequest</code></td><td>不消费，交给文件服务器</td><td>MediaServer 的 WebApi 也是挂在这个广播上</td></tr>
+<tr><td><code>on_mk_http_access(parser, path, is_dir, invoker, sender)</code></td><td><a class="src" data-path="api/include/mk_events.h" data-line="133"></a></td><td><code>kBroadcastHttpAccess</code></td><td>允许</td><td><code>on_http_access</code></td></tr>
+<tr><td><code>on_mk_http_before_access(parser, path, sender)</code></td><td><a class="src" data-path="api/include/mk_events.h" data-line="153"></a></td><td><code>kBroadcastHttpBeforeAccess</code></td><td>无动作</td><td>—（可改写访问路径）</td></tr>
+<tr><td><code>on_mk_rtsp_get_realm(url_info, invoker, sender)</code></td><td><a class="src" data-path="api/include/mk_events.h" data-line="169"></a></td><td><code>kBroadcastOnGetRtspRealm</code></td><td>不开启 RTSP 专属鉴权</td><td><code>on_rtsp_realm</code></td></tr>
+<tr><td><code>on_mk_rtsp_auth(...)</code></td><td><a class="src" data-path="api/include/mk_events.h" data-line="193"></a></td><td><code>kBroadcastOnRtspAuth</code></td><td>什么都不做（不调用 invoker）</td><td><code>on_rtsp_auth</code></td></tr>
+<tr><td><code>on_mk_record_mp4</code> / <code>on_mk_record_ts</code></td><td><a class="src" data-path="api/include/mk_events.h" data-line="206"></a>、<a class="src" data-path="api/include/mk_events.h" data-line="214"></a></td><td><code>kBroadcastRecordMP4</code> / <code>kBroadcastRecordTs</code></td><td>无动作</td><td><code>on_record_mp4</code> / <code>on_record_ts</code></td></tr>
+<tr><td><code>on_mk_shell_login</code></td><td><a class="src" data-path="api/include/mk_events.h" data-line="222"></a></td><td><code>kBroadcastShellLogin</code></td><td>允许登录</td><td><code>on_shell_login</code></td></tr>
+<tr><td><code>on_mk_flow_report</code></td><td><a class="src" data-path="api/include/mk_events.h" data-line="241"></a></td><td><code>kBroadcastFlowReport</code></td><td>无动作</td><td><code>on_flow_report</code></td></tr>
+<tr><td><code>on_mk_log(level, file, line, function, message)</code></td><td><a class="src" data-path="api/include/mk_events.h" data-line="264"></a></td><td><code>EventChannel::kBroadcastLogEvent</code></td><td>无动作；需 <code>log_mask</code> 含 <code>LOG_CALLBACK</code></td><td>—</td></tr>
+<tr><td><code>on_mk_media_send_rtp_stop</code></td><td><a class="src" data-path="api/include/mk_events.h" data-line="284"></a></td><td><code>kBroadcastSendRtpStopped</code></td><td>无动作</td><td><code>on_send_rtp_stopped</code></td></tr>
+<tr><td><code>on_mk_rtc_sctp_*</code></td><td><a class="src" data-path="api/include/mk_events.h" data-line="294"></a></td><td>WebRTC DataChannel 事件</td><td>无动作</td><td>—</td></tr>
+</table>
+
+<h3>回调在哪个线程执行</h3>
+
+<figure class="svg-fig">
+  <img src="assets/svg/11-event-thread.svg" alt="RtspSession 在连接线程里 NOTICE_EMIT 推流事件，mk_events 监听器同步调用你的 on_mk_media_publish；耗时鉴权时克隆 invoker 交给你的线程，invoker 内部再切回连接线程；日志回调在 async log 线程里经 AsyncLogWriter、EventChannel 调用 on_mk_log">
+  <figcaption>图 2 · 事件回调所在的线程：会话事件在连接线程同步回调，日志回调在 async log 线程</figcaption>
+</figure>
+
+<p><code>NoticeCenter</code> 的广播是同步的：谁 emit，就在谁的线程里依次调用所有监听器。所以：</p>
+<ul>
+  <li>推流 / 播放鉴权、HTTP 请求、流量汇报、not_found 等会话类事件，在该连接所属的 EventPoller 线程里回调。</li>
+  <li>流注册 / 注销、无人观看等流相关事件，一般在流的归属线程里回调。</li>
+  <li><code>on_mk_log</code> 例外：<code>mk_env_init</code> 设置了 <code>AsyncLogWriter</code>，日志在名为 "async log" 的后台线程里写到各个 channel，<code>EventChannel::write</code> 在那里 emit（<a class="src" data-path="3rdpart/ZLToolKit/src/Util/logger.cpp" data-line="279"></a>）。在 <code>on_mk_log</code> 里再打日志会再次触发回调，小心递归。</li>
+</ul>
+<p>结论：回调里不要做阻塞操作（查数据库、发同步 HTTP 请求）。阻塞的是 zl 的网络线程，这个线程上的所有连接都会卡住。要做耗时鉴权，就 <code>mk_publish_auth_invoker_clone</code> / <code>mk_auth_invoker_clone</code> 后丢到自己的线程，做完再 <code>*_do</code> 和 <code>*_clone_release</code>。</p>
+
+<h3>鉴权 invoker 怎么回复</h3>
+<ul>
+  <li>播放鉴权：<code>mk_auth_invoker_do(ctx, err_msg)</code>（<a class="src" data-path="api/include/mk_events_objects.h" data-line="531"></a>），<code>err_msg</code> 为 NULL 或空串表示允许，否则拒绝并把它当作原因（实现见 <a class="src" data-path="api/source/mk_events_objects.cpp" data-line="604"></a>）。</li>
+  <li>推流鉴权：<code>mk_publish_auth_invoker_do(ctx, err_msg, enable_hls, enable_mp4)</code>（<a class="src" data-path="api/include/mk_events_objects.h" data-line="492"></a>）可以顺便决定这路流是否转 HLS / 录 MP4；<code>_do2</code> 接收一个 <code>mk_ini</code>，可以设置任意 <code>ProtocolOption</code> 字段。</li>
+  <li>每个 invoker 只能调用一次。忘了调用，对端会一直等待直到超时。</li>
+</ul>
+
+<h2>自己产生一路流：mk_media</h2>
+
+<p><code>mk_media</code> 是 C API 里"主动产生流"的入口：你提供编码好的帧，zl 负责转成 RTSP、RTMP、HTTP-FLV、HLS、WebRTC 等各种协议，并可选录制。它对应的 C++ 类是 <code>DevChannel</code>（<a class="src" data-path="src/Common/Device.h" data-line="48"></a>），一个带了几个便捷输入函数的 <code>MultiMediaSourceMuxer</code>。<code>MultiMediaSourceMuxer</code> 和 Track 就绪机制在 <a href="01-mediasource.html">01</a>、<a href="02-frame-track-codec.html">02</a> 已经详细讲过，这里只讲从 C 接口进来的那段路。</p>
+
+<figure class="svg-fig">
+  <img src="assets/svg/11-media-feed.svg" alt="你的线程依次调用 mk_media_create、mk_media_init_track、mk_media_init_complete、mk_frame_create、mk_media_input_frame；前三个通过 sync 在 poller 线程执行，input_frame 通过 async 投递，帧在 poller 线程里经 MediaSink、H264Track、checkTrackIfReady、emitAllTrackReady 后注册 MediaSource 并回调 on_regist">
+  <figcaption>图 3 · mk_media 的调用顺序：上面是你的线程，下面是这路流绑定的 poller 线程</figcaption>
+</figure>
+
+<h3>完整调用顺序</h3>
+
+<ol class="steps">
+  <li><b>初始化环境</b>：<code>mk_env_init(&amp;cfg)</code>，按需 <code>mk_rtsp_server_start</code> 等。没有起任何服务也能创建流，只是外部拉不到。</li>
+  <li><b>创建媒体源</b>：<code>mk_media_create(vhost, app, stream, duration, hls_enabled, mp4_enabled)</code>（<a class="src" data-path="api/include/mk_media.h" data-line="47"></a>）。直播时 <code>duration</code> 填 0。<code>ProtocolOption option;</code> 的默认构造会读取当前 <code>[protocol]</code> 段的所有配置（<a class="src" data-path="src/Common/MediaSource.cpp" data-line="57"></a>），然后用参数覆盖 <code>enable_hls</code>、<code>enable_mp4</code>。要细调其他协议开关就用 <code>mk_media_create2</code> 传一个 <code>mk_ini</code>（<a class="src" data-path="api/include/mk_media.h" data-line="68"></a>）。
+    <p><code>MediaHelper</code> 构造时从线程池挑一个 EventPoller，并在这个线程里同步创建 <code>DevChannel</code>，之后这路流的所有操作都在这个线程上：</p>
+<div class="code-title"><a class="src" data-path="api/source/mk_media.cpp" data-line="22">mk_media.cpp:22</a> 绑定一个 poller，在它上面创建 DevChannel</div>
+<pre><code>    MediaHelper(const char *vhost, const char *app, const char *stream, float duration, const ProtocolOption &amp;option) {
+<span class="hl">        _poller = EventPollerPool::Instance().getPoller();</span>
+        // 在poller线程中创建DevChannel(MultiMediaSourceMuxer)对象，确保严格的线程安全限制
+        auto tuple = MediaTuple{vhost, app, stream};
+<span class="hl">        _poller-&gt;sync([&amp;]() { _channel = std::make_shared&lt;DevChannel&gt;(tuple, duration, option); });</span>
+    }</code></pre>
+    <p>紧接着 <code>attachEvent()</code> 把 <code>MediaHelper</code> 自己设为 <code>DevChannel</code> 的事件监听者（<a class="src" data-path="api/source/mk_media.cpp" data-line="32"></a>），这样外部的关闭、seek、注册通知都会回到 <code>MediaHelper</code>，再转给你的 C 回调。<code>MediaHelper::getOwnerPoller</code> 返回的就是这个 <code>_poller</code>（<a class="src" data-path="api/source/mk_media.cpp" data-line="109"></a>）。</p>
+  </li>
+  <li><b>描述轨道</b>：<code>mk_track_create(MKCodecH264, &amp;args)</code>（<a class="src" data-path="api/include/mk_track.h" data-line="55"></a>）。<code>codec_args</code> 是一个联合体（<a class="src" data-path="api/include/mk_track.h" data-line="30"></a>），视频填 <code>width / height / fps</code>，音频填 <code>channels / sample_rate</code>。H.264 / H.265 的宽高可以填 0，后面会从 SPS 里解析；<code>api/tests/h264_media_server.c</code> 就是全填 0（<a class="src" data-path="api/tests/h264_media_server.c" data-line="195"></a>）。</li>
+  <li><b>加轨道</b>：<code>mk_media_init_track(media, track)</code> → <code>DevChannel::addTrack</code>，在 poller 线程里 <code>sync</code> 执行 <code>MediaSink::addTrack</code>（<a class="src" data-path="src/Common/Device.cpp" data-line="153"></a>）。注意 <code>MediaSink</code> 存的是 <code>track_in-&gt;clone()</code>（<a class="src" data-path="src/Common/MediaSink.cpp" data-line="46"></a>），不是你传进去的那个对象，所以加完就可以 <code>mk_track_unref</code>。</li>
+  <li><b>声明加完了</b>：<code>mk_media_init_complete(media)</code> → <code>addTrackCompleted</code> → <code>setMaxTrackCount(当前轨道数)</code>（<a class="src" data-path="src/Common/MediaSink.cpp" data-line="178"></a>）。不调用的话，只有一路视频时 zl 会多等 <code>wait_add_track_ms</code>（默认 3 秒）看你会不会再加音频。</li>
+  <li><b>设置回调</b>：至少设置 <code>mk_media_set_on_close</code>（原因见<a href="#关闭与释放">关闭与释放</a>），按需设置 <code>mk_media_set_on_regist</code> 得知流何时注册成功。</li>
+  <li><b>循环喂帧</b>：每拿到一帧，<code>mk_frame_create</code> → <code>mk_media_input_frame</code> → <code>mk_frame_unref</code>。<code>mk_media_input_frame</code> 可以在任意线程调用，下面细讲。</li>
+  <li><b>就绪与注册</b>：第一组 SPS + PPS 进来后 H264Track 变为就绪，所有轨道就绪后 <code>MultiMediaSourceMuxer</code> 创建各协议的 MediaSource 并注册，此时 <code>on_mk_media_changed</code>、<code>mk_media_set_on_regist</code> 的回调被触发，外部就能拉流了。</li>
+  <li><b>结束</b>：停止喂帧后 <code>mk_media_release(media)</code>，流随之注销。</li>
+</ol>
+
+<h3>mk_media_input_frame 做了什么</h3>
+
+<div class="code-title"><a class="src" data-path="src/Common/Device.cpp" data-line="142">Device.cpp:142</a> 切到 poller 线程再输入；返回值恒为 true</div>
+<pre><code>bool DevChannel::inputFrame(const Frame::Ptr &amp;frame) {
+<span class="hl">    auto cached_frame = Frame::getCacheAbleFrame(frame);</span>
+    weak_ptr&lt;MultiMediaSourceMuxer&gt; weak_self = shared_from_this();
+<span class="hl">    getOwnerPoller(MediaSource::NullMediaSource())-&gt;async([weak_self, cached_frame]() {</span>
+        if (auto strong_self = weak_self.lock()) {
+            strong_self-&gt;MultiMediaSourceMuxer::inputFrame(cached_frame);
+        }
+    });
+    return true;
+}</code></pre>
+
+<ul>
+  <li><b>线程安全靠切线程</b>：真正的处理被 <code>async</code> 投递到这路流的 poller 线程，所以你可以在编码线程里直接调用，不需要加锁。</li>
+  <li><b>为什么要 <code>getCacheAbleFrame</code></b>：异步执行时你那边的缓冲可能已经被复用了。如果帧不可缓存（指向外部内存），这里会拷贝一份（<a class="src" data-path="src/Extension/Frame.cpp" data-line="34"></a>）；如果已经可缓存（例如用带释放回调的 <code>mk_frame_create</code> 创建的），就不拷贝。</li>
+  <li><b>返回值没有意义</b>：<code>mk_media_input_frame</code> 声明说"1 成功 0 失败"，实际 <code>DevChannel::inputFrame</code> 恒返回 <code>true</code>，Track 未就绪、帧被丢弃等情况你都感知不到，只能看日志。</li>
+  <li><b>没有背压</b>：<code>async</code> 只是往 poller 的任务队列里塞，生产速度超过处理速度时队列会一直涨。正常的实时编码不会有问题；如果你从文件读裸流，要自己按帧率节流（<code>h264_media_server.c</code> 每帧 <code>usleep(40 * 1000)</code>，<a class="src" data-path="api/tests/h264_media_server.c" data-line="26"></a>）。</li>
+</ul>
+
+<h3>帧的创建与数据所有权</h3>
+
+<p><code>mk_frame_create(codec_id, dts, pts, data, size, cb, user_data)</code>（<a class="src" data-path="api/include/mk_frame.h" data-line="76"></a>）。<code>codec_id</code> 用 <code>MKCodecH264</code> 等常量，它们是由 <code>CODEC_MAP</code> 宏生成的全局 <code>const int</code>（<a class="src" data-path="api/source/mk_frame.cpp" data-line="19"></a>），值与 C++ 的 <code>CodecId</code> 一致：H264=0、H265=1、AAC=2、G711A=3、G711U=4、Opus=5（<a class="src" data-path="src/Extension/Frame.h" data-line="36"></a>）。时间戳单位是毫秒。</p>
+
+<div class="code-title"><a class="src" data-path="api/source/mk_frame.cpp" data-line="49">mk_frame.cpp:49</a> cb 为空时引用外部内存；有 cb 时零拷贝持有</div>
+<pre><code>static mk_frame mk_frame_create_complex(int codec_id, uint64_t dts, uint64_t pts, const char *data, size_t size,
+                                        on_mk_frame_data_release cb, std::shared_ptr&lt;void&gt; user_data) {
+    if (!cb) {
+        // no cacheable
+<span class="hl">        return (mk_frame) new Frame::Ptr(Factory::getFrameFromPtr((CodecId)codec_id, data, size, dts, pts));</span>
+    }
+    // cacheable
+    auto buffer = std::make_shared&lt;BufferFromPtr&gt;((char *)data, size, cb, std::move(user_data));
+<span class="hl">    return (mk_frame) new Frame::Ptr(Factory::getFrameFromBuffer((CodecId)codec_id, std::move(buffer), dts, pts));</span>
+}</code></pre>
+
+<p>两种方式的区别：</p>
+<table>
+<tr><th></th><th><code>cb == NULL</code></th><th><code>cb != NULL</code></th></tr>
+<tr><td>创建时</td><td>不拷贝，只记录指针（头文件注释说"内部会拷贝"，拷贝实际发生在下一步）</td><td>不拷贝，<code>BufferFromPtr</code> 持有指针（<a class="src" data-path="api/source/mk_frame.cpp" data-line="25"></a>）</td></tr>
+<tr><td><code>mk_media_input_frame</code> 时</td><td><code>getCacheAbleFrame</code> 拷贝一份</td><td>已是可缓存帧，不拷贝</td></tr>
+<tr><td>你的缓冲何时可复用</td><td><code>mk_media_input_frame</code> 返回后</td><td>zl 调用 <code>cb(user_data, ptr)</code> 之后</td></tr>
+<tr><td>cb 在哪个线程、什么时候调</td><td>—</td><td><code>BufferFromPtr</code> 析构时，即最后一个引用释放时。可能在 zl 的任意线程，时间不确定（帧可能被缓存在未就绪队列、帧合并器、录制器里）</td></tr>
+</table>
+
+<p>对 MPP 这种来自内存池的输出缓冲，零拷贝看起来诱人，但释放时机不受你控制，池子可能被 zl 占满导致编码阻塞。码流一帧通常只有几十 KB，<b>建议先用 <code>cb = NULL</code> 让 zl 拷贝</b>，确有性能瓶颈再考虑零拷贝，并确保释放回调线程安全。</p>
+
+<h3>Track 什么时候就绪</h3>
+
+<p>这是"喂了帧却拉不到流"最常见的原因。用 <code>mk_track_create</code> 创建的视频轨道是 <code>VideoTrackForC</code>，它自称永远就绪，但加进 <code>MediaSink</code> 时会被 clone 成真正的 <code>H264Track</code>：</p>
+
+<div class="code-title"><a class="src" data-path="api/source/mk_track.cpp" data-line="46">mk_track.cpp:46</a> clone 时转成真正的编码 Track</div>
+<pre><code>    bool ready() const override {
+        return true;
+    }
+
+    Track::Ptr clone() const override {
+        auto track_in = std::shared_ptr&lt;Track&gt;(const_cast&lt;VideoTrackForC *&gt;(this)-&gt;shared_from_this());
+<span class="hl">        return Factory::getTrackByAbstractTrack(track_in);</span>
+    }</code></pre>
+
+<p><code>Factory::getTrackByAbstractTrack</code> 对视频按 codec 新建一个空的 <code>H264Track</code>（<a class="src" data-path="src/Extension/Factory.cpp" data-line="102"></a>），它没有 SPS / PPS，<code>ready()</code> 为 false（<a class="src" data-path="ext-codec/H264.cpp" data-line="399"></a>）。只有当码流里真的出现 SPS 和 PPS 时它才就绪。</p>
+
+<div class="code-title"><a class="src" data-path="ext-codec/H264.cpp" data-line="541">H264.cpp:541</a> 缓存 SPS/PPS，关键帧前自动补配置帧</div>
+<pre><code>bool H264Track::inputFrame_l(const Frame::Ptr &amp;frame) {
+    int type = H264_TYPE(frame-&gt;data()[frame-&gt;prefixSize()]);
+    if (type == H264Frame::NAL_AUD) {
+        // AUD帧丢弃
+        return false;
+    }
+    bool was_ready = ready();
+    bool ret = true;
+    switch (type) {
+        case H264Frame::NAL_SPS: {
+<span class="hl">            _sps = string(frame-&gt;data() + frame-&gt;prefixSize(), frame-&gt;size() - frame-&gt;prefixSize());</span>
+            _latest_is_sps = true;
+            ret = VideoTrack::inputFrame(frame);
+            break;
+        }
+        case H264Frame::NAL_PPS: {
+<span class="hl">            _pps = string(frame-&gt;data() + frame-&gt;prefixSize(), frame-&gt;size() - frame-&gt;prefixSize());</span>
+            _latest_is_pps = true;
+            ret = VideoTrack::inputFrame(frame);
+            break;
+        }
+        default:
+            <span class="c">// ...</span>
+            // 判断是否是I帧, 并且如果是,那判断前面是否插入过config帧, 如果插入过就不插入了
+            if (frame-&gt;keyFrame() &amp;&amp; !latestIsConfigFrame()) {
+<span class="hl">                insertConfigFrame(frame);</span>
+            }
+            <span class="c">// ...</span>
+            ret = VideoTrack::inputFrame(frame);
+            break;
+    }
+    <span class="c">// ...</span>
+}</code></pre>
+
+<p>另外 <code>H264Track::inputFrame</code>（<a class="src" data-path="ext-codec/H264.cpp" data-line="403"></a>）在未就绪、或帧首个 NALU 不是 I / P 片时，会先按起始码把一帧拆成多个 NALU 再逐个处理。所以"SPS + PPS + IDR 粘在一个 buffer 里"一次喂进去也没问题。</p>
+
+<p>就绪判断在 <code>MediaSink::checkTrackIfReady</code>（<a class="src" data-path="src/Common/MediaSink.cpp" data-line="106"></a>）。未就绪期间收到的帧缓存在 <code>_frame_unread</code>，超过 <code>unready_frame_cache</code>（默认 100）帧就整体清空（<a class="src" data-path="src/Common/MediaSink.cpp" data-line="63"></a>）；超过 <code>wait_track_ready_ms</code>（默认 10 秒）还没就绪的轨道会被丢掉，一个轨道都不剩时直接抛 <code>"no vaild track data"</code>（<a class="src" data-path="src/Common/MediaSink.cpp" data-line="232"></a>），这路流就不会注册。</p>
+
+<div class="code-title"><a class="src" data-path="src/Common/MediaSink.cpp" data-line="139">MediaSink.cpp:139</a> 超时与单轨道等待</div>
+<pre><code>    if (!_all_track_ready) {
+        GET_CONFIG(uint32_t, kMaxWaitReadyMS, General::kWaitTrackReadyMS);
+        if (_ticker.elapsedTime() &gt; kMaxWaitReadyMS) {
+            // 如果超过规定时间，那么不再等待并忽略未准备好的Track
+            emitAllTrackReady();
+            return;
+        }
+
+        if (!_track_ready_callback.empty()) {
+            // 在超时时间内，如果存在未准备好的Track，那么继续等待
+            return;
+        }
+        <span class="c">// ...</span>
+<span class="hl">        if (_track_map.size() == _max_track_size) {</span>
+            // 如果已经添加了音视频Track，并且不存在未准备好的Track，那么说明所有Track都准备好了
+            emitAllTrackReady();
+            return;
+        }
+
+        GET_CONFIG(uint32_t, kMaxAddTrackMS, General::kWaitAddTrackMS);
+        if (_track_map.size() == 1 &amp;&amp; (_ticker.elapsedTime() &gt; kMaxAddTrackMS || !_enable_audio)) {
+            // 如果只有一个Track，那么在该Track添加后，我们最多还等待若干时间(可能后面还会添加Track)
+            emitAllTrackReady();
+            return;
+        }
+    }</code></pre>
+
+<p>这里也解释了 <code>mk_media_init_complete</code> 的作用：它让 <code>_max_track_size</code> 等于实际轨道数，于是 <code>_track_map.size() == _max_track_size</code> 立刻成立，不用再等 3 秒。还有一点：所有轨道就绪之后再调用 <code>mk_media_init_track</code> 会被忽略并打印 <code>"add track too late"</code>（<a class="src" data-path="src/Common/MediaSink.cpp" data-line="36"></a>），所以音视频轨道要在第一帧之前一次加齐。</p>
+
+<h3>时间戳</h3>
+<ul>
+  <li>单位是<b>毫秒</b>。<code>dts</code> 要单调递增；没有 B 帧时 <code>pts = dts</code>。实时编码一般关闭 B 帧。</li>
+  <li><code>mk_media_input_frame</code> 不会帮你补时间戳。只有旧接口 <code>mk_media_input_h264</code> 在 <code>dts == 0</code> 时用内部的平滑计时器生成（<a class="src" data-path="src/Common/Device.cpp" data-line="76"></a>）。用 <code>mk_media_input_frame</code> 时全填 0 会导致下游时间戳全部错误。</li>
+  <li>起始值不重要。zl 转协议时是否改写时间戳由 <code>[protocol] modify_stamp</code> 决定，默认 2：用源时间戳的增量，并纠正跳变和回退。</li>
+  <li>最简单的做法是参考 <code>h264_media_server.c</code>：用 <code>mk_util_get_current_millisecond()</code> 作为 dts 和 pts（<a class="src" data-path="api/tests/h264_media_server.c" data-line="32"></a>）。如果编码器给了自己的时间戳（MPP 的 packet pts 通常来自你送进去的 frame pts），换算成毫秒后用它更稳，避免采集抖动被放大。</li>
+</ul>
+
+<h3>SPS/PPS 与关键帧</h3>
+<ul>
+  <li>数据必须是 <b>Annex-B</b> 格式，每个 NALU 前有 <code>00 00 01</code> 或 <code>00 00 00 01</code> 起始码（<a class="src" data-path="api/include/mk_media.h" data-line="169">mk_media.h:169</a> 的注释）。如果你拿到的是 4 字节长度前缀的 AVCC 格式，要先把长度换成起始码。</li>
+  <li>第一组 SPS / PPS 必须在第一个 IDR 之前或与它一起进来，否则 Track 不就绪，前面的帧被缓存直到上限，超时后整路流失败。</li>
+  <li>编码器只在开头输出一次 SPS / PPS 也可以：<code>H264Track</code> 会记住它们，之后每个 IDR 前如果没有紧跟配置帧，就自动插入（<a class="src" data-path="ext-codec/H264.cpp" data-line="592"></a>）。</li>
+  <li>GOP 长度决定新观众的起播延迟：播放端要从关键帧开始解码，zl 的环形缓冲会缓存最近的 GOP 给新加入的播放器。直播一般 1~2 秒一个 IDR。</li>
+  <li><code>MK_FRAME_FLAG_IS_KEY</code> 等标志（<a class="src" data-path="api/include/mk_frame.h" data-line="23"></a>）是通过 <code>mk_frame_get_flags</code> 读出来的，创建帧时不需要也不能设置；是否关键帧由 H264 插件解析 NALU 类型得出。</li>
+</ul>
+
+<h3>关闭与释放</h3>
+
+<p>"关闭"有两个方向：</p>
+<ul>
+  <li><b>你主动结束</b>：停止喂帧，调用 <code>mk_media_release</code>。它只是 <code>delete</code> 句柄里的 <code>shared_ptr</code>；<code>DevChannel</code> 的异步任务只持有 <code>weak_ptr</code>，所以不会因为还有排队的帧而卡住。</li>
+  <li><b>外部要求关闭</b>：例如别人调了 MediaServer 风格的 close_stream、或者你调了 <code>mk_media_source_close</code>。zl 会回调 <code>MediaHelper::close</code>：
+<div class="code-title"><a class="src" data-path="api/source/mk_media.cpp" data-line="64">mk_media.cpp:64</a> 没设 on_close 就关不掉</div>
+<pre><code>    bool close(MediaSource &amp;sender) override {
+        if (!_on_close) {
+            // 未设置回调，没法关闭
+<span class="hl">            WarnL &lt;&lt; "请使用mk_media_set_on_close函数设置回调函数!";</span>
+            return false;
+        }
+        // 请在回调中调用mk_media_release函数释放资源,否则MediaSource::close()操作不会生效
+        _on_close(_on_close_data.get());
+        WarnL &lt;&lt; "close media: " &lt;&lt; sender.getUrl();
+        return true;
+    }</code></pre>
+  mk_media 是"主动产生的流"，zl 不能替你停止喂帧，只能通知你。头文件的说明见 <a class="src" data-path="api/include/mk_events_objects.h" data-line="165">mk_events_objects.h:165</a>：请在回调里释放对象。如果你的喂帧线程还在用这个句柄，不要直接在回调里 <code>mk_media_release</code>，而是设置标志，让喂帧线程退出后再释放，避免喂帧线程用到已释放的句柄。</li>
+</ul>
+
+<h3>接 RK3588 MPP 硬编码</h3>
+
+<p>你现在的链路是 <code>gst videotestsrc ! mpph264enc ! h264parse ! rtspclientsink</code> 推到本机 MediaServer。改用 mk_api 后，编码输出在本进程里直接交给 zl，省掉 RTP 打包、TCP 回环、RTSP 解包这一圈，也少一个进程。代价是编码程序和流媒体服务绑在一个进程里：你的代码崩了，所有观众一起断；而且 MediaServer 的 HTTP API、WebHook 没有了（见本页开头的提示）。如果想保留 MediaServer，可以参考 <code>api/tests/h264_pusher.c</code>：在本进程里用 <code>mk_media</code> 产生流，流注册后用 <code>mk_pusher_create_src</code> 推给板子上的 MediaServer（<a class="src" data-path="api/tests/h264_pusher.c" data-line="68"></a>）。</p>
+
+<p>下面的示例只展示 zl 这一侧的调用顺序。MPP 的部分写成注释，因为 MPP 的接口不在本仓库里，具体取 packet、取 SPS/PPS 的方式请按你现有的 MPP 封装来（未在本仓库核实）。所用的 zl 函数签名都与头文件一致。</p>
+
+<div class="code-title">示例（非仓库代码）：MPP 编码输出喂给 zl</div>
+<pre><code>#include &lt;stdint.h&gt;
+#include "mk_mediakit.h"
+
+typedef struct {
+    mk_media media;
+    volatile int stop;
+} app_ctx;
+
+<span class="c">// 外部要求关闭（例如 mk_media_source_close）时在 zl 的线程里被调用：只置标志</span>
+static void API_CALL on_media_close(void *user_data) {
+    app_ctx *app = (app_ctx *)user_data;
+    app-&gt;stop = 1;
+}
+
+static void API_CALL on_media_regist(void *user_data, mk_media_source sender, int regist) {
+    log_info("%s %s/%s/%s", regist ? "regist" : "unregist",
+             mk_media_source_get_schema(sender), mk_media_source_get_app(sender),
+             mk_media_source_get_stream(sender));
+}
+
+int main(void) {
+    mk_config cfg = {
+        .thread_num = 0,
+        .log_level = 1,                 <span class="c">// 0~4 = LTrace~LError</span>
+        .log_mask = LOG_CONSOLE,
+        .log_file_path = NULL,
+        .log_file_days = 0,
+        .ini_is_path = 1,
+        .ini = "/userdata/zlm/config.ini",
+        .ssl_is_path = 1,
+        .ssl = NULL,
+        .ssl_pwd = NULL,
+    };
+    mk_env_init(&amp;cfg);
+    mk_rtsp_server_start(554, 0);
+    mk_rtmp_server_start(1935, 0);
+    mk_http_server_start(8080, 0);
+
+    app_ctx app = {0};
+    app.media = mk_media_create("__defaultVhost__", "live", "mpp", 0, 0, 0);
+
+    codec_args v = {0};
+    v.video.width = 1920;
+    v.video.height = 1080;
+    v.video.fps = 30;
+    mk_track track = mk_track_create(MKCodecH264, &amp;v);
+    mk_media_init_track(app.media, track);
+    mk_media_init_complete(app.media);   <span class="c">// 只有视频：省掉 3 秒等待</span>
+    mk_track_unref(track);               <span class="c">// MediaSink 里存的是 clone</span>
+
+    mk_media_set_on_close(app.media, on_media_close, &amp;app);
+    mk_media_set_on_regist(app.media, on_media_regist, NULL);
+
+    <span class="c">// 1. 先送一次 SPS/PPS（如果你的 MPP 配置不会在每个 IDR 前输出头信息）：</span>
+    <span class="c">//    const char *hdr; size_t hdr_len;  从 MPP 取编码头，Annex-B 格式</span>
+    <span class="c">//    mk_frame f = mk_frame_create(MKCodecH264, ts, ts, hdr, hdr_len, NULL, NULL);</span>
+    <span class="c">//    mk_media_input_frame(app.media, f); mk_frame_unref(f);</span>
+
+    while (!app.stop) {
+        <span class="c">// 2. 从 MPP 取一个编码好的 packet（伪代码）：</span>
+        const char *data = NULL;   <span class="c">// packet 数据，Annex-B</span>
+        size_t len = 0;
+        uint64_t pts_ms = 0;       <span class="c">// 换算成毫秒；无 B 帧时 dts = pts</span>
+        <span class="c">// ... get_mpp_packet(&amp;data, &amp;len, &amp;pts_ms);</span>
+        if (!data || !len) {
+            continue;
+        }
+        <span class="c">// cb = NULL：mk_media_input_frame 内部拷贝，返回后即可归还 MPP packet</span>
+        mk_frame frame = mk_frame_create(MKCodecH264, pts_ms, pts_ms, data, len, NULL, NULL);
+        mk_media_input_frame(app.media, frame);   <span class="c">// 返回值恒为 1，不用判断</span>
+        mk_frame_unref(frame);
+        <span class="c">// ... put_mpp_packet(...);</span>
+    }
+
+    mk_media_release(app.media);
+    mk_stop_all_server();
+    return 0;
+}</code></pre>
+
+<div class="callout tip">
+<div class="title">端口冲突</div>
+<p>示例用的 554 / 1935 / 8080 和板子上正在跑的 MediaServer 相同。两者不能同时监听同一端口，试验前先 <code>pkill -f "MediaServer -d"</code>，或者给示例换一组端口。</p>
+</div>
+
+<p>想要不经过编码器、直接给 YUV：<code>mk_media_input_yuv</code>（<a class="src" data-path="api/include/mk_media.h" data-line="222"></a>）会在 zl 里用 x264 软编码，需要编译时 <code>ENABLE_X264</code>，否则只打印警告（<a class="src" data-path="src/Common/Device.cpp" data-line="27"></a>）。在 RK3588 上用 CPU 软编 1080p 不划算，硬编码后再喂帧才是正路。</p>
+
+<h2>其他模块</h2>
+
+<table>
+<tr><th>模块</th><th>主要函数</th><th>底层对象</th><th>要点</th></tr>
+<tr><td>mk_player</td><td><code>mk_player_create / play / set_on_result / set_on_shutdown / release</code></td><td><code>MediaPlayer</code></td><td>播放结果回调给出 <code>tracks[]</code>，在 track 上 <code>mk_track_add_delegate</code> 拿帧；可配合 mk_decoder 解码</td></tr>
+<tr><td>mk_proxyplayer</td><td><code>mk_proxy_player_create(1~4) / play / set_on_close / set_on_play_result</code></td><td><code>PlayerProxy</code></td><td>拉流并注册成本地流，等价于 MediaServer 的 addStreamProxy；<code>create</code> 默认无限重试（<a class="src" data-path="api/source/mk_proxyplayer.cpp" data-line="26"></a>）</td></tr>
+<tr><td>mk_pusher</td><td><code>mk_pusher_create / create_src / publish / set_on_result</code></td><td><code>MediaPusher</code></td><td><code>create_src</code> 直接用一个 <code>mk_media_source</code>，常在 on_regist 回调里调用</td></tr>
+<tr><td>mk_recorder</td><td><code>mk_recorder_start / stop / is_recording</code>、<code>mk_flv_recorder_*</code>、<code>mk_load_mp4_file</code></td><td><code>MediaSource::setupRecord</code></td><td><code>type</code> 取值同 <code>Recorder::type</code>（0 HLS、1 MP4、2 HLS-fMP4、3 fMP4、4 TS）；开始 / 停止在流的线程里 <code>sync</code> 执行（<a class="src" data-path="api/source/mk_recorder.cpp" data-line="59"></a>）</td></tr>
+<tr><td>mk_rtp_server</td><td><code>mk_rtp_server_create(1~3) / connect / release / port</code></td><td><code>RtpServer</code></td><td>GB28181 收流端口，详见 <a href="07-rtp-gb28181.html">07</a></td></tr>
+<tr><td>mk_webrtc</td><td><code>mk_webrtc_get_answer_sdp</code>、room keeper</td><td><code>WebRtcPluginManager</code></td><td>拿 offer 换 answer；内部造了一个假的 <code>HttpSession</code> 来复用协商逻辑（<a class="src" data-path="api/source/mk_webrtc.cpp" data-line="62"></a>）</td></tr>
+<tr><td>mk_httpclient</td><td><code>mk_http_requester_*</code>、<code>mk_http_downloader_*</code></td><td><code>HttpRequester</code></td><td>异步 HTTP 请求</td></tr>
+<tr><td>mk_tcp</td><td><code>mk_tcp_server_start</code>、<code>mk_tcp_client_*</code></td><td><code>SessionForC</code>、<code>TcpClientForC</code></td><td>用 zl 的网络框架写自定义 TCP / WebSocket 协议（<code>mk_type_ws</code>）</td></tr>
+<tr><td>mk_thread</td><td><code>mk_thread_from_pool</code>、<code>mk_async_do</code>、<code>mk_sync_do</code>、<code>mk_timer_create</code>、<code>mk_sem_*</code></td><td><code>EventPoller</code></td><td>见下文</td></tr>
+<tr><td>mk_util</td><td><code>mk_free</code>、<code>mk_ini_*</code>、<code>mk_get_statistic</code>、<code>log_info</code> 等</td><td><code>mINI</code>、<code>Logger</code></td><td><code>mk_ini_default()</code> 返回全局配置表本身，不要 release</td></tr>
+<tr><td>mk_transcode</td><td><code>mk_decoder_*</code>、<code>mk_swscale_*</code></td><td><code>FFmpegDecoder</code>、<code>FFmpegSws</code></td><td>整个文件在 <code>#ifdef ENABLE_FFMPEG</code> 里</td></tr>
+</table>
+
+<h3>mk_player：C++ 回调怎么变成 C 回调</h3>
+
+<p><code>MediaPlayerForC</code> 是一个很典型的包装：它持有 <code>MediaPlayer</code>，在 <code>setup()</code> 里用 <code>weak_ptr</code> 捕获自己注册 C++ 回调（<a class="src" data-path="api/source/mk_player.cpp" data-line="31"></a>），回调触发时加锁、检查 C 函数指针、组装参数：</p>
+
+<div class="code-title"><a class="src" data-path="api/source/mk_player.cpp" data-line="57">mk_player.cpp:57</a> 加锁转调；tracks 是临时地址</div>
+<pre><code>    void onEvent(bool is_shutdown, const SockException &amp;ex){
+<span class="hl">        lock_guard&lt;recursive_mutex&gt; lck(_mtx);</span>
+        if (is_shutdown) {
+            // 播放中断
+            if (_on_shutdown) {
+                _on_shutdown(_on_shutdown_data.get(), ex.getErrCode(), ex.what(), nullptr, 0);
+            }
+            return;
+        }
+
+        // 播放结果
+        if (_on_play) {
+            auto cpp_tracks = _player-&gt;getTracks(false);
+            mk_track tracks[TrackMax] = {nullptr};
+            int track_count = 0;
+            for (auto &amp;track : cpp_tracks) {
+<span class="hl">                tracks[track_count++] = (mk_track) &amp;track;</span>
+            }
+            _on_play(_on_play_data.get(), ex.getErrCode(), ex.what(), tracks, track_count);
+        }
+    }</code></pre>
+
+<p>设计要点：</p>
+<ul>
+  <li><b>weak_ptr 防悬空</b>：<code>MediaPlayer</code> 的回调可能在 <code>mk_player_release</code> 之后才到，<code>weak_self.lock()</code> 失败就直接丢弃。</li>
+  <li><b>recursive_mutex 防竞争</b>：<code>mk_player_release</code> 会先调 <code>unset()</code>，在同一把锁里清空回调指针（<a class="src" data-path="api/source/mk_player.cpp" data-line="48"></a>），保证 release 返回后不会再有回调进来。用递归锁是因为你可能在回调里调用 release。</li>
+  <li><b>操作切到播放器线程</b>：<code>mk_player_play</code>、<code>mk_player_set_option</code> 都是 <code>player-&gt;getPoller()-&gt;async(...)</code>（<a class="src" data-path="api/source/mk_player.cpp" data-line="128"></a>），可以在任意线程调用。<code>mk_proxy_player</code>、<code>mk_pusher</code> 的设置函数也是同一做法。</li>
+</ul>
+
+<p><code>api/tests/pusher.c</code> 把 mk_player、mk_media、mk_pusher 串成一个"拉流 → 本地转一手 → 推出去"的完整例子：播放成功后用拿到的 tracks 初始化 <code>mk_media</code>，再在每个 track 上挂 <code>mk_track_add_delegate</code>，把帧原样 <code>mk_media_input_frame</code> 进去（<a class="src" data-path="api/tests/pusher.c" data-line="99"></a>）。这里 tracks 来自真实的播放器，已经带了 SPS/PPS，clone 后立即就绪。</p>
+
+<h3>mk_thread：切换线程</h3>
+
+<p>zl 的规矩是"对象在哪个 poller 上创建，就在哪个 poller 上操作"。C 程序要在 zl 的线程里执行一段代码，用 <code>mk_async_do</code>：</p>
+
+<div class="code-title"><a class="src" data-path="api/source/mk_thread.cpp" data-line="39">mk_thread.cpp:39</a> mk_thread 就是 EventPoller 指针</div>
+<pre><code>API_EXPORT void API_CALL mk_async_do(mk_thread ctx,on_mk_async cb, void *user_data){
+    assert(ctx &amp;&amp; cb);
+<span class="hl">    EventPoller *poller = (EventPoller *)ctx;</span>
+    poller-&gt;async([cb,user_data](){
+        cb(user_data);
+    });
+}</code></pre>
+
+<p>怎么拿到 <code>mk_thread</code>：<code>mk_media_get_owner_thread</code>（这路流的线程，<a class="src" data-path="api/include/mk_media.h" data-line="495"></a>）、<code>mk_thread_from_tcp_session</code>、<code>mk_thread_from_pool</code>（从网络线程池取一个）、<code>mk_thread_from_pool_work</code>（后台线程池）。<code>mk_sync_do</code>（<a class="src" data-path="api/include/mk_thread.h" data-line="168"></a>）会阻塞等待执行完；在目标线程自己里调用时直接执行，不会死锁。<code>mk_async_do</code> 不负责 user_data 的生命周期，异步执行时你的栈变量可能已经没了，需要时用 <code>mk_async_do2</code> 传释放函数。</p>
+
+<h3>mk_h264_splitter：从裸流里切帧</h3>
+
+<p>读 <code>.h264</code> 文件或从管道收裸流时，数据是任意切分的字节块，需要先按起始码切出帧。<code>H264Splitter</code> 继承 <code>HttpRequestSplitter</code>（HTTP 模块里的通用"按分隔符切包"工具），只重写两个函数：</p>
+<ul>
+  <li><code>onSearchPacketTail</code>（<a class="src" data-path="api/source/mk_h264_splitter.cpp" data-line="62"></a>）：在缓冲里找下一个 <code>00 00 01</code> / <code>00 00 00 01</code>，找到就说明前面是一个完整 NALU。</li>
+  <li><code>onRecvHeader</code>（<a class="src" data-path="api/source/mk_h264_splitter.cpp" data-line="45"></a>）：把 NALU 攒进 <code>_buffer</code>；当缓冲里已有可解码的片、而新来的是可解码片或配置帧时，把缓冲整体回调出去。效果是 SPS、PPS、SEI 和后面的 IDR 合成一次回调，输出的单位接近"一帧"。</li>
+</ul>
+<p>代价是延迟一帧：第 N 帧要等第 N+1 帧的起始码出现才会输出。MPP 编码器本来就是一次给一个完整 packet，不需要这个工具。</p>
+
+<h2>关键实现细节与已知问题</h2>
+
+<p>以下问题都是读代码发现的，按当前代码 <code>master@d6ee9d41</code> 成立：</p>
+
+<table>
+<tr><th>问题</th><th>位置</th><th>影响 / 建议</th></tr>
+<tr><td><span class="tag on">已修正</span> <code>mk_track_video_key_frames</code> 原来返回的是 <code>getVideoFps()</code>，不是关键帧数</td><td><a class="src" data-path="api/source/mk_track.cpp" data-line="185"></a></td><td>现在返回 <code>getVideoKeyFrames()</code></td></tr>
+<tr><td><span class="tag on">已修正</span> <code>mk_recorder_start_task</code> 原来的 <code>bool ret;</code> 未初始化，lambda 以 <code>[=]</code> 按值捕获后只改了副本，且是 <code>async</code> 执行；<code>path</code> 也是按值捕获的裸指针</td><td><a class="src" data-path="api/source/mk_recorder.cpp" data-line="95"></a></td><td>改为 <code>sync</code> 在流的 poller 线程同步执行：返回值就是真实结果（1 成功 / 0 失败），<code>path</code> 只在函数返回前使用</td></tr>
+<tr><td><span class="tag on">已修正</span> <code>mk_ice_server_start</code> 原来成功时也 <code>return 0</code></td><td><a class="src" data-path="api/source/mk_common.cpp" data-line="330"></a></td><td>现在成功时返回 UDP 监听端口，与头文件约定一致</td></tr>
+<tr><td><code>mk_media_input_frame</code> 恒返回 1</td><td><a class="src" data-path="src/Common/Device.cpp" data-line="150"></a></td><td>失败只能看日志</td></tr>
+<tr><td><code>mk_media_source_find2</code> 返回不持有引用的裸指针</td><td><a class="src" data-path="api/source/mk_events_objects.cpp" data-line="397"></a></td><td>流注销后悬空；优先用回调版 <code>mk_media_source_find</code></td></tr>
+<tr><td><span class="tag on">已修正</span> <code>on_mk_http_before_access</code> 原来用 <code>strcpy</code> 把路径拷进 4 KB 栈缓冲</td><td><a class="src" data-path="api/source/mk_events.cpp" data-line="80"></a></td><td>现在按 max(4 KB, 路径长度 + 1) 分配堆缓冲，超长 URL 不再溢出；回调里改写 path 仍保证至少 4 KB 可写</td></tr>
+<tr><td>设置了 <code>on_mk_rtsp_get_realm</code>（返回非空 realm）却没设 <code>on_mk_rtsp_auth</code> 时，鉴权监听器什么都不做</td><td><a class="src" data-path="api/source/mk_events.cpp" data-line="100"></a></td><td>RTSP 客户端得不到应答。两个回调要成对设置</td></tr>
+<tr><td><span class="tag on">已修正</span> <code>mk_pusher_create</code> 的 assert 原来检查了两次 <code>schema</code>，没检查 <code>stream</code></td><td><a class="src" data-path="api/source/mk_pusher.cpp" data-line="18"></a></td><td>现在检查 <code>stream</code></td></tr>
+<tr><td><code>mk_env_init</code> 只生效一次，之后的调用静默忽略</td><td><a class="src" data-path="api/source/mk_common.cpp" data-line="107"></a></td><td>不能用它"重新初始化"；运行时改配置用 <code>mk_set_option</code></td></tr>
+<tr><td>没设 <code>mk_media_set_on_close</code> 时，外部关闭请求失败</td><td><a class="src" data-path="api/source/mk_media.cpp" data-line="65"></a></td><td>日志里出现"请使用mk_media_set_on_close函数设置回调函数!"</td></tr>
+</table>
+
+<h2>和其他模块的关系</h2>
+<ul>
+  <li><a href="01-mediasource.html">01 流的骨架</a>：<code>DevChannel</code> 就是一个 <code>MultiMediaSourceMuxer</code>；<code>mk_media_source</code> 包装的是 <code>MediaSource</code>，close / seek / 注册通知的来龙去脉在那里。</li>
+  <li><a href="02-frame-track-codec.html">02 帧、轨道与编码插件</a>：<code>mk_frame</code> / <code>mk_track</code> 的底层；<code>Factory::getFrameFromPtr</code>、<code>H264Track</code> 的就绪判断。</li>
+  <li><a href="03-rtsp.html">03 RTSP</a>、<a href="04-rtmp-flv.html">04 RTMP 与 FLV</a>、<a href="05-http.html">05 HTTP</a>：<code>mk_*_server_start</code> 启动的就是这些会话类；喂进来的帧最终由这些模块的 Muxer 打包。</li>
+  <li><a href="06-record.html">06 录制</a>：<code>mk_recorder_*</code>、<code>mk_media_create</code> 的 <code>hls_enabled / mp4_enabled</code>。</li>
+  <li><a href="07-rtp-gb28181.html">07 RTP 与 GB28181</a>：<code>mk_rtp_server</code>、<code>mk_media_start_send_rtp</code>、<code>mk_ps_decoder</code>。</li>
+  <li><a href="08-player-pusher.html">08 拉流、推流与代理</a>：<code>mk_player</code>、<code>mk_proxy_player</code>、<code>mk_pusher</code> 包装的 C++ 类。</li>
+  <li><a href="09-webrtc.html">09 WebRTC</a>、<a href="10-srt.html">10 SRT</a>：<code>mk_rtc_server_start</code>、<code>mk_webrtc_*</code>、<code>mk_srt_server_start</code>。</li>
+  <li><a href="12-mediaserver.html">12 MediaServer</a>：同一套内核的另一个使用者，事件出口是 WebHook 而不是 C 回调。</li>
+</ul>
+
+<h2>相关配置项</h2>
+
+<p>默认值以 <code>conf/config.ini</code> 为准。mk_api 程序只有在 <code>mk_env_init</code> 传入了 ini 时才会用到文件里的值，否则全部是代码里的默认值（两者对下列键一致）。</p>
+
+<table>
+<tr><th>配置项</th><th>默认值</th><th>作用</th><th>代码中读取的位置</th></tr>
+<tr><td><code>general.wait_track_ready_ms</code></td><td>10000</td><td>Track 迟迟不就绪（例如一直没有 SPS/PPS）时最多等多久，超时丢弃该 Track</td><td><a class="src" data-path="src/Common/MediaSink.cpp" data-line="140"></a></td></tr>
+<tr><td><code>general.wait_add_track_ms</code></td><td>3000</td><td>只有一个 Track 时等待第二个 Track 的时间；调用 <code>mk_media_init_complete</code> 可跳过</td><td><a class="src" data-path="src/Common/MediaSink.cpp" data-line="168"></a></td></tr>
+<tr><td><code>general.unready_frame_cache</code></td><td>100</td><td>未就绪期间每个 Track 最多缓存的帧数，超过则清空</td><td><a class="src" data-path="src/Common/MediaSink.cpp" data-line="63"></a></td></tr>
+<tr><td><code>general.wait_audio_track_data_ms</code></td><td>1000</td><td>声明了音频 Track 却一直没音频数据时，多久后忽略音频</td><td><a class="src" data-path="src/Common/MediaSink.cpp" data-line="122"></a></td></tr>
+<tr><td><code>protocol.enable_hls</code> / <code>protocol.enable_mp4</code></td><td>1 / 0</td><td><code>mk_media_create</code> 会用参数覆盖这两项</td><td><a class="src" data-path="api/source/mk_media.cpp" data-line="191"></a></td></tr>
+<tr><td><code>protocol.modify_stamp</code></td><td>2</td><td>转协议时的时间戳策略（0 原样、1 系统时间、2 相对增量并纠错）</td><td>经 <code>ProtocolOption</code> 读取，<a class="src" data-path="src/Common/MediaSource.cpp" data-line="57"></a></td></tr>
+<tr><td><code>protocol.enable_audio</code></td><td>1</td><td>为 0 时音频 Track 被忽略，单视频流注册更快</td><td><a class="src" data-path="src/Common/MediaSink.cpp" data-line="26"></a></td></tr>
+<tr><td><code>protocol.add_mute_audio</code></td><td>1</td><td>只有视频时补一路 AAC 静音音频</td><td><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="272"></a></td></tr>
+<tr><td><code>rtc.port</code></td><td>8000</td><td>示例程序用 <code>mk_get_option("rtc.port")</code> 取端口再传给 <code>mk_rtc_server_start</code></td><td><a class="src" data-path="api/tests/h264_media_server.c" data-line="166"></a></td></tr>
+</table>
+
+<h2>示例程序 api/tests</h2>
+
+<p><code>api/tests/CMakeLists.txt</code> 对目录下每个 <code>.c</code> 生成一个 <code>api_tester_&lt;名字&gt;</code>，链接 <code>mk_api</code>；没开 <code>ENABLE_FFMPEG</code> 时跳过 <code>player_opencv</code>（<a class="src" data-path="api/tests/CMakeLists.txt" data-line="29"></a>）。<code>CMakeLists.sample</code> 是 <code>player_opencv</code> 单独编译用的模板。</p>
+
+<table>
+<tr><th>文件</th><th>演示内容</th><th>用法</th></tr>
+<tr><td><code>h264_media_server.c</code></td><td>读 <code>.h264</code> 文件 → <code>mk_h264_splitter</code> → <code>mk_media</code>；拦截 <code>/index/api/webrtc</code> 做 WebRTC 播放</td><td><code>./api_tester_h264_media_server xxx.h264</code>，播放 <code>rtsp://127.0.0.1/live/test</code></td></tr>
+<tr><td><code>h264_pusher.c</code></td><td>同上，但流注册后用 <code>mk_pusher_create_src</code> 推到别的服务器</td><td><code>./api_tester_h264_pusher xxx.h264 rtmp://.../live/test</code>（参数个数检查见 <a class="src" data-path="api/tests/h264_pusher.c" data-line="98"></a>）</td></tr>
+<tr><td><code>pusher.c</code></td><td><code>mk_player</code> 拉流 → <code>mk_media</code> → <code>mk_pusher</code> 推出</td><td><code>./api_tester_pusher 拉流地址 推流地址</code></td></tr>
+<tr><td><code>server.c</code></td><td>几乎所有事件回调的写法，鉴权、HTTP 接口、录制通知</td><td>读 exe 目录下的 <code>c_api.ini</code>，起 80/443/554/1935/9000 等端口（<a class="src" data-path="api/tests/server.c" data-line="569"></a>）</td></tr>
+<tr><td><code>httpclient.c</code></td><td><code>mk_http_requester</code> + <code>mk_sem</code> 等待结果</td><td>—</td></tr>
+<tr><td><code>websocket.c</code></td><td><code>mk_tcp</code> 以 <code>mk_type_ws</code> 写 WebSocket 服务端和客户端</td><td>—</td></tr>
+<tr><td><code>player_opencv.c</code></td><td><code>mk_player</code> + <code>mk_decoder</code> + <code>mk_swscale</code> 解码显示</td><td>需 <code>ENABLE_FFMPEG</code></td></tr>
+</table>
+
+<div class="code-title"><a class="src" data-path="api/tests/h264_media_server.c" data-line="191">h264_media_server.c:191</a> 最小的喂帧程序</div>
+<pre><code>    mk_media media = mk_media_create("__defaultVhost__", "live", "test", 0, 0, 0);
+    // h264的codec
+    //mk_media_init_video(media, 0, 0, 0, 0, 2 * 104 * 1024);
+    codec_args v_args = {0};
+    mk_track v_track = mk_track_create(MKCodecH264, &amp;v_args);
+    mk_media_init_track(media, v_track);
+    mk_media_init_complete(media);
+    mk_track_unref(v_track);
+
+    // 创建h264分帧器
+<span class="hl">    mk_h264_splitter splitter = mk_h264_splitter_create(on_h264_frame, media, 0);</span>
+    signal(SIGINT, s_on_exit);// 设置退出信号
+
+    char buf[1024];
+    while (!exit_flag) {
+        int size = fread(buf, 1, sizeof(buf) - 1, fp);
+        if (size &gt; 0) {
+            mk_h264_splitter_input_data(splitter, buf, size);
+        } else {
+            // 文件读完了，重新开始
+            fseek(fp, 0, SEEK_SET);
+        }
+    }</code></pre>
+
+<p>注意它没有检查 <code>argc</code> 就 <code>fopen(argv[1])</code>（<a class="src" data-path="api/tests/h264_media_server.c" data-line="185"></a>），不带参数运行会崩；也没有设置 <code>mk_media_set_on_close</code>。它是演示，不是可以直接上线的模板。</p>
+
+<h2>动手验证与调试</h2>
+
+<h3>在 Mac 上跑 h264_media_server</h3>
+<p>你 Mac 上 <code>release/darwin/Release/</code> 已经有 <code>api_tester_h264_media_server</code>。它把 HTTP 80、RTSP 554、RTMP 1935 写死在代码里（<a class="src" data-path="api/tests/h264_media_server.c" data-line="163"></a>），先确认本机没有 MediaServer 占着这些端口。端口起不来时对应的 <code>mk_*_server_start</code> 返回 0 并打一条 WarnL，不影响其他协议。</p>
+<pre><code># 1. 准备一个不含 B 帧的 H.264 裸流
+ffmpeg -i test.mp4 -an -c:v libx264 -bf 0 -g 50 -f h264 /tmp/test.h264
+
+# 2. 运行（读 exe 目录下的 config.ini）
+cd release/darwin/Release
+./api_tester_h264_media_server /tmp/test.h264
+
+# 3. 另开终端播放
+ffplay rtsp://127.0.0.1/live/test
+ffplay rtmp://127.0.0.1/live/test</code></pre>
+<p>启动日志里应能看到 <code>All track ready use xxxms</code>（<a class="src" data-path="src/Common/MediaSink.cpp" data-line="198"></a>）以及媒体注册的日志。如果看到 <code>Track not ready for a long time, ignored</code> 或 <code>no vaild track data</code>，说明码流里没有 SPS/PPS。</p>
+
+<h3>编到板子上</h3>
+<p>你的 RK3588 交叉编译命令里有 <code>-DENABLE_TESTS=OFF</code>。要在板子上跑测试程序，把它改成 ON 重新 cmake，<code>api_tester_*</code> 会出现在 <code>release/linux/Release/</code>。推到板子后：</p>
+<pre><code>adb push release/linux/Release/api_tester_h264_media_server /userdata/zlm/
+adb push /tmp/test.h264 /userdata/zlm/
+adb shell 'pkill -f "MediaServer -d"'          # 释放 554/1935
+adb shell 'cd /userdata/zlm &amp;&amp; LD_LIBRARY_PATH=/userdata/zlm ./api_tester_h264_media_server test.h264'
+# Mac 上播放
+ffplay rtsp://192.168.1.63/live/test</code></pre>
+<p><code>LD_LIBRARY_PATH</code> 是为了让程序找到同目录的 <code>libmk_api.so</code>；能直接找到时可以不加。HTTP 80 在板子上被 nginx 占用，这个测试程序的 HTTP 服务会起不来，RTSP / RTMP 不受影响。</p>
+
+<p>编你自己的程序时，只需要 <code>api/include</code> 下的头文件和 <code>libmk_api.so</code>（Linux 上不需要 <code>mk_export.h</code>，它只在 MSVC 下被 include）：</p>
+<pre><code>aarch64-linux-gnu-gcc demo.c -I api/include -L release/linux/Release -lmk_api -o demo</code></pre>
+<p>编译器前缀按你实际的交叉工具链替换。</p>
+
+<h3>调试技巧</h3>
+<ul>
+  <li><b>日志级别开到 0</b>：<code>log_level = 0</code>、<code>log_mask = LOG_CONSOLE</code>，Track 就绪、流注册、"add track too late"、"on_close 未设置"这些关键信息都在 Debug / Warn 级别。</li>
+  <li><b>用 on_mk_media_changed 观察注册</b>：一路 <code>mk_media</code> 就绪后，会按协议各注册一个 MediaSource（rtsp、rtmp、ts、fmp4、hls ……），每个都会回调一次。没有回调 = Track 没就绪。</li>
+  <li><b>先用文件验证，再接编码器</b>：把 MPP 的输出直接 <code>fwrite</code> 到 <code>.h264</code> 文件，用 <code>ffprobe -show_frames</code> 检查有没有 SPS/PPS、关键帧间隔；再用 <code>api_tester_h264_media_server</code> 播这个文件。两步都通了，问题就只可能在时间戳或线程上。</li>
+  <li><b>没有 HTTP API 怎么查状态</b>：<code>mk_get_statistic</code>（<a class="src" data-path="api/include/mk_util.h" data-line="219"></a>）可以拿到对象计数统计；流列表用 <code>mk_media_source_for_each</code>。</li>
+</ul>
+
+<h2>读源码建议顺序</h2>
+<ol>
+  <li><code>api/include/mk_common.h</code>：导出宏、<code>mk_config</code>、启动函数，先建立"句柄 + 函数"的整体印象。</li>
+  <li><code>api/tests/h264_media_server.c</code>：一个完整的最小程序，带着它去读后面的实现。</li>
+  <li><code>api/source/mk_media.cpp</code> → <code>src/Common/Device.cpp</code>：<code>MediaHelper</code>、<code>DevChannel::inputFrame</code>，理解线程切换和关闭回调。</li>
+  <li><code>api/source/mk_frame.cpp</code>、<code>mk_track.cpp</code>：帧的两种所有权模型、<code>VideoTrackForC</code> 的 clone。</li>
+  <li><code>src/Common/MediaSink.cpp</code> 的 <code>addTrack</code> / <code>checkTrackIfReady</code> / <code>emitAllTrackReady</code> 和 <code>ext-codec/H264.cpp</code> 的 <code>inputFrame_l</code>：Track 就绪全过程。</li>
+  <li><code>api/source/mk_events.cpp</code> + <code>mk_events_objects.cpp</code>：事件怎么从 NoticeCenter 转出来，invoker 的克隆。</li>
+  <li><code>mk_player.cpp</code>、<code>mk_thread.cpp</code>：包装 C++ 回调的标准写法。之后按需翻其他模块。</li>
+</ol>
+
+</main>
+</body>
+</html>

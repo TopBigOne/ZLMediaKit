@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 340" width="960" height="340" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .t    { font-size: 13px; fill: #1f2328; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .life { stroke: #c4ccd4; stroke-width: 1; stroke-dasharray: 4 4; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="340" fill="#ffffff"/>
+  <rect class="lane" x="10" y="10" width="465" height="320" rx="8"/>
+  <text class="h" x="20" y="28">zl 是发送端：RTSP 播放</text>
+  <rect class="lane" x="485" y="10" width="465" height="320" rx="8"/>
+  <text class="h" x="495" y="28">zl 是接收端：RTSP 推流</text>
+  <rect class="box" x="30" y="40" width="425" height="46" rx="6"/>
+  <text class="tm" x="40" y="59.0">RtspSession::sendRtpPacket</text>
+  <text class="s" x="40" y="75.0">每发一个 RTP 包先调 updateRtcpContext</text>
+  <rect class="box" x="30" y="110" width="425" height="46" rx="6"/>
+  <text class="tm" x="40" y="129.0">updateRtcpContext</text>
+  <text class="s" x="40" y="145.0">首个 RTP 前、之后每 5 秒：发 SR + SDES(CNAME)</text>
+  <rect class="key" x="30" y="180" width="425" height="64" rx="6"/>
+  <text class="tm" x="40" y="200.0">RtcpContextForSend</text>
+  <text class="s" x="40" y="216.0">onRtp：累计包数、字节数，记下最后的 RTP / NTP 时间戳</text>
+  <text class="s" x="40" y="232.0">createRtcpSR：记录 LSR → 发送时刻（最多保留 5 个）</text>
+  <rect class="box" x="30" y="268" width="425" height="46" rx="6"/>
+  <text class="tm" x="40" y="287.0">播放端回 RR → onRtcpPacket → onRtcp</text>
+  <text class="s" x="40" y="303.0">RTT = 现在 − 对应 SR 的发送时刻 − DLSR</text>
+  <rect class="box" x="505" y="40" width="425" height="46" rx="6"/>
+  <text class="tm" x="515" y="59.0">RtpTrack::inputRtp</text>
+  <text class="s" x="515" y="75.0">推流端的 RTP 解析成功后</text>
+  <rect class="box" x="505" y="110" width="425" height="46" rx="6"/>
+  <text class="tm" x="515" y="129.0">onBeforeRtpSorted → updateRtcpContext</text>
+  <text class="s" x="515" y="145.0">排序前统计；每 5 秒回 RR + SDES(CNAME)</text>
+  <rect class="key" x="505" y="180" width="425" height="64" rx="6"/>
+  <text class="tm" x="515" y="200.0">RtcpContextForRecv</text>
+  <text class="s" x="515" y="216.0">onRtp：抖动 J += (|D| − J) / 16，seq 回绕计数</text>
+  <text class="s" x="515" y="232.0">createRtcpRR：丢包比例、累计丢包、抖动、LSR、DLSR</text>
+  <rect class="box" x="505" y="268" width="425" height="46" rx="6"/>
+  <text class="tm" x="515" y="287.0">推流端发 SR → onRtcpPacket</text>
+  <text class="s" x="515" y="303.0">onRtcp 记下 LSR；setNtpStamp 把 RTP 时间戳对齐到 NTP</text>
+  <path class="ln" d="M242.5,86 L242.5,108"/>
+  <path class="ln" d="M242.5,156 L242.5,178"/>
+  <path class="ln" d="M242.5,244 L242.5,266"/>
+  <path class="ln" d="M717.5,86 L717.5,108"/>
+  <path class="ln" d="M717.5,156 L717.5,178"/>
+  <path class="ln" d="M717.5,244 L717.5,266"/>
+</svg>

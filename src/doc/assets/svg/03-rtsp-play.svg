@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 560" width="960" height="560" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .t    { font-size: 13px; fill: #1f2328; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .life { stroke: #c4ccd4; stroke-width: 1; stroke-dasharray: 4 4; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="560" fill="#ffffff"/>
+  <rect class="box" x="35.0" y="40" width="170" height="46" rx="6"/>
+  <text class="tm" x="120.0" y="59.0" text-anchor="middle">ffplay / VLC</text>
+  <text class="s" x="120.0" y="75.0" text-anchor="middle">播放端</text>
+  <rect class="key" x="355.0" y="40" width="170" height="46" rx="6"/>
+  <text class="tm" x="440.0" y="59.0" text-anchor="middle">RtspSession</text>
+  <text class="s" x="440.0" y="75.0" text-anchor="middle">zl 服务端</text>
+  <path class="ln" d="M123,116 L437,116"/>
+  <text class="sm" x="280.0" y="110" text-anchor="middle">OPTIONS</text>
+  <text class="sm" x="454" y="120">handleReq_Options</text>
+  <path class="ln" d="M123,150 L437,150"/>
+  <text class="sm" x="280.0" y="144" text-anchor="middle">DESCRIBE  Accept: application/sdp</text>
+  <text class="s" x="454" y="148">handleReq_Describe：先问是否要 RTSP 专属鉴权</text>
+  <text class="s" x="454" y="163">kBroadcastOnGetRtspRealm → 不需要则 emitOnPlay（on_play）</text>
+  <path class="ln" d="M437,190 L123,190"/>
+  <text class="sm" x="280.0" y="184" text-anchor="middle">200 OK  Content-Base  Session  + SDP</text>
+  <text class="s" x="454" y="188">onAuthSuccess：MediaSource::findAsync 找 rtsp 源</text>
+  <text class="s" x="454" y="203">getRtpTrackInfo：从 GOP 缓存取 ssrc / seq / 时间戳</text>
+  <path class="ln" d="M123,230 L437,230"/>
+  <text class="sm" x="280.0" y="224" text-anchor="middle">SETUP trackID=0  TCP;interleaved=0-1</text>
+  <text class="s" x="454" y="228">handleReq_Setup：播放端 interleaved 由服务器定</text>
+  <text class="s" x="454" y="243">= 2 × TrackType（视频 0，音频 2）</text>
+  <path class="ln" d="M437,270 L123,270"/>
+  <text class="sm" x="280.0" y="264" text-anchor="middle">200 OK  Transport: ...;ssrc=XXXXXXXX</text>
+  <text class="s" x="454" y="274">UDP：makeSockPair 从端口池取一对端口</text>
+  <path class="ln" d="M123,304 L437,304"/>
+  <text class="sm" x="280.0" y="298" text-anchor="middle">PLAY  Range: npt=0.000-</text>
+  <text class="s" x="454" y="302">handleReq_Play：点播才处理 Scale / Range</text>
+  <text class="s" x="454" y="317">getRing()-&gt;attach(poller, use_gop) 挂读取器</text>
+  <path class="ln" d="M437,344 L123,344"/>
+  <text class="sm" x="280.0" y="338" text-anchor="middle">200 OK  RTP-Info: url=...;seq=...;rtptime=...</text>
+  <text class="s" x="454" y="348">_on_send_rtp：拿到每个 track 的首包后才回复</text>
+  <path class="lnb" d="M437,378 L123,378"/>
+  <text class="sm" x="280.0" y="372" text-anchor="middle">RTCP SR + SDES，然后 $ RTP ...</text>
+  <text class="s" x="454" y="376">sendRtpPacket → updateRtcpContext：首包前先发 SR</text>
+  <text class="s" x="454" y="391">TCP 直接发 RtpPacket；UDP 跳过 4 字节头</text>
+  <path class="ln" d="M123,418 L437,418"/>
+  <text class="sm" x="280.0" y="412" text-anchor="middle">RTCP RR / GET_PARAMETER（保活）</text>
+  <text class="s" x="454" y="422">onRtcpPacket → RtcpContextForSend::onRtcp（算 RTT）</text>
+  <path class="ln" d="M123,452 L437,452"/>
+  <text class="sm" x="280.0" y="446" text-anchor="middle">TEARDOWN</text>
+  <text class="sm" x="454" y="456">handleReq_Teardown</text>
+  <path class="life" d="M120,86 L120,476"/>
+  <path class="life" d="M440,86 L440,476"/>
+  <text class="s" x="20" y="500">GOP 缓存在 attach 时同步回放给读取器，所以通常 PLAY 的回复在 handleReq_Play 返回前就已发出。</text>
+</svg>

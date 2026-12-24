@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 560" width="960" height="560" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .t    { font-size: 13px; fill: #1f2328; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .life { stroke: #c4ccd4; stroke-width: 1; stroke-dasharray: 4 4; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="560" fill="#ffffff"/>
+  <rect class="box" x="20" y="20" width="240" height="62" rx="6"/>
+  <text class="tm" x="30" y="39.0">HttpFileManager::onAccessPath</text>
+  <text class="s" x="30" y="55.0">getFilePath：URL 映射到磁盘路径</text>
+  <text class="s" x="30" y="71.0">越出 rootPath 直接抛异常</text>
+  <rect class="box" x="300" y="20" width="250" height="62" rx="6"/>
+  <text class="tm" x="310" y="39.0">是目录？</text>
+  <text class="s" x="310" y="55.0">有 index.html 就当文件处理</text>
+  <text class="s" x="310" y="71.0">否则 makeFolderMenu 生成目录页</text>
+  <rect class="key" x="590" y="20" width="350" height="62" rx="6"/>
+  <text class="tm" x="600" y="39.0">accessFile</text>
+  <text class="s" x="600" y="55.0">路径以 /hls.m3u8、/hls.fmp4.m3u8、/dash.mpd 结尾？</text>
+  <text class="s" x="600" y="71.0">是：schema 改成 hls / hls.fmp4，stream 去掉后缀</text>
+  <path class="ln" d="M260,51 L298,51"/>
+  <path class="ln" d="M550,51 L588,51"/>
+  <text class="s" x="569.0" y="45" text-anchor="middle">文件</text>
+  <rect class="lane" x="10" y="124" width="460" height="360" rx="8"/>
+  <text class="h" x="20" y="142">普通文件（网页、ts 切片、录像 MP4）</text>
+  <rect class="lane" x="490" y="124" width="460" height="360" rx="8"/>
+  <text class="h" x="500" y="142">HLS 索引文件（m3u8 / mpd）</text>
+  <path class="ln" d="M680,82 L680,104 L400,104 L400,172"/>
+  <text class="s" x="540" y="99" text-anchor="middle">否：普通文件</text>
+  <path class="ln" d="M860,82 L860,172"/>
+  <text class="s" x="868" y="104">是：HLS 索引</text>
+  <rect class="box" x="30" y="174" width="420" height="62" rx="6"/>
+  <text class="tm" x="40" y="193.0">canAccessPath</text>
+  <text class="s" x="40" y="209.0">cookie 里有上次的鉴权结果就直接用</text>
+  <text class="s" x="40" y="225.0">否则广播 kBroadcastHttpAccess</text>
+  <rect class="box" x="30" y="262" width="420" height="62" rx="6"/>
+  <text class="tm" x="40" y="281.0">WebHook：on_http_access</text>
+  <text class="s" x="40" y="297.0">没配置 hook 时只检查 allow_ip_range</text>
+  <text class="s" x="40" y="313.0">cookieLifeSecond=0，结果不缓存</text>
+  <rect class="key" x="30" y="350" width="420" height="62" rx="6"/>
+  <text class="tm" x="40" y="369.0">HttpResponseInvokerImp::responseFile</text>
+  <text class="s" x="40" y="385.0">HttpFileBody：按路径共享 mmap</text>
+  <text class="s" x="40" y="401.0">带 Range 头回 206 + Content-Range</text>
+  <path class="ln" d="M240,236 L240,260"/>
+  <path class="ln" d="M240,324 L240,348"/>
+  <text class="s" x="30" y="440">HLS 文件（内容一直在变）和 forbidCacheSuffix 列出的后缀不用 mmap。</text>
+  <text class="s" x="30" y="458">交给 sendResponse，body 由 AsyncSender 分块发出。</text>
+  <rect class="box" x="510" y="174" width="420" height="62" rx="6"/>
+  <text class="tm" x="520" y="193.0">canAccessPath</text>
+  <text class="s" x="520" y="209.0">没有 cookie：emitHlsPlayed</text>
+  <text class="s" x="520" y="225.0">→ kBroadcastMediaPlayed，也就是 on_play 鉴权</text>
+  <rect class="box" x="510" y="262" width="420" height="62" rx="6"/>
+  <text class="tm" x="520" y="281.0">新建 cookie ZLM_HTTP_COOKIE</text>
+  <text class="s" x="520" y="297.0">有效期 60 秒，挂一个 HlsCookieData</text>
+  <text class="s" x="520" y="313.0">之后每次 m3u8 / ts 请求都续期</text>
+  <rect class="box" x="510" y="350" width="420" height="62" rx="6"/>
+  <text class="tm" x="520" y="369.0">findAsync 找 HlsMediaSource</text>
+  <text class="s" x="520" y="385.0">addByteUsage(0)：在它的 RingBuffer 上 attach</text>
+  <text class="s" x="520" y="401.0">观看人数 +1（按需生成 HLS 也靠它触发）</text>
+  <rect class="key" x="510" y="438" width="420" height="34" rx="6"/>
+  <text class="tm" x="520" y="459.0">getIndexFile / getMpdFile：从内存回复</text>
+  <path class="ln" d="M720,236 L720,260"/>
+  <path class="ln" d="M720,324 L720,348"/>
+  <path class="ln" d="M720,412 L720,436"/>
+  <text class="s" x="20" y="512">没生成 m3u8 时（第一个切片还没切完），getIndexFile 的回调先挂起，等 setIndexFile 时再回复。</text>
+  <text class="s" x="20" y="532">HLS 观众离开：cookie 60 秒没续期就过期，HttpCookieManager 每 10 秒清理一次；HlsCookieData 析构时 detach，人数 −1。</text>
+</svg>

@@ -1,0 +1,972 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HTTP / WebSocket / HLS 拉流 · zl 源码导读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+
+<h1>HTTP / WebSocket / HLS 拉流</h1>
+<div class="page-meta">对应代码：<code>master@d6ee9d41</code> · 涉及目录：<code>src/Http/</code>（另引用 <code>src/Record/HlsMediaSource.*</code>、<code>server/WebApi.cpp</code>、<code>server/WebHook.cpp</code>）</div>
+
+<p class="lead">
+ZLMediaKit（zl）里的 <code>src/Http/</code> 同时是服务端和客户端。服务端只有一个会话类 <code>HttpSession</code>，
+它一个人承担了 HTTP API、静态文件、HLS 文件、HTTP-FLV / HTTP-TS / HTTP-fMP4 直播和它们的 WebSocket 版本；
+客户端以 <code>HttpClient</code> 为根，派生出 WebHook 用的请求器、文件下载器、WebSocket 客户端，以及 HLS 和 HTTP-TS 拉流器。
+本篇按"一次请求怎么被拆包、分发、回复"的顺序读服务端，再读客户端和 HLS 拉流的协议部分。
+整体架构（MediaSource、RingBuffer、线程模型）见 <a href="index.html">总览</a>，这里不重复。
+</p>
+
+<h2>职责与位置</h2>
+
+<p>先说结论：<b>zl 的 HTTP 端口上跑的所有东西，入口都是 <code>HttpSession</code></b>。
+<code>server/main.cpp</code> 用同一个类启动 HTTP 和 HTTPS 两个端口（<a class="src" data-path="server/main.cpp" data-line="442"></a>、<a class="src" data-path="server/main.cpp" data-line="445"></a>），
+<code>HttpsSession</code> 只是 <code>SessionWithSSL&lt;HttpSession&gt;</code>（<a class="src" data-path="src/Http/HttpSession.h" data-line="183"></a>）。
+HTTP API 不在 <code>src/Http</code> 里实现，<code>HttpSession</code> 只负责把请求广播出去，由 <code>server/WebApi.cpp</code> 按 URL 认领（见 <a href="12-mediaserver.html">12</a>）。</p>
+
+<div class="layers">
+  <div class="layer">
+    <div class="box"><b>server/WebApi.cpp</b><small>监听 kBroadcastHttpRequest，按 URL 找 /index/api/* 处理函数</small></div>
+    <div class="box"><b>server/WebHook.cpp</b><small>监听 kBroadcastMediaPlayed / kBroadcastHttpAccess，转成 on_play / on_http_access</small></div>
+  </div>
+  <div class="layer">
+    <div class="box key"><b>HttpSession</b><small>拆包、按方法分发、直播流、WebSocket、发送响应</small></div>
+    <div class="box"><b>HttpFileManager</b><small>静态文件、目录列表、HLS 文件、鉴权 cookie</small></div>
+    <div class="box"><b>HttpClient 家族</b><small>Requester / Downloader / WsClient / HlsPlayer / TsPlayer</small></div>
+  </div>
+  <div class="layer">
+    <div class="box"><b>HttpRequestSplitter · WebSocketSplitter · HttpBody · HttpCookieManager · HttpConst</b><small>协议拆包、响应体、cookie、MIME 表等基础件</small></div>
+  </div>
+  <div class="layer">
+    <div class="box"><b>MediaSource（rtmp / ts / fmp4 / hls）</b><small>直播数据来源，详见 <a href="01-mediasource.html">01</a>、<a href="06-record.html">06</a></small></div>
+    <div class="box"><b>ZLToolKit</b><small>Session / TcpClient / SSL / EventPoller</small></div>
+  </div>
+</div>
+
+<p>相关配置主要在 <code>conf/config.ini</code> 的 <code>[http]</code> 段（<a class="src" data-path="conf/config.ini" data-line="401"></a>），另有 <code>[general]</code> 的 <code>flowThreshold</code>、<code>mergeWriteMS</code>、<code>enableVhost</code> 和 <code>[hook]</code> 的 <code>on_play</code>、<code>on_http_access</code>。完整列表见文末<a href="#配置项">配置项</a>。</p>
+
+<h2>文件地图</h2>
+
+<table>
+<tr><th>文件</th><th>主要类</th><th>职责</th></tr>
+<tr><td><code>HttpSession.h/.cpp</code></td><td><code>HttpSession</code>、<code>HttpsSession</code></td><td>服务端会话：解析请求、方法分发、直播流（FLV/TS/fMP4 及 WS 版）、发送响应</td></tr>
+<tr><td><code>HttpRequestSplitter.h/.cpp</code></td><td><code>HttpRequestSplitter</code></td><td>按 <code>\r\n\r\n</code> 切出头部，再按长度切 body；服务端和客户端共用</td></tr>
+<tr><td><code>HttpChunkedSplitter.h/.cpp</code></td><td><code>HttpChunkedSplitter</code></td><td>解 <code>Transfer-Encoding: chunked</code>，只在客户端用</td></tr>
+<tr><td><code>HttpFileManager.h/.cpp</code></td><td><code>HttpFileManager</code>、<code>HttpResponseInvokerImp</code></td><td>URL → 磁盘路径、目录列表、index 文件、HLS/DASH 索引文件、访问鉴权与 cookie、Range</td></tr>
+<tr><td><code>HttpBody.h/.cpp</code></td><td><code>HttpBody</code> 及 5 个子类</td><td>响应体 / 上传体的抽象：字符串、Buffer、文件（共享 mmap）、上传落盘、multipart 表单</td></tr>
+<tr><td><code>HttpCookieManager.h/.cpp</code></td><td><code>HttpServerCookie</code>、<code>HttpCookieManager</code>、<code>RandStrGenerator</code></td><td>服务端 cookie：生成、按 uid 查找、过期清理、附带任意数据</td></tr>
+<tr><td><code>HttpCookie.h/.cpp</code></td><td><code>HttpCookie</code>、<code>HttpCookieStorage</code></td><td>客户端 cookie 存储，<code>HttpClient</code> 自动收发</td></tr>
+<tr><td><code>HttpConst.h/.cpp</code></td><td><code>HttpConst</code></td><td>状态码文字、后缀 → MIME 表</td></tr>
+<tr><td><code>WebSocketSplitter.h/.cpp</code></td><td><code>WebSocketHeader</code>、<code>WebSocketSplitter</code></td><td>WebSocket 帧的解析和打包（掩码、分片、长度字段）</td></tr>
+<tr><td><code>WebSocketSession.h</code></td><td><code>WebSocketSessionBase</code>、<code>WebSocketSession</code></td><td>模板：把任意 TCP <code>Session</code> 包装成 WebSocket 服务端</td></tr>
+<tr><td><code>WebSocketClient.h</code></td><td><code>HttpWsClient</code>、<code>WebSocketClient</code></td><td>模板：把任意 <code>TcpClient</code> 包装成 WebSocket 客户端</td></tr>
+<tr><td><code>HttpClient.h/.cpp</code></td><td><code>HttpClient</code>、<code>HttpArgs</code></td><td>HTTP 客户端：连接复用、代理、重定向、chunked、三种超时</td></tr>
+<tr><td><code>HttpClientImp.h/.cpp</code></td><td><code>HttpClientImp</code></td><td>加上 TLS，处理 https/http 切换和代理 CONNECT 的回应</td></tr>
+<tr><td><code>HttpRequester.h/.cpp</code></td><td><code>HttpRequester</code></td><td>一次性请求 + 重试，WebHook 用它；文件尾部是内置的匿名统计上报</td></tr>
+<tr><td><code>HttpDownloader.h/.cpp</code></td><td><code>HttpDownloader</code></td><td>下载到文件，支持断点续传</td></tr>
+<tr><td><code>HlsParser.h/.cpp</code></td><td><code>HlsParser</code></td><td>解析 m3u8 文本</td></tr>
+<tr><td><code>HlsPlayer.h/.cpp</code></td><td><code>HlsPlayer</code>、<code>HlsDemuxer</code>、<code>HlsPlayerImp</code></td><td>HLS 拉流：定时刷新 m3u8、逐个下载 ts 切片、按时间戳匀速输出帧</td></tr>
+<tr><td><code>HttpTSPlayer.h/.cpp</code></td><td><code>HttpTSPlayer</code></td><td>下载一段 HTTP 响应并把 body 原样交出去（HLS 下切片、HTTP-TS 拉流都用它）</td></tr>
+<tr><td><code>TsPlayer.h/.cpp</code>、<code>TsPlayerImp.h</code>、<code>TsplayerImp.cpp</code></td><td><code>TsPlayer</code>、<code>TsPlayerImp</code></td><td>HTTP-TS 直播拉流（注意 <code>TsplayerImp.cpp</code> 文件名里的小写 p）</td></tr>
+</table>
+
+<h2>类关系</h2>
+
+<pre class="diagram">
+ Server side
+ ===========
+   toolkit::Session   HttpRequestSplitter   FlvMuxer   WebSocketSplitter
+          \                  |                 |            /
+           +---------------- HttpSession -----------------+
+                                 |
+         +-----------------------+------------------------+
+         |                       |                        |
+   HttpFileManager          MediaSource::findAsync    NoticeCenter
+   (static / HLS files)     (rtmp / ts / fmp4)        (API, hooks)
+         |
+   HttpResponseInvokerImp --&gt; HttpBody
+                                 |-- HttpStringBody / HttpBufferBody
+                                 |-- HttpFileBody (shared mmap)
+                                 |-- HttpFileStorage / HttpMultiFormBody
+
+   WebSocketSessionBase&lt;Creator, HttpSessionType&gt;  : public HttpSessionType
+        owns  SessionTypeImp&lt;YourSession&gt;  (send() intercepted, frames encoded)
+
+ Client side
+ ===========
+   toolkit::TcpClient + HttpRequestSplitter
+                 |
+             HttpClient ----(chunked)----&gt; HttpChunkedSplitter
+                 |
+   HttpClientImp = TcpClientWithSSL&lt;HttpClient&gt;
+     |-- HttpRequester            (WebHook)
+     |-- HttpDownloader
+     |-- HttpWsClient             &lt;-- WebSocketClient&lt;ClientType&gt;
+     |-- HttpTSPlayer --&gt; TsPlayer --&gt; TsPlayerImp      (HTTP-TS pull)
+     |-- HlsPlayer (+HlsParser) --&gt; HlsPlayerImp        (HLS pull)
+                      uses HttpTSPlayer per segment, HlsDemuxer for pacing
+</pre>
+
+<p><code>HttpSession</code> 多重继承了四个基类，这是理解它的钥匙：</p>
+<ul>
+  <li><code>Session</code>：一个 TCP 连接，固定在某个 <code>EventPoller</code> 线程上。</li>
+  <li><code>HttpRequestSplitter</code>：把字节流切成"头 + body"，回调 <code>onRecvHeader</code> / <code>onRecvContent</code>。</li>
+  <li><code>FlvMuxer</code>：HTTP-FLV 直播时把 RTMP 包加 FLV tag 头写出去（FLV 封装见 <a href="04-rtmp-flv.html">04</a>）。</li>
+  <li><code>WebSocketSplitter</code>：升级成 WebSocket 后解析和打包帧。</li>
+</ul>
+
+<h2>主流程一：服务端处理一个请求</h2>
+
+<figure class="svg-fig">
+  <img src="assets/svg/05-request-dispatch.svg" alt="HttpSession 收到 TCP 数据后由 HttpRequestSplitter 切出请求头，onRecvHeader 按方法分发；GET 依次尝试 WebSocket、API、直播流、文件，认领后都经 sendResponse 和 AsyncSender 回复">
+  <figcaption>图 1 · 服务端处理一个请求：上面是收包和按方法分发，中间是 GET 的认领顺序，最后都经 sendResponse 回复</figcaption>
+</figure>
+
+<h3>拆包：HttpRequestSplitter</h3>
+
+<p><code>HttpRequestSplitter</code> 是一个很小的状态机，状态只有一个变量 <code>_content_len</code>：
+等于 0 表示正在找头部；大于 0 表示要攒够这么多字节的 body 再一次性回调；小于 0 表示后面全是不定长 body，来多少交多少。
+子类在 <code>onRecvHeader</code> 的返回值里决定下一个状态（声明见 <a class="src" data-path="src/Http/HttpRequestSplitter.h" data-line="93"></a>）。</p>
+
+<div class="code-title"><a class="src" data-path="src/Http/HttpRequestSplitter.cpp" data-line="23">HttpRequestSplitter.cpp:23</a> input：缓存上限检查和找头部的循环（节选）</div>
+<pre><code>void HttpRequestSplitter::input(const char *data,size_t len) {
+    {
+        auto size = remainDataSize();
+<span class="hl">        if (size &gt; _max_cache_size) {</span>
+            // 缓存太多数据无法处理则上抛异常
+            reset();
+            throw std::out_of_range("remain data size is too huge, now cleared:" + to_string(size));
+        }
+    }
+    <span class="c">// ...</span>
+    while (_content_len == 0 &amp;&amp; _remain_data_size &gt; 0 &amp;&amp; (index = onSearchPacketTail(ptr,_remain_data_size)) != nullptr) {
+        <span class="c">// ...</span>
+        const char *header_ptr = ptr;
+        ssize_t header_size = index - ptr;
+        ptr = index;
+        _remain_data_size = len - (ptr - data);
+<span class="hl">        _content_len = onRecvHeader(header_ptr, header_size);</span>
+    }
+    <span class="c">// ... 之后：_content_len &gt; 0 时攒够长度再 onRecvContent 一次；&lt; 0 时剩余数据全部交给 onRecvContent</span></code></pre>
+
+<p>几个要点：</p>
+<ul>
+  <li>找头部用 <code>strstr</code> 找 <code>\r\n\r\n</code>（<a class="src" data-path="src/Http/HttpRequestSplitter.cpp" data-line="155"></a>），所以输入前会临时把末尾字节置 0，处理完再恢复。</li>
+  <li><code>_max_cache_size</code> 默认 4MB（<a class="src" data-path="src/Http/HttpRequestSplitter.cpp" data-line="19"></a>），但 <code>HttpSession</code> 会把它改成 <code>http.maxReqSize</code>（<a class="src" data-path="src/Http/HttpSession.cpp" data-line="290"></a>），即默认 40960 字节。超过就抛 <code>std::out_of_range</code>，ZLToolKit 的 <code>TcpServer</code> 捕获后会断开连接。</li>
+  <li>处理完一个定长 body 后 <code>_content_len</code> 归零，用 <code>goto splitPacket</code> 继续处理同一批数据里的下一个请求，所以 HTTP 管线化（pipelining）也能工作。</li>
+</ul>
+
+<h3>按方法分发与 body 处理</h3>
+
+<p><code>HttpSession::onRecvHeader</code> 先查一张静态表，表里没有的方法直接回 405：</p>
+
+<div class="code-title"><a class="src" data-path="src/Http/HttpSession.cpp" data-line="91">HttpSession.cpp:91</a> 方法表</div>
+<pre><code>ssize_t HttpSession::onRecvHeader(const char *header, size_t len) {
+    using func_type = void (HttpSession::*)();
+    static unordered_map&lt;string, func_type&gt; s_func_map;
+    static onceToken token([]() {
+        s_func_map.emplace("GET", &amp;HttpSession::onHttpRequest_GET);
+        s_func_map.emplace("POST", &amp;HttpSession::onHttpRequest_POST);
+        s_func_map.emplace("PUT", &amp;HttpSession::onHttpRequest_POST);
+        // DELETE命令用于whip/whep用，只用于触发http api
+        s_func_map.emplace("DELETE", &amp;HttpSession::onHttpRequest_POST);
+        s_func_map.emplace("HEAD", &amp;HttpSession::onHttpRequest_HEAD);
+        s_func_map.emplace("OPTIONS", &amp;HttpSession::onHttpRequest_OPTIONS);
+    });
+
+    _parser.parse(header, len);
+    CHECK(_parser.url()[0] == '/');
+    _origin = _parser["Origin"];
+
+    urlDecode(_parser);
+    auto &amp;cmd = _parser.method();
+    auto it = s_func_map.find(cmd);
+    if (it == s_func_map.end()) {
+        WarnP(this) &lt;&lt; "Http method not supported: " &lt;&lt; cmd;
+        sendResponse(405, true);
+        return 0;
+    }</code></pre>
+
+<p>由此可以直接得出各方法的行为：</p>
+<table>
+<tr><th>方法</th><th>处理函数</th><th>行为</th></tr>
+<tr><td>GET</td><td><a class="src" data-path="src/Http/HttpSession.cpp" data-line="617">onHttpRequest_GET</a></td><td>WebSocket → API → 直播流 → 静态文件，见下一节</td></tr>
+<tr><td>POST / PUT / DELETE</td><td><a class="src" data-path="src/Http/HttpSession.cpp" data-line="951">onHttpRequest_POST</a></td><td>只走 API（<code>emitHttpEvent(true)</code>），没人认领就 404。DELETE 是给 WHIP/WHEP（<a href="09-webrtc.html">09</a>）用的</td></tr>
+<tr><td>HEAD</td><td><a class="src" data-path="src/Http/HttpSession.cpp" data-line="58">onHttpRequest_HEAD</a></td><td><b>永远回 200</b>，原因见<a href="#关键实现细节">关键实现细节</a></td></tr>
+<tr><td>OPTIONS</td><td><a class="src" data-path="src/Http/HttpSession.cpp" data-line="68">onHttpRequest_OPTIONS</a></td><td>CORS 预检：回显 Origin、Allow-Credentials、请求头，<code>Access-Control-Max-Age: 86400</code></td></tr>
+<tr><td>其他</td><td>—</td><td>405 并关闭连接</td></tr>
+</table>
+
+<p>接着决定 body 怎么收。分四种情况，代码在 <a class="src" data-path="src/Http/HttpSession.cpp" data-line="118"></a> 到 <a class="src" data-path="src/Http/HttpSession.cpp" data-line="252"></a>：</p>
+<ol class="steps">
+  <li><b>没有 body</b>（<code>Content-Length</code> 为空且不是 POST，或者为 0）：立即调用处理函数，返回 0 继续找下一个请求头。POST 没带 <code>Content-Length</code> 时被当成无限长（<code>SIZE_MAX</code>）。</li>
+  <li><b>有自定义 HttpBody</b>：PUT/POST 会先广播 <code>kBroadcastBeforeHttpRequest</code>（<a class="src" data-path="src/Http/HttpSession.cpp" data-line="147"></a>），监听者（<code>WebApi.cpp</code> 的文件上传接口，<a class="src" data-path="server/WebApi.cpp" data-line="370"></a>）可以塞进一个 <code>HttpBody</code>。这时按 <code>http.maxUploadSize</code>（默认 1GB）检查，超过回 413；否则数据边收边 <code>writeData</code>，不在内存里攒。</li>
+  <li><b>body 大于 maxReqSize</b>：返回 -1，数据分片交给虚函数 <code>onRecvUnlimitedContent</code>。<code>HttpSession</code> 的默认实现是直接断开（<a class="src" data-path="src/Http/HttpSession.h" data-line="83"></a>）。</li>
+  <li><b>body 不大于 maxReqSize</b>：返回 <code>content_len</code>，让 splitter 攒齐后一次性调用处理函数，body 放在 <code>_parser.content()</code> 里。</li>
+</ol>
+
+<div class="code-title"><a class="src" data-path="src/Http/HttpSession.cpp" data-line="203">HttpSession.cpp:203</a> 超过 maxReqSize 的分支</div>
+<pre><code>    // 未提供自定义HttpBody时保持原有语义：maxReqSize仅决定是否放弃内存整包缓存并改为分片回调，
+    // 不在本分支中把它扩展为普通请求体的硬上限。
+<span class="hl">    if (content_len &gt; _max_req_size) {</span>
+        // // 不定长body或超大body ////
+        if (content_len != SIZE_MAX) {
+            WarnL &lt;&lt; "Http body size is too huge: " &lt;&lt; content_len &lt;&lt; " &gt; " &lt;&lt; _max_req_size
+                  &lt;&lt; ", please set " &lt;&lt; Http::kMaxReqSize &lt;&lt; " in config.ini file.";
+        }
+
+        size_t received = 0;
+        _on_recv_body = [this, received, content_len](const char *data, size_t len) mutable {
+            received += len;
+<span class="hl">            onRecvUnlimitedContent(_parser, data, len, content_len, received);</span>
+            <span class="c">// ...</span>
+        };
+        // 声明后续都是body；Http body在本对象缓冲，不通过HttpRequestSplitter保存
+        return -1;
+    }</code></pre>
+
+<div class="callout warn"><div class="title">坑：POST 一个大 JSON 给 API 会被直接断开</div>
+<p>调用 <code>/index/api/*</code> 时如果 body 超过 40960 字节（例如 <code>addStreamProxy</code> 带一大串参数、或者推一个大配置），日志会出现 <code>Http body size is too huge</code>，然后连接被 <code>http post content is too huge,default closed</code> 关掉，客户端看到的是连接被重置而不是 413。
+解决办法是调大 <code>[http] maxReqSize</code>。注意它同时也是请求头的最大缓存，调大会让每个连接可能占用更多内存。</p></div>
+
+<h3>GET 的分发顺序</h3>
+
+<p>GET 是最复杂的方法。顺序是固定的，前面的环节一旦认领请求，后面就不再看：</p>
+
+<div class="code-title"><a class="src" data-path="src/Http/HttpSession.cpp" data-line="617">HttpSession.cpp:617</a> onHttpRequest_GET</div>
+<pre><code>void HttpSession::onHttpRequest_GET() {
+    // 先看看是否为WebSocket请求
+<span class="hl">    if (checkWebSocket()) {</span>
+        // 后续都是websocket body数据
+        _on_recv_body = [this](const char *data, size_t len) {
+            WebSocketSplitter::decode((uint8_t *)data, len);
+            // _contentCallBack是可持续的，后面还要处理后续数据
+            return true;
+        };
+        return;
+    }
+
+<span class="hl">    if (emitHttpEvent(false)) {</span>
+        // 拦截http api事件
+        return;
+    }
+
+<span class="hl">    if (checkLiveStreamFlv()) {</span>
+        // 拦截http-flv播放器
+        return;
+    }
+
+<span class="hl">    if (checkLiveStreamTS()) {</span>
+        // 拦截http-ts播放器
+        return;
+    }
+
+<span class="hl">    if (checkLiveStreamFMP4()) {</span>
+        // 拦截http-fmp4播放器
+        return;
+    }
+
+    bool bClose = !strcasecmp(_parser["Connection"].data(), "close");
+    weak_ptr&lt;HttpSession&gt; weak_self = static_pointer_cast&lt;HttpSession&gt;(shared_from_this());
+<span class="hl">    HttpFileManager::onAccessPath(*this, _parser, [weak_self, bClose](int code, const string &amp;content_type,</span>
+    <span class="c">// ... 回调里切回本会话线程后 sendResponse</span></code></pre>
+
+<ol class="steps">
+  <li><b>WebSocket</b>：请求头带 <code>Sec-WebSocket-Key</code> 就进 <code>checkWebSocket</code>。它内部又按 FLV → TS → fMP4 的顺序尝试直播流，都不是才当作普通 WebSocket 交给虚函数 <code>onWebSocketConnect</code>（<code>HttpSession</code> 默认拒绝，回 501）。</li>
+  <li><b>API</b>：<a class="src" data-path="src/Http/HttpSession.cpp" data-line="911">emitHttpEvent</a> 广播 <code>kBroadcastHttpRequest</code>（<a class="src" data-path="src/Http/HttpSession.cpp" data-line="934"></a>）。<code>WebApi.cpp</code> 的监听者用 <code>parser.url()</code> 精确匹配已注册的 API（<a class="src" data-path="server/WebApi.cpp" data-line="306"></a>），匹配上就把 <code>consumed</code> 置 true，并把真正的处理放到本 poller 的下一轮事件循环执行。</li>
+  <li><b>直播流</b>：按 URL 后缀 <code>.live.flv</code> / <code>.live.ts</code> / <code>.live.mp4</code> 判断，见<a href="#主流程二直播流与-websocket-播放">主流程二</a>。</li>
+  <li><b>文件</b>：剩下的都交给 <code>HttpFileManager::onAccessPath</code>，包括 <code>hls.m3u8</code>、ts 切片、录像 MP4 文件、网页。</li>
+</ol>
+
+<div class="callout tip"><div class="title">为什么 WebSocket 排在 API 前面</div>
+<p>WebSocket 请求本身也是 GET。如果先走 API 或文件逻辑，一个带 <code>Upgrade</code> 头的 <code>/live/test.live.flv</code> 请求会被当成普通 HTTP-FLV 处理，回一个 200 而不是 101。先看 <code>Sec-WebSocket-Key</code> 就能把两类请求彻底分开。</p></div>
+
+<h3>发送响应：sendResponse 与 AsyncSender</h3>
+
+<p>所有回复最终都走 <a class="src" data-path="src/Http/HttpSession.cpp" data-line="760">HttpSession::sendResponse</a>。它负责 keep-alive、CORS 头、<code>Content-Length</code> 和默认 <code>Content-Type</code>：</p>
+
+<div class="code-title"><a class="src" data-path="src/Http/HttpSession.cpp" data-line="795">HttpSession.cpp:795</a> 连接是否保持、CORS 和 Keep-Alive 头</div>
+<pre><code>    if (no_content_length) {
+        // http-flv直播是Keep-Alive类型
+        bClose = false;
+    } else if ((size_t)size &gt;= SIZE_MAX || size &lt; 0) {
+        // 不固定长度的body，那么发送完body后应该关闭socket，以便浏览器做下载完毕的判断
+<span class="hl">        bClose = true;</span>
+    }
+
+    HttpSession::KeyValue &amp;headerOut = const_cast&lt;HttpSession::KeyValue &amp;&gt;(header);
+    headerOut.emplace("Date", dateStr());
+    headerOut.emplace("Server", kServerName);
+    headerOut.emplace("Connection", bClose ? "close" : "keep-alive");
+
+    if (!_origin.empty() &amp;&amp; isOriginAllowed(_origin)) {
+        headerOut.emplace("Access-Control-Allow-Origin", _origin);
+        headerOut.emplace("Access-Control-Allow-Credentials", "true");
+        // 跨域响应内容随origin变化，提示缓存服务器按Origin区分缓存
+        headerOut.emplace("Vary", "Origin");
+    }
+
+    if (!bClose) {
+        string keepAliveString = "timeout=";
+        keepAliveString += to_string(keepAliveSec);
+        keepAliveString += ", max=100";
+        headerOut.emplace("Keep-Alive", std::move(keepAliveString));
+    }</code></pre>
+
+<ul>
+  <li><b>keep-alive</b>：默认保持连接；请求带 <code>Connection: close</code> 或 body 长度未知时才关闭。空闲判断在 <a class="src" data-path="src/Http/HttpSession.cpp" data-line="299">onManager</a>：<code>_ticker</code> 超过 <code>keepAliveSecond</code> 就以 <code>session timeout</code> 断开。收数据、发 body 分片、直播写数据（<a class="src" data-path="src/Http/HttpSession.cpp" data-line="979"></a>）都会重置 <code>_ticker</code>，所以持续有数据的直播不会被这个超时踢掉。</li>
+  <li><b>CORS</b>：Origin 在 <code>http.allow_origins</code> 里（默认 <code>*</code> 表示全部）才加跨域头。注意它回显 Origin 而不是写 <code>*</code>，因为同时带了 <code>Allow-Credentials: true</code>，浏览器不允许两者同时用通配。</li>
+  <li><b>头注入防护</b>：拼头部时会删掉值里的 <code>\r</code>、<code>\n</code>（<a class="src" data-path="src/Http/HttpSession.cpp" data-line="858"></a>）。</li>
+  <li><b>WebSocket 直播的特殊情况</b>：如果连接已经升级成 WebSocket 直播（<code>_live_over_websocket</code>），<code>sendResponse</code> 不再写 HTTP 头，而是发一个 WebSocket CLOSE 帧，前 2 字节是 HTTP 状态码（<a class="src" data-path="src/Http/HttpSession.cpp" data-line="766"></a>）。</li>
+</ul>
+
+<p>body 的发送由 <a class="src" data-path="src/Http/HttpSession.cpp" data-line="698">AsyncSender</a> 完成：每次从 <code>HttpBody</code> 读 <code>sendBufSize</code>（默认 64KB）字节发出去；socket 还能写就继续读，写满了就等 <code>onFlush</code> 回调再读下一块。这样发一个几 GB 的录像文件也不会一次性读进内存。代码里有一段用 <code>sendfile</code> 的实现被 <code>#if 0</code> 关掉了（<a class="src" data-path="src/Http/HttpSession.cpp" data-line="880"></a>），注释说它相对共享 mmap 没有性能优势。</p>
+
+<h2>主流程二：直播流与 WebSocket 播放</h2>
+
+<p>三种 HTTP 直播格式共用 <a class="src" data-path="src/Http/HttpSession.cpp" data-line="370">checkLiveStream</a>，区别只在 schema 和后缀：</p>
+<table>
+<tr><th>URL 形式</th><th>函数</th><th>查找的 MediaSource schema</th><th>发出去的数据</th></tr>
+<tr><td><code>/app/stream.live.flv</code></td><td><a class="src" data-path="src/Http/HttpSession.cpp" data-line="573">checkLiveStreamFlv</a></td><td><code>rtmp</code></td><td>RTMP 包 → FLV tag（<code>FlvMuxer</code>，见 <a href="04-rtmp-flv.html">04</a>）</td></tr>
+<tr><td><code>/app/stream.live.ts</code></td><td><a class="src" data-path="src/Http/HttpSession.cpp" data-line="523">checkLiveStreamTS</a></td><td><code>ts</code></td><td><code>TSMediaSource</code> 里的 TS 包（见 <a href="06-record.html">06</a>）</td></tr>
+<tr><td><code>/app/stream.live.mp4</code></td><td><a class="src" data-path="src/Http/HttpSession.cpp" data-line="472">checkLiveStreamFMP4</a></td><td><code>fmp4</code></td><td>先发 init segment，再发 fMP4 分片（见 <a href="06-record.html">06</a>）</td></tr>
+</table>
+<p>也可以不用后缀，改用 URL 参数 <code>?schema=flv</code> 这类写法：<code>checkLiveStream</code> 先看有没有 <code>schema</code> 参数，有就按参数判断，没有才看后缀。</p>
+
+<figure class="svg-fig">
+  <img src="assets/svg/05-live-play.svg" alt="直播播放时序：播放器发 GET，HttpSession 广播 kBroadcastMediaPlayed 鉴权，WebSocket 连接先回 101，再 findAsync 找流，回 200 后在 RingBuffer 上挂读取器，读回调里 onWrite 发出数据">
+  <figcaption>图 2 · 直播流与 WebSocket 播放：HTTP 与 WebSocket 只在“何时回头部”和“数据怎么包装”上不同</figcaption>
+</figure>
+
+<div class="code-title"><a class="src" data-path="src/Http/HttpSession.cpp" data-line="370">HttpSession.cpp:370</a> checkLiveStream（节选）</div>
+<pre><code>bool HttpSession::checkLiveStream(const string &amp;schema, const string &amp;url_suffix, const function&lt;void(const MediaSource::Ptr &amp;src)&gt; &amp;cb) {
+    std::string url = _parser.url();
+    auto it = _parser.getUrlArgs().find("schema");
+    if (it != _parser.getUrlArgs().end()) {
+        if (strcasecmp(it-&gt;second.c_str(), schema.c_str())) {
+            // unsupported schema
+            return false;
+        }
+    } else {
+        auto prefix_size = url_suffix.size();
+        if (url.size() &lt; prefix_size || strcasecmp(url.data() + (url.size() - prefix_size), url_suffix.data())) {
+            // 未找到后缀
+            return false;
+        }
+        // url去除特殊后缀
+        url.resize(url.size() - prefix_size);
+    }
+    <span class="c">// ...</span>
+    // 解析带上协议+参数完整的url
+<span class="hl">    _media_info.parse(schema + "://" + _parser["Host"] + url);</span>
+    <span class="c">// ... onRes：鉴权失败回 401；成功则 MediaSource::findAsync，找不到回 404，找到就 cb(src)</span>
+
+    Broadcast::AuthInvoker invoker = [weak_self, onRes](const string &amp;err) {
+        if (auto strong_self = weak_self.lock()) {
+            strong_self-&gt;async([onRes, err]() { onRes(err); }, false);
+        }
+    };
+
+<span class="hl">    auto flag = NOTICE_EMIT(BroadcastMediaPlayedArgs, Broadcast::kBroadcastMediaPlayed, _media_info, invoker, *this);</span>
+    if (!flag) {
+        // 该事件无人监听,默认不鉴权
+        invoker("");
+    }
+    return true;
+}</code></pre>
+
+<ol class="steps">
+  <li><b>拼出 MediaInfo</b>：把 schema、<code>Host</code> 头和去掉后缀的路径拼成 <code>rtmp://host/live/test?参数</code> 再解析。路径第一段是 app，其余各段用 <code>/</code> 连起来是 stream（<a class="src" data-path="src/Common/MediaSource.cpp" data-line="583">MediaInfo::parse</a>）。</li>
+  <li><b>播放鉴权</b>：广播 <code>kBroadcastMediaPlayed</code>，<code>WebHook.cpp</code> 在开启 hook 且配置了 <code>on_play</code> 时把它变成 HTTP 回调，否则立即放行（<a class="src" data-path="server/WebHook.cpp" data-line="413"></a>）。</li>
+  <li><b>找流</b>：<code>MediaSource::findAsync</code>（<a class="src" data-path="src/Http/HttpSession.cpp" data-line="435"></a>）。流不在时会等最多 <code>maxStreamWaitMS</code> 并触发"流未找到"事件，细节见 <a href="01-mediasource.html">01</a>。</li>
+  <li><b>开始发送</b>：找到后置 <code>_is_live_stream = true</code>，回 200（不带 <code>Content-Length</code>，<code>no_content_length=true</code>），然后挂读取器。FLV 走 <code>FlvMuxer::start</code>（<a class="src" data-path="src/Http/HttpSession.cpp" data-line="613"></a>）；TS 和 fMP4 在 <code>HttpSession</code> 里直接 attach <code>RingBuffer</code>，fMP4 会先补发一次 init segment。</li>
+  <li><b>断开</b>：<a class="src" data-path="src/Http/HttpSession.cpp" data-line="266">onError</a> 打印 <code>FLV/TS/FMP4播放器(...)断开</code>，流量超过 <code>flowThreshold</code> KB 时广播 <code>kBroadcastFlowReport</code>（对应 hook <code>on_flow_report</code>）。</li>
+</ol>
+
+<p>FLV 还有两个细节：URL 参数 <code>startPts</code> 可以指定起始时间戳（早期代码拼成了 <code>starPts</code>，现在两种写法都认，<code>startPts</code> 优先）（<a class="src" data-path="src/Http/HttpSession.cpp" data-line="574"></a>）；轨道不是 H264/AAC 时会打一条警告，因为很多 FLV 播放器不支持别的编码。</p>
+
+<h3>WebSocket 直播：先回 101 再找流</h3>
+
+<p><code>checkWebSocket</code> 计算 <code>Sec-WebSocket-Accept</code>（Key 拼上固定 GUID 后做 SHA1 再 base64），然后用两个 lambda 改变直播函数的行为：</p>
+
+<div class="code-title"><a class="src" data-path="src/Http/HttpSession.cpp" data-line="323">HttpSession.cpp:323</a> checkWebSocket 中的两段回调</div>
+<pre><code>    auto res_cb = []() {
+        // 改成先回复http头模式，以解决按需播放场景下websocket请求pending问题：#4553
+    };
+
+    auto res_immediately = [this, headerOut]() mutable {
+        headerOut.emplace("Cache-Control", "no-store");
+        sendResponse(101, false, nullptr, headerOut, nullptr, true);
+<span class="hl">        _live_over_websocket = true;</span>
+    };
+
+    // 判断是否为websocket-flv
+    if (checkLiveStreamFlv(res_cb)) {
+        // 这里是websocket-flv直播请求
+<span class="hl">        res_immediately();</span>
+        return true;
+    }</code></pre>
+
+<p>逻辑是这样的：<code>checkLiveStreamFlv</code> 只要 URL 后缀匹配就返回 true（找流是异步的），这时立刻回 101 并把 <code>_live_over_websocket</code> 置位。
+之后找到流时调用的是空的 <code>res_cb</code>，不再写 HTTP 头；找不到或鉴权失败时，<code>sendResponse</code> 因为 <code>_live_over_websocket</code> 已置位，会发 WebSocket CLOSE 帧带上状态码。
+数据阶段，<a class="src" data-path="src/Http/HttpSession.cpp" data-line="972">onWrite</a> 把每块直播数据包成一个 BINARY 帧发出。
+这样做的原因写在注释里（#4553）：按需拉流时找流可能要等好几秒，如果一直不回 101，有些 WebSocket 客户端会把请求挂起或超时。</p>
+
+<h2>主流程三：静态文件与 HLS 文件</h2>
+
+<p><a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="702">HttpFileManager::onAccessPath</a> 是所有"不是 API、不是直播后缀"的 GET 的去处：</p>
+<ol class="steps">
+  <li><b>算路径</b>：<a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="644">getFilePath</a> 把 URL 映射到磁盘路径。</li>
+  <li><b>是目录</b>：先找 <code>index.html</code> / <code>index.htm</code>（<a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="179"></a>），找到就当文件处理；找不到就生成目录列表（<a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="196">makeFolderMenu</a>，<code>dirMenu=0</code> 时不生成），再做一次目录鉴权。</li>
+  <li><b>是文件</b>：<a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="499">accessFile</a> 判断是不是 HLS/DASH 索引文件，做鉴权，最后用 <code>HttpFileBody</code> 回复。</li>
+</ol>
+
+<figure class="svg-fig">
+  <img src="assets/svg/05-file-hls.svg" alt="onAccessPath 映射路径后进入 accessFile：普通文件经 canAccessPath 和 on_http_access 鉴权后由 responseFile 回复；HLS 索引文件经 on_play 鉴权、建 cookie、找 HlsMediaSource 并计数，再从内存返回 m3u8">
+  <figcaption>图 3 · 静态文件与 HLS 文件：左边是普通文件，右边是 HLS 索引文件，两边的鉴权事件和缓存方式不同</figcaption>
+</figure>
+
+<h3>路径映射与越界检查</h3>
+
+<p>根目录是 <code>http.rootPath</code>（默认 <code>./www</code>，相对路径以可执行文件所在目录为基准，所以板子上是 <code>/userdata/zlm/www</code>）。
+<code>http.virtualPath</code> 可以把某个 app 名映射到别的目录，格式 <code>app_a,/path/to/a;app_b,/path/to/b</code>。
+<code>[general] enableVhost=1</code> 时路径前面还要加一级 vhost 目录。</p>
+
+<div class="code-title"><a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="674">HttpFileManager.cpp:674</a> 防止访问根目录之外的文件</div>
+<pre><code>    auto ret = File::absolutePath(enableVhost ? media_info.vhost + url : url, path);
+    auto http_root = File::absolutePath(enableVhost ? media_info.vhost + "/" : "/", path);
+<span class="hl">    if (!start_with(ret, http_root)) {</span>
+        // 访问的http文件不得在http根目录之外
+        throw std::runtime_error("Attempting to access files outside of the http root directory");
+    }
+    if (sender) {
+        // 替换url，防止返回的目录索引网页被注入非法内容
+        const_cast&lt;Parser&amp;&gt;(parser).setUrl("/" + virtual_app + ret.substr(http_root.size()));
+        NOTICE_EMIT(BroadcastHttpBeforeAccessArgs, Broadcast::kBroadcastHttpBeforeAccess, parser, ret, *sender);
+    }</code></pre>
+
+<p>在这之前，URL 里的 <code>\</code> 会被统一换成 <code>/</code>，避免用 Windows 风格的路径绕过检查。
+<code>File::absolutePath</code> 会把 <code>..</code> 折叠掉，所以 <code>/../../etc/passwd</code> 折叠后不以根目录开头，直接抛异常。</p>
+
+<h3>鉴权与 cookie</h3>
+
+<p>静态文件鉴权的思路是"<b>问一次，结果缓存在 cookie 里</b>"。<a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="344">canAccessPath</a> 的步骤写在它的注释里：</p>
+
+<div class="code-title"><a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="344">HttpFileManager.cpp:344</a> canAccessPath（节选）</div>
+<pre><code>    // 获取用户唯一id
+<span class="hl">    auto uid = getUidFromParams(parser.params());</span>
+    auto path = parser.url();
+
+    // 先根据http头中的cookie字段获取cookie
+    HttpServerCookie::Ptr cookie = HttpCookieManager::Instance().getCookie(kCookieName, parser.getHeader());
+    // 是否需要更新cookie
+    bool update_cookie = false;
+    if (!cookie &amp;&amp; !uid.empty()) {
+        // 客户端请求中无cookie,再根据该用户的用户id获取cookie
+<span class="hl">        cookie = HttpCookieManager::Instance().getCookieByUid(kCookieName, uid);</span>
+        update_cookie = true;
+    }
+
+    if (cookie) {
+        auto&amp; attach = cookie-&gt;getAttach&lt;HttpCookieAttachment&gt;();
+        if (path.find(attach._path) == 0) {
+            // 上次cookie是限定本目录
+            if (attach._err_msg.empty()) {
+                // 上次鉴权成功
+                if (attach._hls_data) {
+                    // 如果播放的是hls，那么刷新hls的cookie(获取ts文件也会刷新)
+<span class="hl">                    cookie-&gt;updateTime();</span>
+                    update_cookie = true;
+                }
+                callback("", update_cookie ? cookie : nullptr);
+                return;
+            }
+            <span class="c">// ... 上次失败且 URL 参数没变：直接返回上次的错误；参数变了：删旧 cookie 重新鉴权</span>
+        }
+        <span class="c">// ...</span>
+    }</code></pre>
+
+<ul>
+  <li>cookie 名固定为 <code>ZLM_HTTP_COOKIE</code>（<a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="35"></a>）。<code>Set-Cookie</code> 的 <code>path</code> 是本次授权的目录，下次访问同目录下的其他文件就不再问。</li>
+  <li>"uid" 就是整个 URL 参数串（<a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="324">getUidFromParams</a>），给不支持 cookie 的客户端用：只要 URL 参数不变，就能找回上次的鉴权结果。</li>
+  <li>没有缓存时：HLS 索引文件走 <code>emitHlsPlayed</code>（下一节），其他文件广播 <code>kBroadcastHttpAccess</code>（<a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="449"></a>）。没人监听就放行。</li>
+  <li><code>WebHook.cpp</code> 是这个事件的默认监听者（<a class="src" data-path="server/WebHook.cpp" data-line="784"></a>）。hook 关闭或 <code>on_http_access</code> 为空时，它只检查对方 IP 是否在 <code>http.allow_ip_range</code> 里（<a class="src" data-path="server/WebHook.cpp" data-line="796"></a>），并且 <code>cookieLifeSecond</code> 传 0，表示<b>不缓存</b>，每次访问都检查。</li>
+</ul>
+
+<div class="callout warn"><div class="title">坑：从公网访问静态文件得到 401</div>
+<p><code>allow_ip_range</code> 默认只放行回环和三个私网段。从 Mac（192.168.x.x）访问板子没问题；如果以后从公网 IP 访问网页、录像文件或 ts 切片，会得到 401 <code>Your ip is not allowed to access the service.</code>。
+同一个白名单也作用于 HTTP API 的 secret 校验（<a class="src" data-path="server/WebApi.cpp" data-line="806"></a>）。置空表示不限制。</p></div>
+
+<h3>HLS 请求与观看人数</h3>
+
+<p>HLS 是"播放器反复下载小文件"的协议：m3u8（播放列表，一个文本文件，列出最近几个切片的 URL 和时长）每隔几秒刷新一次，ts 切片逐个下载。
+服务端看到的是一串彼此独立的短请求，没有一条长连接可以代表"一个观众"。zl 用 cookie 把这些请求串起来，再借 <code>HlsMediaSource</code> 的 <code>RingBuffer</code> 计数。
+m3u8 和切片是怎么生成的属于 <a href="06-record.html">06</a> 的内容，这里只看 HTTP 一侧。</p>
+
+<ol class="steps">
+  <li><b>识别</b>：<a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="499">accessFile</a> 看文件路径是否以 <code>/hls.m3u8</code>、<code>/hls.fmp4.m3u8</code>、<code>/dash.mpd</code> 结尾（<a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="36"></a>）。是的话把 <code>media_info.schema</code> 改成 <code>hls</code> 或 <code>hls.fmp4</code>（DASH 和 hls.fmp4 共用同一个 MediaSource），并从 stream 里去掉后缀。所以 <code>/live/test/hls.m3u8</code> 对应的流是 <code>live/test</code>。</li>
+  <li><b>鉴权</b>：第一次访问没有 cookie，<a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="307">emitHlsPlayed</a> 把它转成 <code>kBroadcastMediaPlayed</code>，也就是说 <b>HLS 的鉴权走 <code>on_play</code>，不走 <code>on_http_access</code></b>。结果以 60 秒有效期（<code>kHlsCookieSecond</code>，<a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="33"></a>）写进新 cookie，cookie 上挂一个 <code>HlsCookieData</code>。</li>
+  <li><b>找源</b>：首次通过后用 <code>MediaSource::findAsync</code> 找 <code>HlsMediaSource</code>（<a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="602"></a>）。找到后 <code>addByteUsage(0)</code> 会在它的 <code>RingBuffer</code> 上 attach 一个读取器，观看人数 +1。</li>
+  <li><b>回复 m3u8</b>：直接返回内存里的索引内容（<code>getIndexFile</code>），而不是读磁盘。流刚推上来、第一个切片还没切完时 m3u8 还不存在，回调会被挂起，等 <code>setIndexFile</code> 时再回复。</li>
+  <li><b>后续请求</b>：带着 cookie 的 m3u8 和 ts 请求每次都调用 <code>updateTime()</code> 续期，并把 body 大小累加到 <code>HlsCookieData</code> 的流量里。</li>
+  <li><b>离开</b>：播放器停了，cookie 60 秒后过期；<code>HttpCookieManager</code> 每 10 秒清理一次（<a class="src" data-path="src/Http/HttpCookieManager.cpp" data-line="82"></a>），cookie 销毁时 <code>HlsCookieData</code> 析构，读取器 detach，人数 -1，并打印 <code>HLS播放器(...)断开</code>、按需上报流量（<a class="src" data-path="src/Record/HlsMediaSource.cpp" data-line="82"></a>）。</li>
+</ol>
+
+<div class="code-title"><a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="585">HttpFileManager.cpp:585</a> HLS 索引文件优先从内存返回</div>
+<pre><code>        auto &amp;attach = cookie-&gt;getAttach&lt;HttpCookieAttachment&gt;();
+        auto src = attach._hls_data-&gt;getMediaSource();
+        if (src) {
+            // 直接从内存获取m3u8/mpd索引文件(而不是从文件系统)
+<span class="hl">            response_file(cookie, cb, file_path, parser, is_dash ? src-&gt;getMpdFile() : src-&gt;getIndexFile());</span>
+            return;
+        }
+        if (attach._find_src &amp;&amp; attach._find_src_ticker.elapsedTime() &lt; kFindSrcIntervalSecond * 1000) {
+            // 最近已经查找过MediaSource了，为了防止频繁查找导致占用全局互斥锁的问题，我们尝试直接从磁盘返回hls索引文件
+            response_file(cookie, cb, file_path, parser);
+            return;
+        }
+
+        // hls流可能未注册，MediaSource::findAsync可以触发not_found事件，然后再按需推拉流
+        MediaSource::findAsync(media_info, strongSession, [response_file, cookie, cb, file_path, parser, is_dash](const MediaSource::Ptr &amp;src) {
+            auto hls = dynamic_pointer_cast&lt;HlsMediaSource&gt;(src);
+            if (!hls) {
+                // 流不在线
+                response_file(cookie, cb, file_path, parser);
+                return;
+            }
+
+            auto &amp;attach = cookie-&gt;getAttach&lt;HttpCookieAttachment&gt;();
+            attach._hls_data-&gt;setMediaSource(hls);
+            // 添加HlsMediaSource的观看人数(HLS是按需生成的，这样可以触发HLS文件的生成)
+<span class="hl">            attach._hls_data-&gt;addByteUsage(0);</span>
+            <span class="c">// ...</span>
+            auto muxer = hls-&gt;getMuxer();
+            if (muxer) {
+                attach._hls_root_path = muxer-&gt;getOption().hls_save_path;
+            }
+            <span class="c">// ... 然后 hls-&gt;getIndexFile / getMpdFile 等待索引生成后回复</span>
+        });</code></pre>
+
+<p>注意 <code>_hls_root_path</code>：<code>startRecord</code> 可以给 HLS 指定自定义目录（<code>customized_path</code>），这时 ts 切片不在 <code>rootPath</code> 下。cookie 记住这个目录后，后续同一 cookie 的切片请求会被强制改到真实路径上（<a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="570"></a>）。</p>
+
+<div class="callout warn"><div class="title">观看人数的几个特点（按代码推断，未实测）</div>
+<ul>
+  <li><b>人数下降有延迟</b>：播放器关掉后要等 cookie 过期（60 秒）加清理周期（最多 10 秒）才减一。<code>hls_demand</code> 按需生成 HLS 时，停止生成也会相应推迟。</li>
+  <li><b>不带 cookie、也不带 URL 参数的客户端</b>：每次请求 m3u8 都找不到旧 cookie，会新建一个，等于每次刷新都"来了一个新观众"，60 秒内人数会被放大。给播放 URL 随便加一个参数（例如 <code>?token=abc</code>）可以让服务端按参数找回 cookie。</li>
+  <li><b>相同 URL 参数的多个客户端</b>：<code>addCookie</code> 默认同一 uid 只保留 1 个 cookie（<a class="src" data-path="src/Http/HttpCookieManager.cpp" data-line="127"></a>），新客户端会挤掉旧的，于是多个观众只算一个。</li>
+  <li>ffplay 是否回传 <code>Set-Cookie</code> 本文没有核实。可以用下文"动手验证"里的 <code>getMediaList</code> 看 <code>readerCount</code> 来观察。</li>
+</ul></div>
+
+<h3>Range、MIME 与共享 mmap</h3>
+
+<p>文件最终由 <a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="790">HttpResponseInvokerImp::responseFile</a> 回复：</p>
+
+<div class="code-title"><a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="820">HttpFileManager.cpp:820</a> Content-Type 与 Range</div>
+<pre><code>    httpHeader.emplace("Content-Type", HttpConst::getHttpContentType(file.data()) + "; charset=" + charSet);
+
+    auto &amp;strRange = const_cast&lt;StrCaseMap &amp;&gt;(requestHeader)["Range"];
+    int code = 200;
+    if (!strRange.empty()) {
+        // 分节下载
+<span class="hl">        code = 206;</span>
+        // 按 RFC 7233 解析 bytes=first-last / bytes=first- / bytes=-suffix
+        // 多段 Range 只取第一段；last 超过文件末尾时截到末尾
+        int64_t fileSize = fileBody-&gt;remainSize();
+        int64_t iRangeStart = -1, iRangeEnd = -1;
+        auto spec = findSubString(strRange.data(), "bytes=", nullptr);
+        spec = spec.substr(0, spec.find(','));
+        auto dash = spec.find('-');
+        if (dash != string::npos) {
+            auto first = trim(spec.substr(0, dash));
+            auto last = trim(spec.substr(dash + 1));
+            if (first.empty()) {
+                auto suffix = atoll(last.data());
+                if (suffix &gt; 0) {
+                    iRangeStart = MAX(fileSize - suffix, (int64_t)0);
+                    iRangeEnd = fileSize - 1;
+                }
+            } else {
+                iRangeStart = atoll(first.data());
+                iRangeEnd = last.empty() ? fileSize - 1 : MIN(atoll(last.data()), fileSize - 1);
+            }
+        }
+<span class="hl">        if (iRangeStart &lt; 0 || iRangeStart &gt;= fileSize || iRangeStart &gt; iRangeEnd) {
+            httpHeader.emplace("Content-Range", StrPrinter &lt;&lt; "bytes */" &lt;&lt; fileSize &lt;&lt; endl);
+            (*this)(416, httpHeader, "");
+            return;
+        }</span>
+        // 设置文件范围
+        fileBody-&gt;setRange(iRangeStart, iRangeEnd - iRangeStart + 1);
+        // 分节下载返回Content-Range头
+        httpHeader.emplace("Content-Range", StrPrinter &lt;&lt; "bytes " &lt;&lt; iRangeStart &lt;&lt; "-" &lt;&lt; iRangeEnd &lt;&lt; "/" &lt;&lt; fileSize &lt;&lt; endl);
+    }</code></pre>
+
+<ul>
+  <li><b>MIME</b>：按最后一个 <code>.</code> 之后的后缀查表，大小写不敏感，查不到用 <code>text/plain</code>（<a class="src" data-path="src/Http/HttpConst.cpp" data-line="201"></a>）。m3u8 是 <code>application/vnd.apple.mpegurl</code>（<a class="src" data-path="src/Http/HttpConst.cpp" data-line="132"></a>），ts 是 <code>video/mp2t</code>（<a class="src" data-path="src/Http/HttpConst.cpp" data-line="185"></a>），flv 是 <code>video/x-flv</code>（<a class="src" data-path="src/Http/HttpConst.cpp" data-line="192"></a>）。</li>
+  <li><b>Range</b>：支持 <code>bytes=first-last</code>、<code>bytes=first-</code>（到文件末尾）和 <code>bytes=-N</code>（最后 N 字节）三种写法；多段 Range 只取第一段；<code>last</code> 超过文件末尾时截到末尾。起点越界或 <code>first &gt; last</code> 时回 <code>416</code>，并带 <code>Content-Range: bytes */文件大小</code>。这样传给 <code>setRange</code> 的范围一定合法，它里面的 <code>CHECK</code>（<a class="src" data-path="src/Http/HttpBody.cpp" data-line="233"></a>）不会再被请求头触发。
+  <br><small>原来的写法把 <code>bytes=-500</code> 解析成 <code>0-500</code>，把 <code>bytes=0-0</code> 当成整个文件，越界时 <code>CHECK</code> 抛异常导致连接被断开；已在本仓库修正。</small></li>
+  <li><b>共享 mmap</b>：<code>HttpFileBody</code> 默认用 mmap 读文件，并且按文件路径在全局表里共享映射（<a class="src" data-path="src/Http/HttpBody.cpp" data-line="58"></a>、<a class="src" data-path="src/Http/HttpBody.cpp" data-line="86">getSharedMmap</a>）。一百个人同时下载同一个录像文件，只映射一次。代价是：文件在被映射期间如果被改写，读到的内容不可预期。所以 HLS 文件（内容一直在变）不用 mmap（<a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="565"></a> 的 <code>!is_hls &amp;&amp; !is_forbid_cache</code>），其他会变的文件可以用 <code>http.forbidCacheSuffix</code> 排除。</li>
+</ul>
+
+<h2>主流程四：HTTP 客户端与 HLS 拉流</h2>
+
+<figure class="svg-fig">
+  <img src="assets/svg/05-client-hls-pull.svg" alt="上半部分是 HttpClient 一次请求的生命周期：sendRequest、onRecvHeader（重定向）、chunked 拆块、onResponseBody、onResponseCompleted_l；下半部分是 HlsPlayer 循环：拉 m3u8、解析、去重入队、逐个下载切片、TS 解复用、HlsDemuxer 匀速放帧">
+  <figcaption>图 4 · HTTP 客户端与 HLS 拉流：HlsPlayer 本身就是一个 HttpClient，用来拉 m3u8；切片交给 HttpTSPlayer 下载，两个定时循环分别刷新列表和下载切片</figcaption>
+</figure>
+
+<h3>HttpClient：一次请求的生命周期</h3>
+
+<p><code>HttpClient</code> 继承 <code>TcpClient</code> 和 <code>HttpRequestSplitter</code>，复用了服务端的拆包器。用法是：设置方法、头、body、超时，然后 <code>sendRequest(url)</code>，在三个纯虚函数 <code>onResponseHeader</code> / <code>onResponseBody</code> / <code>onResponseCompleted</code> 里收结果。</p>
+
+<ol class="steps">
+  <li><b>发请求</b>（<a class="src" data-path="src/Http/HttpClient.cpp" data-line="30">sendRequest</a>）：只接受 http/https；URL 里的 <code>user:pass@</code> 转成 Basic 认证头；自动带上 <code>HttpCookieStorage</code> 里匹配的 cookie。如果上一个连接还活着、host 没变、而且是持久连接，就复用；否则重新连接。设置了代理时先发 <code>CONNECT</code>。</li>
+  <li><b>收头</b>（<a class="src" data-path="src/Http/HttpClient.cpp" data-line="238">onRecvHeader</a>）：处理重定向、保存 cookie、判断 body 的形式。</li>
+  <li><b>收 body</b>：始终分片回调 <code>onResponseBody</code>，不在内存里攒，即使知道 <code>Content-Length</code>。</li>
+  <li><b>超时</b>（<a class="src" data-path="src/Http/HttpClient.cpp" data-line="364">onManager</a>）：头超时（默认 10 秒）、body 两次数据间隔超时（默认 10 秒）、整体超时（默认 0 即不限；设了它就覆盖前两个）。</li>
+  <li><b>结束</b>（<a class="src" data-path="src/Http/HttpClient.cpp" data-line="399">onResponseCompleted_l</a>）：没有 <code>Content-Length</code> 的 body 只能靠对端断开来判断结束，这种"断开"如果已经收到过 body 会被当作成功。</li>
+</ol>
+
+<div class="code-title"><a class="src" data-path="src/Http/HttpClient.cpp" data-line="244">HttpClient.cpp:244</a> 重定向和 chunked</div>
+<pre><code>    if (_parser.status() == "302" || _parser.status() == "301" || _parser.status() == "303" || _parser.status() == "307") {
+        auto new_url = Parser::mergeUrl(_url, _parser["Location"]);
+        if (new_url.empty()) {
+            throw invalid_argument("未找到Location字段(跳转url)");
+        }
+        bool temporary_redirect = _parser.status() == "302" || _parser.status() == "307";
+<span class="hl">        if (onRedirectUrl(new_url, temporary_redirect)) {</span>
+            HttpClient::sendRequest(new_url);
+            return 0;
+        }
+    }
+
+    checkCookie(_parser.getHeader());
+    onResponseHeader(_parser.status(), _parser.getHeader());
+    _header_recved = true;
+
+<span class="hl">    if (_parser["Transfer-Encoding"] == "chunked") {</span>
+        // 如果Transfer-Encoding字段等于chunked，则认为后续的content是不限制长度的
+        _total_body_size = -1;
+        _chunked_splitter = std::make_shared&lt;HttpChunkedSplitter&gt;([this](const char *data, size_t len) {
+            if (len &gt; 0) {
+                _recved_body_size += len;
+                onResponseBody(data, len);
+            } else {
+                _total_body_size = _recved_body_size;
+                <span class="c">// ... 长度为 0 的 chunk 表示结束：收到过数据算成功，否则算 "no body"</span>
+            }
+        });
+        // 后续为源源不断的body
+        return -1;
+    }</code></pre>
+
+<p><code>HttpChunkedSplitter</code> 本身也是一个 <code>HttpRequestSplitter</code>：把 <code>\r\n</code> 当作"头部"结束符，头部内容就是十六进制的块长度，返回 <code>长度+2</code> 让父类攒齐数据（<a class="src" data-path="src/Http/HttpChunkedSplitter.cpp" data-line="33"></a>）。同一个拆包器换个分隔符就解决了 chunked，这是 zl 里很常见的复用方式。</p>
+
+<p>持久连接有一个兜底：复用的连接如果在还没收到任何响应时被对端 reset，<a class="src" data-path="src/Http/HttpClient.cpp" data-line="222">onError</a> 会打印 <code>http persistent connect reset, try reconnect</code> 并重发一次（需要 <code>setAllowResendRequest(true)</code>）。这是为了应对服务端或中间防火墙的空闲超时比客户端短的情况。</p>
+
+<h3>HttpClient 的几个派生类</h3>
+<table>
+<tr><th>类</th><th>用途</th><th>要点</th></tr>
+<tr><td><code>HttpClientImp</code></td><td>所有具体客户端的父类</td><td><code>TcpClientWithSSL&lt;HttpClient&gt;</code>。<a class="src" data-path="src/Http/HttpClientImp.cpp" data-line="17">onConnect</a> 里根据 URL 是 http 还是 https、是否走代理决定要不要做 TLS，所以 https 重定向到 http 也能工作</td></tr>
+<tr><td><code>HttpRequester</code></td><td>WebHook 发回调、各种一次性请求</td><td><a class="src" data-path="src/Http/HttpRequester.cpp" data-line="53">startRequester</a> 用整体超时（默认 10 秒），结果在 <code>response().content</code> 里一次性给出；可设失败重试</td></tr>
+<tr><td><code>HttpDownloader</code></td><td>下载文件</td><td><a class="src" data-path="src/Http/HttpDownloader.cpp" data-line="23">startDownload</a> 追加模式下用 <code>Range</code> 续传（起点回退 1 字节，避免文件已完整时收到 416）；只接受 200/206</td></tr>
+<tr><td><code>HttpWsClient</code></td><td>WebSocket 客户端的握手和收发</td><td>见下一节</td></tr>
+<tr><td><code>HttpTSPlayer</code></td><td>下载一段响应，body 交给回调</td><td>接受 200/206；Content-Type 不是 <code>video/mp2t</code>、<code>video/mpeg</code>、<code>application/octet-stream</code> 时只打警告（<a class="src" data-path="src/Http/HttpTSPlayer.cpp" data-line="22"></a>）</td></tr>
+</table>
+
+<h3>HLS 拉流：HlsParser + HlsPlayer + HlsDemuxer</h3>
+
+<p>当 <code>addStreamProxy</code> 或 <code>PlayerProxy</code> 的 URL 以 <code>.m3u8</code> 结尾（或 <code>schema=hls</code>）时，<code>PlayerBase::createPlayer</code> 创建 <code>HlsPlayerImp</code>；以 <code>.ts</code> 结尾时创建 <code>TsPlayerImp</code>（<a class="src" data-path="src/Player/PlayerBase.cpp" data-line="72"></a>）。播放器框架、重连、怎么把帧送进 <code>MultiMediaSourceMuxer</code> 属于 <a href="08-player-pusher.html">08</a>，这里只讲协议部分。</p>
+
+<p>整个循环见图 4 的下半部分，各环节的要点：</p>
+
+<ul>
+  <li><b>解析</b>（<a class="src" data-path="src/Http/HlsParser.cpp" data-line="22">HlsParser::parse</a>）：认识 <code>#EXTINF</code>、<code>#EXT-X-STREAM-INF</code>（多码率主列表，子列表按 BANDWIDTH 排序）、<code>#EXT-X-TARGETDURATION</code>、<code>#EXT-X-MEDIA-SEQUENCE</code>、<code>#EXT-X-ENDLIST</code>（有它表示点播）等，相对 URL 用 <code>mergeUrl</code> 补全。代码里<b>没有</b>处理 <code>#EXT-X-MAP</code> 和 <code>#EXT-X-KEY</code>，切片也只用 TS 解复用器（<a class="src" data-path="src/Http/HlsPlayer.cpp" data-line="486"></a>），所以只能拉未加密的 TS 切片 HLS，不能拉 fMP4 切片的 HLS。</li>
+  <li><b>主列表</b>：遇到多码率主列表，直接选码率最高的子列表重新 <code>play</code>（<a class="src" data-path="src/Http/HlsPlayer.cpp" data-line="264"></a>）。</li>
+  <li><b>去重</b>（<a class="src" data-path="src/Http/HlsPlayer.cpp" data-line="206">onParsed</a>）：<code>MEDIA-SEQUENCE</code> 没变就忽略这次列表；变了就把没下载过的切片 URL 加入队列。如果连续 5 倍 targetDuration 拿不到新切片，判定失败。</li>
+  <li><b>刷新间隔</b>（<a class="src" data-path="src/Http/HlsPlayer.cpp" data-line="316">delaySecond</a>）：直播按 RFC 8216，列表有变化后等一个 targetDuration，没变化等一半；点播按总时长的一半，最少 1 秒。</li>
+  <li><b>下载切片</b>（<a class="src" data-path="src/Http/HlsPlayer.cpp" data-line="89">fetchSegment</a>）：一个 <code>HttpTSPlayer</code> 反复使用，每次 <code>clear()</code> 后下载下一个。下载完不立即下下一个，而是按"切片时长 − 0.5 秒 − 已用时间"延时，以免点播文件被一口气下完。</li>
+  <li><b>匀速输出</b>：<code>HlsDemuxer</code> 把解出的帧按 dts 缓存起来，50ms 一次的定时器按真实时间节奏放出（<a class="src" data-path="src/Http/HlsPlayer.cpp" data-line="454">onTick</a>）。缓存超过 30 秒会丢到 15 秒（<a class="src" data-path="src/Http/HlsPlayer.cpp" data-line="398"></a>）。因为切片是一整块下载下来的，不做这一步，下游会在每次下载完时收到一大波帧，然后安静几秒。</li>
+</ul>
+
+<div class="code-title"><a class="src" data-path="src/Http/HlsPlayer.cpp" data-line="150">HlsPlayer.cpp:150</a> 切片下载失败和超时倍数</div>
+<pre><code>    _http_ts_player-&gt;setOnComplete([weak_self, ticker, duration, url](const SockException &amp;err) {
+        auto strong_self = weak_self.lock();
+        if (!strong_self) {
+            return;
+        }
+        if (err) {
+            strong_self-&gt;onSegmentDownloadFailed(err);
+            WarnL &lt;&lt; "Download ts segment " &lt;&lt; url &lt;&lt; " failed:" &lt;&lt; err;
+            if (err.getErrCode() == Err_timeout) {
+<span class="hl">                strong_self-&gt;_timeout_multiple = MIN(strong_self-&gt;_timeout_multiple + 1, MAX_TIMEOUT_MULTIPLE);</span>
+            } else {
+                strong_self-&gt;_timeout_multiple = MAX(strong_self-&gt;_timeout_multiple - 1, MIN_TIMEOUT_MULTIPLE);
+            }
+            strong_self-&gt;_ts_download_failed_count++;
+            if (strong_self-&gt;_ts_download_failed_count &gt; MAX_TS_DOWNLOAD_FAILED_COUNT) {
+                <span class="c">// ... 连续失败超过 10 次，关闭播放器</span>
+            }
+        } else {
+            strong_self-&gt;_ts_download_failed_count = 0;
+        }
+        <span class="c">// ... 计算延时，定时调用 fetchSegment</span>
+    });
+
+    _http_ts_player-&gt;setMethod("GET");
+    // ts切片必须在其时长的2-5倍内下载完毕
+<span class="hl">    _http_ts_player-&gt;setCompleteTimeout(_timeout_multiple * duration * 1000);</span>
+    _http_ts_player-&gt;sendRequest(url);</code></pre>
+
+<div class="callout tip"><div class="title">超时倍数在 2～5 之间自适应</div>
+<p>注释说切片要在时长的 2～5 倍内下载完，常量 <code>MIN_TIMEOUT_MULTIPLE 2</code>、<code>MAX_TIMEOUT_MULTIPLE 5</code>（<a class="src" data-path="src/Http/HlsPlayer.h" data-line="19"></a>）。
+初始是 2 倍；下载超时一次就 +1，最多到 5；其他错误就 -1，最少回到 2。连续失败超过 10 次关闭播放器。
+<br><small>原来的代码在超时分支写成了 <code>MAX(x + 1, 5)</code>：第一次超时就跳到 5，之后每次 +1，没有上限。已在本仓库改为 <code>MIN</code>。</small></p></div>
+
+<p>另外，下载失败时 <code>HlsPlayerImp</code> 只清空解复用器的输入缓存（<a class="src" data-path="src/Http/HlsPlayer.cpp" data-line="497"></a>），防止半个切片的 TS 包和下一个切片拼在一起解出花屏。</p>
+
+<h3>HTTP-TS 拉流：TsPlayer</h3>
+
+<p>HTTP-TS 直播就是一个永不结束的 HTTP 响应。<a class="src" data-path="src/Http/TsPlayer.cpp" data-line="20">TsPlayer::play</a> 把头超时设为播放器参数 <code>kTimeoutMS</code>、body 超时设为 <code>kMediaTimeoutMS</code>，收到第一块 body 就算播放成功。
+<code>TsPlayerImp</code> 把 body 送进 TS 解复用器，再交给同一个 <code>HlsDemuxer</code> 做匀速输出。
+它还额外检查"有数据但解不出帧"的情况：<a class="src" data-path="src/Http/TsplayerImp.cpp" data-line="33">onManager</a> 发现解出的帧数在 body 超时时间内没有增长，就以 <code>http-ts media frame timeout</code> 断开。</p>
+
+<h2>关键实现细节</h2>
+
+<h3>HEAD 为什么永远返回 200</h3>
+<p>zl 的很多资源是"按需生成"的：HLS 在 <code>hls_demand=1</code> 时有人播放才切片，流不在线时还能通过"流未找到"事件触发拉流。
+如果 HEAD 按 GET 的流程判断资源是否存在，会在资源"还没生成"时返回 404，客户端就不会再发 GET，按需逻辑永远触发不了。
+所以 <a class="src" data-path="src/Http/HttpSession.cpp" data-line="58">onHttpRequest_HEAD</a> 直接回 200，注释也承认这对按需直播场景"并不适用"。
+排查问题时不要用 <code>curl -I</code> 判断一个流在不在，它永远是 200。</p>
+
+<h3>maxReqSize 不是请求体上限</h3>
+<p>这是一个容易误解的配置。代码里它只决定两件事：<code>HttpRequestSplitter</code> 最多缓存多少字节（超过抛异常断开），以及 body 是整包回调还是分片回调。
+真正的"上传上限"是 <code>maxUploadSize</code>，而且只在有监听者通过 <code>kBroadcastBeforeHttpRequest</code> 提供了自定义 <code>HttpBody</code> 时才生效。
+<code>HttpSession.cpp</code> 里有一段长注释专门解释这一点（<a class="src" data-path="src/Http/HttpSession.cpp" data-line="150"></a>）：如果把 maxReqSize 当成上传上限，不带 <code>Content-Length</code> 的正常流式上传会在 40KB 左右被错误拒绝。</p>
+
+<h3>HttpBody：一个接口同时服务下载和上传</h3>
+<p><code>HttpBody</code>（<a class="src" data-path="src/Http/HttpBody.h" data-line="33"></a>）原本只有读接口，后来加了 <code>writeData</code> 给上传用。几个子类：</p>
+<table>
+<tr><th>类</th><th>读 / 写</th><th>说明</th></tr>
+<tr><td><a class="src" data-path="src/Http/HttpBody.h" data-line="120">HttpStringBody</a></td><td>读</td><td>持有一个 <code>std::string</code>，API 的 JSON 回复、内存里的 m3u8 都用它</td></tr>
+<tr><td><a class="src" data-path="src/Http/HttpBody.h" data-line="139">HttpBufferBody</a></td><td>读</td><td>持有一个 <code>Buffer</code>，避免再拷贝一次</td></tr>
+<tr><td><a class="src" data-path="src/Http/HttpBody.h" data-line="165">HttpFileBody</a></td><td>读</td><td>文件。优先共享 mmap，失败或不允许时用 <code>fread</code>；支持 <code>setRange</code>；路径是目录时 <code>remainSize()</code> 返回 -1（<a class="src" data-path="src/Http/HttpBody.cpp" data-line="196"></a>）</td></tr>
+<tr><td><a class="src" data-path="src/Http/HttpBody.h" data-line="209">HttpFileStorage</a></td><td>写</td><td>上传落盘。析构时如果写入字节数和声明的长度不一致，删除这个不完整的文件（<a class="src" data-path="src/Http/HttpBody.cpp" data-line="415"></a>）</td></tr>
+<tr><td><a class="src" data-path="src/Http/HttpBody.h" data-line="244">HttpMultiFormBody</a></td><td>读</td><td>客户端用：把参数和一个文件拼成 <code>multipart/form-data</code></td></tr>
+</table>
+
+<div class="code-title"><a class="src" data-path="src/Http/HttpBody.h" data-line="46">HttpBody.h:46</a> 读接口（节选）</div>
+<pre><code>    /**
+     * 剩余数据大小，如果返回-1, 那么就不设置content-length
+     */
+<span class="hl">    virtual int64_t remainSize() { return 0;};</span>
+    <span class="c">// ...</span>
+    virtual void readDataAsync(size_t size,const std::function&lt;void(const toolkit::Buffer::Ptr &amp;buf)&gt; &amp;cb){
+        // 由于unix和linux是通过mmap的方式读取文件，所以把读文件操作放在后台线程并不能提高性能
+        // 反而会由于频繁的线程切换导致性能降低以及延时增加，所以我们默认同步获取文件内容
+        // (其实并没有读，拷贝文件数据时在内核态完成文件读)
+<span class="hl">        cb(readData(size));</span>
+    }</code></pre>
+
+<p><code>remainSize()</code> 返回 -1 的含义是"长度未知"，<code>sendResponse</code> 看到它就不写 <code>Content-Length</code> 并在发完后关闭连接（前面 <code>bClose = true</code> 那段）。</p>
+
+<h3>HttpCookieManager：带附件的服务端 cookie</h3>
+<p><code>HttpCookieManager</code>（<a class="src" data-path="src/Http/HttpCookieManager.h" data-line="207"></a>）是一个单例，按"cookie 名 → cookie 值 → <code>HttpServerCookie</code>"两级 map 保存。几个设计点：</p>
+<ul>
+  <li><b>值</b>：<a class="src" data-path="src/Http/HttpCookieManager.cpp" data-line="316">RandStrGenerator::obtain_l</a> 用 12 字节随机数加一个自增计数做 MD5，保证不重复。</li>
+  <li><b>附件</b>：<code>addCookie</code> 可以带一个 <code>toolkit::Any</code>。静态文件鉴权挂的是 <code>HttpCookieAttachment</code>（授权目录、错误信息、HLS 数据），API 登录挂的是别的东西。cookie 析构时附件一起析构——HLS 人数统计正是靠这个"析构即离开"实现的。</li>
+  <li><b>uid 与挤占</b>：同一个 uid 默认只允许 1 个 cookie（<code>max_client=1</code>），新加的会挤掉最老的，原本用于"单账号单处登录"。</li>
+  <li><b>过期</b>：每 10 秒一次的定时器清理（<a class="src" data-path="src/Http/HttpCookieManager.cpp" data-line="98">onManager</a>），日志里的 <code>cookie过期</code> 就来自这里。</li>
+</ul>
+<p>客户端那一侧是 <code>HttpCookieStorage</code>（<a class="src" data-path="src/Http/HttpCookie.cpp" data-line="86"></a>）：<code>HttpClient</code> 收到 <code>Set-Cookie</code> 时存进去，发请求时按域名和路径取出来。两者没有关系，只是名字相近。</p>
+
+<h3>WebSocket：拆帧器与两个模板</h3>
+
+<p><a class="src" data-path="src/Http/WebSocketSplitter.cpp" data-line="58">WebSocketSplitter::decode</a> 按 RFC 6455 解析帧头：FIN、opcode、掩码位、7/16/64 位长度、4 字节掩码，然后按 <code>onWebSocketDecodeHeader</code> → <code>onWebSocketDecodePayload</code>（可能多次）→ <code>onWebSocketDecodeComplete</code> 回调。
+一次输入里有多帧、或者一帧被拆在两次输入里，都用 <code>_remain_data</code> 加 <code>goto</code> 处理。
+<a class="src" data-path="src/Http/WebSocketSplitter.cpp" data-line="157">encode</a> 分两次回调输出：先帧头，再 payload；需要掩码（客户端发的帧）时对 payload 做异或。</p>
+
+<p><b>服务端模板</b> <code>WebSocketSessionBase&lt;Creator, HttpSessionType, DataType&gt;</code>（<a class="src" data-path="src/Http/WebSocketSession.h" data-line="99"></a>）继承自 <code>HttpSession</code>（或 <code>HttpsSession</code>），重写 <code>onWebSocketConnect</code>，在握手成功时创建你的业务 <code>Session</code>：</p>
+
+<div class="code-title"><a class="src" data-path="src/Http/WebSocketSession.h" data-line="155">WebSocketSession.h:155</a> onWebSocketConnect：创建业务会话并拦截它的 send</div>
+<pre><code>    bool onWebSocketConnect(const mediakit::Parser &amp;header) override{
+        // 创建websocket session类
+        auto data_type = DataType;
+<span class="hl">        _session = _creator(header, *this, HttpSessionType::getSock(), data_type);</span>
+        if (!_session) {
+            // 此url不允许创建websocket连接
+            return false;
+        }
+        auto strongServer = _weak_server.lock();
+        if (strongServer) {
+            _session-&gt;attachServer(*strongServer);
+        }
+
+        // 此处截取数据并进行websocket协议打包
+        std::weak_ptr&lt;WebSocketSessionBase&gt; weakSelf = std::static_pointer_cast&lt;WebSocketSessionBase&gt;(HttpSessionType::shared_from_this());
+<span class="hl">        std::dynamic_pointer_cast&lt;SendInterceptor&gt;(_session)-&gt;setOnBeforeSendCB([weakSelf, data_type](const toolkit::Buffer::Ptr &amp;buf) {</span>
+            auto strongSelf = weakSelf.lock();
+            if (strongSelf) {
+                mediakit::WebSocketHeader header;
+                header._fin = true;
+                header._reserved = 0;
+                header._opcode = data_type;
+                header._mask_flag = false;
+                strongSelf-&gt;HttpSessionType::encode(header, buf);
+            }
+            return buf-&gt;size();
+        });
+
+        // 允许websocket客户端
+        return true;
+    }</code></pre>
+
+<p>这就是"借壳"的含义：业务 <code>Session</code> 和它的 socket 共用同一个底层连接，但它的 <code>send()</code> 被 <code>SessionTypeImp</code>（<a class="src" data-path="src/Http/WebSocketSession.h" data-line="40"></a>）拦截，交给外层编码成 WebSocket 帧再发；收到的完整帧以 <code>WebSocketBuffer</code> 的形式送进业务 <code>Session::onRecv</code>。
+业务代码完全不知道自己跑在 WebSocket 上。外层还负责保活：10 秒没收到数据发 PING，30 秒没收到数据断开（<a class="src" data-path="src/Http/WebSocketSession.h" data-line="114"></a>）；分片消息会攒起来，超过 <code>MAX_WS_PACKET</code>（4MB）就强制输出（<a class="src" data-path="src/Http/WebSocketSession.h" data-line="221"></a>）。
+zl 里用到它的地方有 WebRTC 信令（<a class="src" data-path="webrtc/WebRtcSignalingSession.h" data-line="77"></a>，见 <a href="09-webrtc.html">09</a>）和 C API 的 WebSocket 服务（<a class="src" data-path="api/source/mk_tcp.cpp" data-line="247"></a>，见 <a href="11-c-api.html">11</a>）。</p>
+
+<p><b>客户端模板</b> <code>WebSocketClient&lt;ClientType, DataType, useWSS&gt;</code>（<a class="src" data-path="src/Http/WebSocketClient.h" data-line="483"></a>）是对称的设计：重写 <code>startConnect</code>，内部用一个 <code>HttpWsClient</code> 发升级请求（<a class="src" data-path="src/Http/WebSocketClient.h" data-line="104">startWsClient</a>），在 <a class="src" data-path="src/Http/WebSocketClient.h" data-line="147">onResponseHeader</a> 里检查 101 和 <code>Sec-WebSocket-Accept</code>；握手成功后把业务 <code>TcpClient</code> 的 send 拦截下来编码成帧（客户端帧要加掩码），再回调业务的 <code>onConnect</code>（<a class="src" data-path="src/Http/WebSocketClient.h" data-line="400"></a>）。</p>
+
+<h3>内置的匿名统计上报</h3>
+<div class="callout"><div class="title">HttpRequester.cpp 末尾的上报代码</div>
+<p>在没有定义 <code>DISABLE_REPORT</code> 时（<a class="src" data-path="src/Http/HttpRequester.cpp" data-line="72"></a>），zl 启动 5 分钟后向 <code>http://report.zlmediakit.com:8888/index/api/report</code> POST 一次运行信息，之后每小时一次（<a class="src" data-path="src/Http/HttpRequester.cpp" data-line="276"></a>）。内容包括操作系统、架构、编译器、编译开关和 <code>protocol.*</code> 配置。
+CMake 选项 <code>DISABLE_REPORT</code> 默认 OFF（<a class="src" data-path="CMakeLists.txt" data-line="63"></a>）。板子不联网时这些请求只会失败，不影响功能；不希望上报可以加 <code>-DDISABLE_REPORT=ON</code> 重新编译。</p></div>
+
+<h2>与其他篇的关系</h2>
+<table>
+<tr><th>篇</th><th>关系</th></tr>
+<tr><td><a href="01-mediasource.html">01 流的骨架</a></td><td><code>checkLiveStream</code> 和 HLS 找源都调用 <code>MediaSource::findAsync</code>；<code>MediaInfo::parse</code> 决定 URL 怎么拆成 app/stream</td></tr>
+<tr><td><a href="03-rtsp.html">03 RTSP</a></td><td>你用 gst 推的 RTSP 流，经过 <code>MultiMediaSourceMuxer</code> 后才有本篇用到的 rtmp / ts / fmp4 / hls 源</td></tr>
+<tr><td><a href="04-rtmp-flv.html">04 RTMP 与 FLV</a></td><td>HTTP-FLV 复用 <code>RtmpMediaSource</code> 和 <code>FlvMuxer</code>；<code>HttpSession</code> 只负责 HTTP 头和 WebSocket 包装</td></tr>
+<tr><td><a href="06-record.html">06 录制</a></td><td>m3u8 / ts 切片 / DASH 怎么生成、<code>HlsMediaSource</code> 何时注册、<code>TSMediaSource</code> 和 <code>FMP4MediaSource</code> 的数据从哪来；MP4 点播文件通过本篇的静态文件或直播后缀访问</td></tr>
+<tr><td><a href="07-rtp-gb28181.html">07 RTP / GB28181</a></td><td>没有直接依赖；PS/TS 解复用用的 <code>DecoderImp</code> 与 HLS 拉流相同</td></tr>
+<tr><td><a href="08-player-pusher.html">08 拉流与代理</a></td><td><code>HlsPlayerImp</code>、<code>TsPlayerImp</code> 被 <code>PlayerBase</code> 按 URL 选中，再由 <code>PlayerProxy</code> 接进 zl</td></tr>
+<tr><td><a href="09-webrtc.html">09 WebRTC</a></td><td>WHIP/WHEP 走 POST / DELETE 到 API；信令服务基于 <code>WebSocketSession</code></td></tr>
+<tr><td><a href="10-srt.html">10 SRT</a></td><td>没有直接依赖</td></tr>
+<tr><td><a href="11-c-api.html">11 C API</a></td><td><code>mk_http_*</code> 事件就是本篇的几个广播；<code>mk_tcp</code> 的 WebSocket 服务和客户端用本篇的两个模板</td></tr>
+<tr><td><a href="12-mediaserver.html">12 主程序</a></td><td><code>WebApi.cpp</code> 消费 <code>kBroadcastHttpRequest</code>，<code>WebHook.cpp</code> 消费播放和文件访问鉴权事件，并用 <code>HttpRequester</code> 发回调</td></tr>
+</table>
+
+<h2>配置项</h2>
+<p>默认值以 <code>conf/config.ini</code> 为准；代码里的默认值（<code>src/Common/config.cpp</code>）不同时单独注明。</p>
+<table>
+<tr><th>键</th><th>默认</th><th>作用</th><th>在哪里读</th></tr>
+<tr><td><code>http.port</code></td><td>80（你的板子改成 8080）</td><td>HTTP 端口</td><td><a class="src" data-path="server/main.cpp" data-line="340"></a></td></tr>
+<tr><td><code>http.sslport</code></td><td>443</td><td>HTTPS 端口</td><td><a class="src" data-path="server/main.cpp" data-line="341"></a></td></tr>
+<tr><td><code>http.keepAliveSecond</code></td><td>30（代码默认 15，<a class="src" data-path="src/Common/config.cpp" data-line="210"></a>）</td><td>连接空闲超时；也写进 <code>Keep-Alive</code> 头，并作为 socket 发送超时</td><td><a class="src" data-path="src/Http/HttpSession.cpp" data-line="283"></a>、<a class="src" data-path="src/Http/HttpSession.cpp" data-line="784"></a></td></tr>
+<tr><td><code>http.maxReqSize</code></td><td>40960</td><td>请求头 + 整包 body 的最大缓存；超过则 body 改为分片回调（默认实现断开）</td><td><a class="src" data-path="src/Http/HttpSession.cpp" data-line="292"></a></td></tr>
+<tr><td><code>http.maxUploadSize</code></td><td>1073741824</td><td>自定义 HttpBody 上传的上限，超过回 413</td><td><a class="src" data-path="src/Http/HttpSession.cpp" data-line="156"></a></td></tr>
+<tr><td><code>http.sendBufSize</code></td><td>65536</td><td>发送文件时每次读取的字节数；body 大于它时调用 <code>setSocketFlags</code></td><td><a class="src" data-path="src/Http/HttpSession.cpp" data-line="711"></a>、<a class="src" data-path="src/Http/HttpSession.cpp" data-line="890"></a></td></tr>
+<tr><td><code>http.charSet</code></td><td>utf-8</td><td>追加到 <code>Content-Type</code> 的字符集</td><td><a class="src" data-path="src/Http/HttpSession.cpp" data-line="783"></a></td></tr>
+<tr><td><code>http.rootPath</code></td><td>./www</td><td>静态文件根目录（相对可执行文件目录）</td><td><a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="646"></a></td></tr>
+<tr><td><code>http.virtualPath</code></td><td>空</td><td>app 名 → 目录映射，<code>app_a,/path/a;app_b,/path/b</code></td><td><a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="647"></a></td></tr>
+<tr><td><code>http.dirMenu</code></td><td>1</td><td>是否生成目录列表</td><td><a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="197"></a></td></tr>
+<tr><td><code>http.forbidCacheSuffix</code></td><td>空</td><td>这些后缀的文件不用共享 mmap</td><td><a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="555"></a></td></tr>
+<tr><td><code>http.forwarded_ip_header</code></td><td>空</td><td>反向代理后取真实 IP 的请求头名；该头可被伪造，勿外泄</td><td><a class="src" data-path="src/Http/HttpSession.cpp" data-line="944"></a></td></tr>
+<tr><td><code>http.allow_origins</code></td><td>*</td><td>CORS 白名单，逗号分隔，<code>*</code> 全部允许，空表示全部拒绝</td><td><a class="src" data-path="src/Http/HttpSession.cpp" data-line="33"></a></td></tr>
+<tr><td><code>http.allow_ip_range</code></td><td>回环 + 三个私网段</td><td>hook 关闭时静态文件访问的 IP 白名单；也用于 API secret 校验</td><td><a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="127"></a></td></tr>
+<tr><td><code>http.notFound</code></td><td>config.ini 中被注释，用代码默认 HTML（<a class="src" data-path="src/Common/config.cpp" data-line="216"></a>）</td><td>404 页面内容</td><td><a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="464"></a></td></tr>
+<tr><td><code>general.flowThreshold</code></td><td>1024（KB）</td><td>播放器断开时流量达到此值才广播流量事件</td><td><a class="src" data-path="src/Http/HttpSession.cpp" data-line="273"></a></td></tr>
+<tr><td><code>general.mergeWriteMS</code></td><td>0</td><td>大于 0 时直播/大文件关闭 TCP_NODELAY 并加 MSG_MORE</td><td><a class="src" data-path="src/Http/HttpSession.cpp" data-line="961"></a></td></tr>
+<tr><td><code>general.enableVhost</code></td><td>0</td><td>开启后文件路径多一级 vhost 目录</td><td><a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="645"></a></td></tr>
+<tr><td><code>hook.on_play</code></td><td>空</td><td>HTTP-FLV/TS/fMP4 播放和 HLS m3u8 的鉴权</td><td><a class="src" data-path="server/WebHook.cpp" data-line="413"></a></td></tr>
+<tr><td><code>hook.on_http_access</code></td><td>空</td><td>非 HLS 静态文件的鉴权</td><td><a class="src" data-path="server/WebHook.cpp" data-line="790"></a></td></tr>
+</table>
+
+<h2>动手验证</h2>
+<p>以下命令在 Mac 上执行，板子地址 <code>192.168.1.63:8080</code>，假设 gst 正在向 <code>rtsp://127.0.0.1:554/live/test</code> 推流。secret 在板子上用 <code>grep -m1 ^secret= /userdata/zlm/config.ini</code> 查。</p>
+
+<h3>看直播响应头</h3>
+<pre><code><span class="c"># HTTP-FLV：GET 后只看头，2 秒后断开</span>
+curl -s -D - -o /dev/null --max-time 2 http://192.168.1.63:8080/live/test.live.flv
+<span class="c"># 预期：HTTP/1.1 200 OK、Content-Type: video/x-flv; charset=utf-8、Cache-Control: no-store、
+#       Connection: keep-alive，没有 Content-Length</span>
+
+<span class="c"># HTTP-TS / HTTP-fMP4 同理</span>
+curl -s -D - -o /dev/null --max-time 2 http://192.168.1.63:8080/live/test.live.ts
+curl -s -D - -o /dev/null --max-time 2 http://192.168.1.63:8080/live/test.live.mp4
+
+<span class="c"># 不存在的流：等 maxStreamWaitMS（默认 15 秒）后回 404</span>
+curl -s -D - -o /dev/null http://192.168.1.63:8080/live/nosuch.live.flv
+
+<span class="c"># 对照：HEAD 无论流在不在都是 200</span>
+curl -I http://192.168.1.63:8080/live/nosuch.live.flv</code></pre>
+
+<h3>WebSocket 升级</h3>
+<pre><code><span class="c"># 用 RFC 6455 的示例 Key，预期 101，Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=</span>
+curl -s -D - -o /dev/null --max-time 2 \
+  -H "Connection: Upgrade" -H "Upgrade: websocket" \
+  -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" \
+  http://192.168.1.63:8080/live/test.live.flv</code></pre>
+<p>对不存在的流做同样的请求，也会先拿到 101，随后服务端发一个 CLOSE 帧并断开——这就是 #4553 的"先回头"策略。</p>
+
+<h3>HLS 与 cookie</h3>
+<pre><code><span class="c"># 第一次请求：预期有 Set-Cookie: ZLM_HTTP_COOKIE=...;expires=...;path=/live/test/</span>
+curl -s -D - -c /tmp/zl_cookie.txt http://192.168.1.63:8080/live/test/hls.m3u8
+
+<span class="c"># 带 cookie 再请求一次：不再有新的 Set-Cookie（cookie 被续期）</span>
+curl -s -D - -b /tmp/zl_cookie.txt http://192.168.1.63:8080/live/test/hls.m3u8
+
+<span class="c"># 观察 HLS 观看人数（readerCount），60~70 秒后应回落</span>
+curl -s "http://192.168.1.63:8080/index/api/getMediaList?secret=你的secret&amp;schema=hls"</code></pre>
+
+<h3>静态文件、目录、Range、CORS、405</h3>
+<pre><code><span class="c"># 目录列表（dirMenu=1）：能看到按日期分的 HLS 切片目录</span>
+curl -s http://192.168.1.63:8080/live/test/
+
+<span class="c"># Range：把 URL 换成目录列表里任意一个 .ts 文件，预期 206 + Content-Range: bytes 0-99/文件大小</span>
+curl -s -D - -o /dev/null -H "Range: bytes=0-99" http://192.168.1.63:8080/live/test/某日期/某小时/某切片.ts
+
+<span class="c"># CORS 预检</span>
+curl -s -D - -o /dev/null -X OPTIONS -H "Origin: http://example.com" \
+  -H "Access-Control-Request-Headers: content-type" http://192.168.1.63:8080/index/api/getServerConfig
+
+<span class="c"># 不支持的方法：405</span>
+curl -s -D - -o /dev/null -X PATCH http://192.168.1.63:8080/</code></pre>
+
+<h3>ffplay 播放</h3>
+<pre><code>ffplay http://192.168.1.63:8080/live/test.live.flv
+ffplay http://192.168.1.63:8080/live/test.live.ts
+ffplay http://192.168.1.63:8080/live/test.live.mp4
+ffplay http://192.168.1.63:8080/live/test/hls.m3u8</code></pre>
+
+<h3>HLS 拉流代理（测 HlsPlayer）</h3>
+<pre><code><span class="c"># 让 zl 自己拉自己的 HLS，生成一路新流 proxy/hls1</span>
+curl -s "http://192.168.1.63:8080/index/api/addStreamProxy?secret=你的secret&amp;vhost=__defaultVhost__&amp;app=proxy&amp;stream=hls1&amp;url=http://127.0.0.1:8080/live/test/hls.m3u8"
+ffplay http://192.168.1.63:8080/proxy/hls1.live.flv</code></pre>
+
+<h3>日志关键字</h3>
+<p>日志在板子的 <code>/userdata/zlm/log/</code>。</p>
+<table>
+<tr><th>关键字</th><th>含义</th><th>出处</th></tr>
+<tr><td><code>FLV/TS/FMP4播放器(</code></td><td>HTTP/WS 直播播放器断开</td><td><a class="src" data-path="src/Http/HttpSession.cpp" data-line="271"></a></td></tr>
+<tr><td><code>HLS播放器(</code></td><td>HLS 观众 cookie 过期离开</td><td><a class="src" data-path="src/Record/HlsMediaSource.cpp" data-line="86"></a></td></tr>
+<tr><td><code>access m3u8/mpd file without cookie</code></td><td>m3u8 请求没有走到 cookie 分支（例如鉴权结果不缓存），直接读了磁盘文件</td><td><a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="580"></a></td></tr>
+<tr><td><code>Http body size is too huge</code></td><td>POST body 超过 maxReqSize</td><td><a class="src" data-path="src/Http/HttpSession.cpp" data-line="211"></a></td></tr>
+<tr><td><code>session timeout</code></td><td>keep-alive 空闲超时</td><td><a class="src" data-path="src/Http/HttpSession.cpp" data-line="303"></a></td></tr>
+<tr><td><code>Http method not supported</code></td><td>405</td><td><a class="src" data-path="src/Http/HttpSession.cpp" data-line="113"></a></td></tr>
+<tr><td><code>http persistent connect reset, try reconnect</code></td><td>客户端复用的连接被对端 reset，自动重发</td><td><a class="src" data-path="src/Http/HttpClient.cpp" data-line="230"></a></td></tr>
+<tr><td><code>Download ts segment</code></td><td>HLS 拉流切片下载失败</td><td><a class="src" data-path="src/Http/HlsPlayer.cpp" data-line="157"></a></td></tr>
+<tr><td><code>May not a hls video</code></td><td>拉 HLS 时 m3u8 的 Content-Type 不对</td><td><a class="src" data-path="src/Http/HlsPlayer.cpp" data-line="284"></a></td></tr>
+<tr><td><code>cookie过期</code></td><td>Debug 级别，cookie 被清理</td><td><a class="src" data-path="src/Http/HttpCookieManager.cpp" data-line="109"></a></td></tr>
+</table>
+
+<h2>读源码建议顺序</h2>
+<ol class="steps">
+  <li><a class="src" data-path="src/Http/HttpRequestSplitter.cpp" data-line="23">HttpRequestSplitter::input</a>：先弄懂 <code>onRecvHeader</code> 返回值的三种语义，后面服务端、客户端、chunked 都建立在它上面。</li>
+  <li><a class="src" data-path="src/Http/HttpSession.cpp" data-line="91">HttpSession::onRecvHeader</a> 和 <a class="src" data-path="src/Http/HttpSession.cpp" data-line="617">onHttpRequest_GET</a>：建立"请求去哪了"的地图。</li>
+  <li><a class="src" data-path="src/Http/HttpSession.cpp" data-line="370">checkLiveStream</a> 和 <a class="src" data-path="src/Http/HttpSession.cpp" data-line="307">checkWebSocket</a>：结合 <a href="04-rtmp-flv.html">04</a> 的 <code>FlvMuxer</code> 看直播怎么发出去。</li>
+  <li><a class="src" data-path="src/Http/HttpSession.cpp" data-line="760">sendResponse</a> 和 <a class="src" data-path="src/Http/HttpSession.cpp" data-line="698">AsyncSender</a>：看 keep-alive 和大文件发送。</li>
+  <li><a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="702">HttpFileManager::onAccessPath</a> → <a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="499">accessFile</a> → <a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="344">canAccessPath</a>，再配合 <a class="src" data-path="src/Record/HlsMediaSource.cpp" data-line="53">HlsCookieData</a> 看 HLS 人数统计。</li>
+  <li><a class="src" data-path="src/Http/WebSocketSession.h" data-line="99">WebSocketSessionBase</a>：理解"借壳"模板后，再去看 WebRTC 信令就很快。</li>
+  <li><a class="src" data-path="src/Http/HttpClient.cpp" data-line="30">HttpClient::sendRequest</a> → <a class="src" data-path="src/Http/HttpClient.cpp" data-line="238">onRecvHeader</a> → <a class="src" data-path="src/Http/HttpClient.cpp" data-line="364">onManager</a>。</li>
+  <li><a class="src" data-path="src/Http/HlsPlayer.cpp" data-line="206">HlsPlayer::onParsed</a> → <a class="src" data-path="src/Http/HlsPlayer.cpp" data-line="89">fetchSegment</a> → <a class="src" data-path="src/Http/HlsPlayer.cpp" data-line="454">HlsDemuxer::onTick</a>，最后接 <a href="08-player-pusher.html">08</a> 看它怎么被 <code>PlayerProxy</code> 用起来。</li>
+</ol>
+
+</main>
+</body>
+</html>

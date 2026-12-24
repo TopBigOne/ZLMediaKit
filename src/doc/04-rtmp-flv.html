@@ -1,0 +1,955 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RTMP 与 FLV · zl 源码导读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+
+<h1>RTMP 与 FLV</h1>
+<div class="page-meta">对应代码：<code>master@d6ee9d41</code> · 涉及目录：<code>src/Rtmp/</code>（另引用 <code>ext-codec/*Rtmp.cpp</code>、<code>src/Http/HttpSession.cpp</code>）</div>
+
+<p class="lead">
+RTMP 是 Flash 时代留下来的推流协议，至今仍是 OBS、ffmpeg 和各类直播 App 推流的默认选项；FLV 是它的"文件形态"，一个 FLV tag 基本就是一条 RTMP 音视频消息加一个 11 字节的头。
+<code>src/Rtmp/</code> 实现了 zl 的 RTMP 服务端（推流、播放）、RTMP 客户端（拉流、转推）和 FLV 的封装与解析。
+HTTP-FLV / WS-FLV 播放并没有单独的打包器：<code>HttpSession</code> 直接把 <code>RtmpMediaSource</code> 环形缓冲里的 RTMP 包加上 FLV tag 头发出去。所以把 RTMP 这一层读懂，HTTP-FLV 也就懂了大半。
+</p>
+
+<h2>这一块负责什么</h2>
+
+<p>按"谁用它"分，src/Rtmp 里的代码有四种角色：</p>
+<table>
+<tr><th>角色</th><th>入口类</th><th>做什么</th></tr>
+<tr><td>RTMP 服务端</td><td><code>RtmpSession</code></td><td>监听 <code>rtmp.port</code>（默认 1935），处理握手、chunk、命令；推流时创建 <code>RtmpMediaSourceImp</code>，播放时在 <code>RtmpMediaSource</code> 的环形缓冲上挂读取器</td></tr>
+<tr><td>RTMP 输出</td><td><code>RtmpMediaSourceMuxer</code></td><td>任意协议推进来的流解成 <code>Frame</code> 后，由它打成 RTMP 包，供 RTMP / HTTP-FLV 播放器读取（<code>[protocol] enable_rtmp</code>）</td></tr>
+<tr><td>FLV 输出</td><td><code>FlvMuxer</code>（被 <code>HttpSession</code>、<code>FlvRecorder</code> 继承）</td><td>把 RTMP 包加上 FLV 头和 tag 头，写到 HTTP / WebSocket 连接或文件</td></tr>
+<tr><td>客户端</td><td><code>RtmpPlayerImp</code>、<code>FlvPlayerImp</code>、<code>RtmpPusherImp</code></td><td>拉 <code>rtmp://</code> 或 <code>http://…flv</code> 的流，或把本地流转推到别的 RTMP 服务器。播放器 / 推流器的整体框架见 <a href="08-player-pusher.html">08</a></td></tr>
+</table>
+
+<p>在整体架构里，RTMP 既是一种输入，也是一种输出。图 1 里的路径 A 对应"RTMP 推进来"，路径 B 对应"别的协议推进来、用 RTMP / FLV 拉出去"，两条路径最后都汇到同一个 <code>RtmpMediaSource</code> 的环形缓冲：</p>
+
+<figure class="svg-fig"><img src="assets/svg/04-rtmp-arch.svg" alt="RTMP 推流经 RtmpSession 进入 RtmpMediaSourceImp，解复用后交给 MultiMediaSourceMuxer；RtmpMediaSourceImp 或 RtmpMediaSourceMuxer 写入 RtmpMediaSource 环形缓冲，再分发给 RTMP 播放、HTTP-FLV、FLV 录制、转推"><figcaption>图 1 · RTMP / FLV 数据通路：上面是 RTMP 推流解复用，中间是 RTMP 环形缓冲，下面是各种读者</figcaption></figure>
+
+<p>路径 A 里，<code>[rtmp] directProxy=1</code>（默认）时推流端的原始 RTMP 包还会直接写进 <code>RtmpMediaSourceImp</code> 自己的环形缓冲，RTMP / FLV 播放器读到的就是推流端的原包，不经过"解复用再打包"。这一点在 <a href="#rtmpmediasourceimp-与-directproxy">RtmpMediaSourceImp 与 directProxy</a> 一节细讲。</p>
+
+<p>相关配置：<code>[rtmp]</code> 段全部（端口、超时、directProxy、enhanced）；<code>[protocol]</code> 段的 <code>enable_rtmp</code>、<code>rtmp_demand</code>、<code>continue_push_ms</code>；<code>[general]</code> 段的 <code>mergeWriteMS</code>、<code>flowThreshold</code>、<code>maxStreamWaitMS</code>；<code>[hook]</code> 段的 <code>on_publish</code>、<code>on_play</code>。完整列表见文末<a href="#相关配置项">相关配置项</a>。</p>
+
+<h2>文件地图</h2>
+<table>
+<tr><th>文件</th><th>主要类 / 函数</th><th>职责</th></tr>
+<tr><td><code>Rtmp.h / .cpp</code></td><td><code>RtmpHeader</code>、<code>RtmpPacket</code>、<code>FLVHeader</code>、<code>RtmpTagHeader</code>、<code>RtmpVideoCodec</code> 等枚举、<code>parseVideoRtmpPacket</code></td><td>协议常量（消息类型、chunk id）、包结构、关键帧 / 配置帧判断、Enhanced RTMP 头解析、metadata 生成</td></tr>
+<tr><td><code>RtmpProtocol.h / .cpp</code></td><td><code>RtmpProtocol</code></td><td>协议核心：握手（简单 / 复杂）、chunk 组包与拆包、协议控制消息、发送辅助函数。服务端和客户端共用</td></tr>
+<tr><td><code>amf.h / .cpp</code></td><td><code>AMFValue</code>、<code>AMFEncoder</code>、<code>AMFDecoder</code></td><td>AMF0（部分 AMF3）序列化，命令和 metadata 都用它</td></tr>
+<tr><td><code>utils.h / .cpp</code></td><td><code>load_be24</code>、<code>set_le32</code> 等</td><td>大小端读写小工具</td></tr>
+<tr><td><code>RtmpSession.h / .cpp</code></td><td><code>RtmpSession</code>、<code>RtmpSessionWithSSL</code></td><td>服务端会话：命令分发、推流 / 播放流程、鉴权广播、超时管理</td></tr>
+<tr><td><code>RtmpMediaSource.h</code></td><td><code>RtmpMediaSource</code></td><td>schema 为 <code>rtmp</code> 的媒体源：metadata、配置帧缓存、GOP 环形缓冲</td></tr>
+<tr><td><code>RtmpMediaSourceImp.h / .cpp</code></td><td><code>RtmpMediaSourceImp</code>（以及 <code>RtmpMediaSource</code> 的两个成员函数实现）</td><td>推流 / 拉流产生的 RTMP 源：同时负责解复用并驱动 <code>MultiMediaSourceMuxer</code></td></tr>
+<tr><td><code>RtmpDemuxer.h / .cpp</code></td><td><code>RtmpDemuxer</code></td><td>RTMP 包 → <code>Track</code> + <code>Frame</code>：从 metadata 或第一个包识别编码，创建解码用的 <code>RtmpCodec</code></td></tr>
+<tr><td><code>RtmpCodec.h</code></td><td><code>RtmpRing</code>、<code>RtmpCodec</code></td><td>编码插件的 RTMP 打包 / 解包基类，具体实现在 <code>ext-codec/*Rtmp.cpp</code></td></tr>
+<tr><td><code>RtmpMuxer.h / .cpp</code></td><td><code>RtmpMuxer</code></td><td>Frame → RTMP 包：每个 Track 一个编码器，同时生成 metadata</td></tr>
+<tr><td><code>RtmpMediaSourceMuxer.h</code></td><td><code>RtmpMediaSourceMuxer</code></td><td><code>RtmpMuxer</code> + 一个 <code>RtmpMediaSource</code>，支持按需打包（<code>rtmp_demand</code>）</td></tr>
+<tr><td><code>FlvMuxer.h / .cpp</code></td><td><code>FlvMuxer</code>、<code>FlvRecorder</code></td><td>从 <code>RtmpMediaSource</code> 读包，输出 FLV 字节流；<code>FlvRecorder</code> 写 FLV 文件</td></tr>
+<tr><td><code>FlvSplitter.h / .cpp</code></td><td><code>FlvSplitter</code></td><td>FLV 字节流 → FLV 头 + metadata + <code>RtmpPacket</code></td></tr>
+<tr><td><code>FlvPlayer.h / .cpp</code></td><td><code>FlvPlayer</code>、<code>FlvPlayerImp</code></td><td>HTTP-FLV 拉流客户端</td></tr>
+<tr><td><code>RtmpPlayer.h / .cpp</code></td><td><code>RtmpPlayer</code></td><td>RTMP 拉流客户端的协议部分</td></tr>
+<tr><td><code>RtmpPlayerImp.h</code></td><td><code>FlvPlayerBase&lt;Parent&gt;</code>、<code>RtmpPlayerImp</code></td><td>RTMP / FLV 播放器共用的"metadata + 解复用"部分</td></tr>
+<tr><td><code>RtmpPusher.h / .cpp</code></td><td><code>RtmpPusher</code>、<code>RtmpPusherImp</code></td><td>RTMP 转推客户端</td></tr>
+</table>
+
+<h2>核心类关系</h2>
+
+<p>协议 / 会话一侧：<code>RtmpProtocol</code> 只管字节流和 chunk，不知道自己是服务端还是客户端；三个子类各自再继承网络类（<code>Session</code> 或 <code>TcpClient</code>）。</p>
+
+<pre class="diagram">
+                 HttpRequestSplitter      (src/Http: buffering + split)
+                   ^               ^
+                   |               |
+              RtmpProtocol     FlvSplitter
+              ^    ^     ^         ^
+              |    |     |         | (private base)
+ +------------+    |     +------+  +-------------+
+ |                 |            |                |
+RtmpSession        RtmpPlayer   RtmpPusher       FlvPlayer
++Session           +TcpClient   +TcpClient       +HttpClientImp
++MediaSourceEvent  +PlayerBase  +PusherBase      +PlayerBase
+                   ^                             ^
+                   | template param              | template param
+       FlvPlayerBase&lt;RtmpPlayer&gt;       FlvPlayerBase&lt;FlvPlayer&gt;
+         = RtmpPlayerImp                 = FlvPlayerImp
+
+FlvMuxer &lt;--- HttpSession   (HTTP-FLV / WS-FLV)
+         &lt;--- FlvRecorder   (write .flv file)
+</pre>
+
+<p>媒体源一侧：</p>
+
+<pre class="diagram">
+   MediaSource
+       ^
+       |
+   RtmpMediaSource ---- RingBuffer&lt;List&lt;RtmpPacket&gt;&gt; + _config_frame_map + _metadata
+       ^        ^
+       |        |  owns (_media_src)
+       |    RtmpMediaSourceMuxer --is-a--&gt; RtmpMuxer --owns--&gt; RtmpCodec (encoder, per track)
+       |        (MultiMediaSourceMuxer::_rtmp)
+       |
+   RtmpMediaSourceImp --owns--&gt; RtmpDemuxer --owns--&gt; RtmpCodec (decoder, video/audio)
+       |
+       +--owns--&gt; MultiMediaSourceMuxer (_muxer: RTSP / HLS / MP4 / ...)
+
+   RtmpSession --owns--&gt; RtmpMediaSourceImp (_push_src, when publishing)
+               --owns--&gt; RingReader         (_ring_reader, when playing)
+</pre>
+
+<p>几个要点：</p>
+<ul>
+  <li><code>RtmpSession</code> 同时是推流会话和播放会话，靠 <code>_push_src</code> / <code>_ring_reader</code> 哪个非空来区分。它还实现 <code>MediaSourceEvent</code>，所以 API 关流、查推流端信息时最后会调到它（<a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="594">RtmpSession::close</a>）。</li>
+  <li><code>RtmpCodec</code> 既用于解码（<code>inputRtmp</code> → <code>Frame</code>）也用于编码（<code>inputFrame</code> → RTMP 包），同一个基类、两个方向，具体实现由编码插件提供（<a href="02-frame-track-codec.html">02</a>）。</li>
+  <li><code>FlvPlayerBase</code> 是模板：RTMP 播放器和 HTTP-FLV 播放器在"拿到 RTMP 包之后"的逻辑完全一样，只是取包方式不同。</li>
+</ul>
+
+<h2>协议层：握手、chunk 与 AMF</h2>
+
+<p><code>RtmpProtocol</code> 继承了 <code>HttpRequestSplitter</code>（本来是给 HTTP 分包用的），借它的缓存能力处理"数据不够、等下一次 recv"的情况。它只实现 <code>onSearchPacketTail</code>：函数返回"本次处理到的位置"，返回 <code>nullptr</code> 或起始位置就表示数据不够，Splitter 会把剩余字节缓存起来。处理逻辑存在 <code>_next_step_func</code> 里，握手阶段和数据阶段依次替换它，形成一个简单的状态机：</p>
+
+<div class="code-title"><a class="src" data-path="src/Rtmp/RtmpProtocol.cpp" data-line="312">RtmpProtocol.cpp:312</a> 状态机入口</div>
+<pre><code>const char *RtmpProtocol::onSearchPacketTail(const char *data,size_t len){
+    // 移动拷贝提高性能
+    auto next_step_func(std::move(_next_step_func));
+    // 执行下一步
+    auto ret = next_step_func(data, len);
+    if (!_next_step_func) {
+        // 为设置下一步，恢复之
+        next_step_func.swap(_next_step_func);
+    }
+    return ret;
+}</code></pre>
+
+<p>服务端的状态顺序是 <code>handle_C0C1 → handle_C2 → handle_rtmp</code>；客户端是 <code>startClientSession</code> 发出 C0C1 后进入 <code>handle_S0S1S2 → handle_rtmp</code>。</p>
+
+<h3>握手</h3>
+
+<p>RTMP 握手是三组固定长度的报文：C0 / S0 是 1 字节版本号（<code>0x03</code>），C1 / S1 / S2 / C2 各 1536 字节（4 字节时间 + 4 字节 zero/version + 1528 字节随机数，即 <code>RtmpHandshake</code> 结构）。</p>
+
+<figure class="svg-fig"><img src="assets/svg/04-rtmp-handshake.svg" alt="RTMP 握手时序：C0+C1、S0+S1+S2、C2，之后进入 chunk 解析，右侧注明服务端处理函数"><figcaption>图 2 · RTMP 握手：服务端按 C1 的 version 字段选择简单或复杂握手</figcaption></figure>
+
+<ul>
+  <li><b>简单握手</b>：C1 的第 5~8 字节（version 字段）全 0。服务端回 S0、随机 S1，S2 直接回显 C1（<a class="src" data-path="src/Rtmp/RtmpProtocol.cpp" data-line="401">handle_C1_simple</a>）。客户端走哪种由它发来的 C1 决定，用 Wireshark 看 C1 的这 4 个字节就知道。</li>
+  <li><b>复杂握手</b>：Flash Player 发起的握手在 C1 里藏了一个 HMAC-SHA256 摘要，服务端要用 Adobe 公开的固定密钥（代码里的 <code>FPKey</code> / <code>FMSKey</code>）校验，并生成带摘要的 S1、S2。摘要位置有两种布局（schema0 / schema1），代码先试 schema0，失败再试 schema1，都失败就退回简单握手（<a class="src" data-path="src/Rtmp/RtmpProtocol.cpp" data-line="423">handle_C1_complex</a>）。这部分依赖 OpenSSL，没开 <code>ENABLE_OPENSSL</code> 时一律按简单握手处理。</li>
+  <li>服务端从不校验 C2 的内容，<a class="src" data-path="src/Rtmp/RtmpProtocol.cpp" data-line="660">handle_C2</a> 只是跳过 1536 字节。</li>
+</ul>
+
+<div class="code-title"><a class="src" data-path="src/Rtmp/RtmpProtocol.cpp" data-line="378">RtmpProtocol.cpp:378</a> 服务端收 C0C1，按 version 字段选握手方式</div>
+<pre><code>const char * RtmpProtocol::handle_C0C1(const char *data, size_t len) {
+    if (len &lt; 1 + C1_HANDSHARK_SIZE) {
+        //need more data!
+        return nullptr;
+    }
+    if (data[0] != HANDSHAKE_PLAINTEXT) {
+        throw std::runtime_error("only plaintext[0x03] handshake supported");
+    }
+<span class="hl">    if (memcmp(data + 5, "\x00\x00\x00\x00", 4) == 0) {</span>
+        //simple handsharke
+        handle_C1_simple(data);
+    } else {
+#ifdef ENABLE_OPENSSL
+        //complex handsharke
+        handle_C1_complex(data);
+#else
+        WarnL &lt;&lt; "未打开ENABLE_OPENSSL宏，复杂握手采用简单方式处理，flash播放器可能无法播放！";
+        handle_C1_simple(data);
+#endif//ENABLE_OPENSSL
+    }
+    return data + 1 + C1_HANDSHARK_SIZE;
+}</code></pre>
+
+<p>客户端一侧（<code>RtmpPlayer</code> / <code>RtmpPusher</code>）默认发复杂握手的 C1（<a class="src" data-path="src/Rtmp/RtmpProtocol.cpp" data-line="636">create_complex_c0c1</a>，同样需要 OpenSSL），收到 S1 时如果 S1 的第 5 个字节（version 字段首字节）<code>&gt;= 3</code> 就按复杂握手计算 C2（<a class="src" data-path="src/Rtmp/RtmpProtocol.cpp" data-line="345">handle_S0S1S2</a>）。例外：<code>RtmpPlayer</code> 播放 app 以 <code>vod</code> 开头的地址时改用简单握手，注释说明是 FMS 点播对复杂握手无响应（issue #2007，<a class="src" data-path="src/Rtmp/RtmpPlayer.cpp" data-line="165">RtmpPlayer.cpp:165</a>）。</p>
+
+<h3>收包：chunk 组包</h3>
+
+<p>RTMP 把一条<b>消息</b>（message，例如一帧视频、一条命令）切成若干个 <b>chunk</b> 发送，每个 chunk 的负载最多 chunk size 字节（默认 128，双方可以用 SetChunkSize 消息各自修改自己的发送值）。不同消息可以在不同的 chunk stream（用 csid 区分）上交错发送。每个 chunk 前面有一个头：</p>
+
+<figure class="svg-fig"><img src="assets/svg/04-rtmp-chunk.svg" alt="chunk 头格式与 fmt 0~3 的头长度；发送端把一条消息拆成 fmt 0 和 fmt 3 的 chunk；接收端按 csid 在 _map_chunk_data 里组包，凑够 body_size 后交给 handle_chunk"><figcaption>图 3 · chunk 头格式，以及 zl 发送时的拆包和接收时的组包</figcaption></figure>
+
+<p>fmt 越大越省字节，代价是接收方必须为每个 csid 记住"上一条消息"的字段。zl 用 <code>_map_chunk_data</code>（csid → {正在组装的包, 上一个完成的包}）保存这个上下文，<code>HEADER_LENGTH[] = {12, 8, 4, 1}</code> 是 basic header（1 字节形式）加 message header 的长度：</p>
+
+<div class="code-title"><a class="src" data-path="src/Rtmp/RtmpProtocol.cpp" data-line="717">RtmpProtocol.cpp:717</a> handle_rtmp 节选：按 fmt 解析头、追加负载、组成完整消息</div>
+<pre><code>        if (len &lt; header_len + offset) {
+            //need more data
+            return ptr;
+        }
+        header = (RtmpHeader *) (ptr + offset);
+        auto &amp;pr = _map_chunk_data[_now_chunk_id];
+        auto &amp;now_packet = pr.first;
+        auto &amp;last_packet = pr.second;
+        if (!now_packet) {
+            now_packet = RtmpPacket::create();
+            if (last_packet) {
+                // 恢复chunk上下文
+                *now_packet = *last_packet;
+            }
+            // 绝对时间戳标记复位
+            now_packet-&gt;is_abs_stamp = false;
+        }
+        auto &amp;chunk_data = *now_packet;
+        chunk_data.chunk_id = _now_chunk_id;
+<span class="hl">        switch (header_len) {</span>
+            case 12:
+                chunk_data.is_abs_stamp = true;
+                chunk_data.stream_index = load_le32(header-&gt;stream_index);
+            case 8:
+                chunk_data.body_size = load_be24(header-&gt;body_size);
+                chunk_data.type_id = header-&gt;type_id;
+            case 4:
+                chunk_data.ts_field = load_be24(header-&gt;time_stamp);
+        }
+        <span class="c">// ... 扩展时间戳、body_size 合法性检查</span>
+        auto more = min(_chunk_size_in, (size_t) (chunk_data.body_size - chunk_data.buffer.size()));
+        if (len &lt; header_len + offset + more) {
+            //need more data
+            return ptr;
+        }
+        if (more) {
+            chunk_data.buffer.append(ptr + header_len + offset, more);
+        }
+        ptr += header_len + offset + more;
+        len -= header_len + offset + more;
+        if (chunk_data.buffer.size() == chunk_data.body_size) {
+            //frame is ready
+            _now_stream_index = chunk_data.stream_index;
+<span class="hl">            chunk_data.time_stamp = time_stamp + (chunk_data.is_abs_stamp ? 0 : chunk_data.time_stamp);</span>
+            // 保存chunk上下文
+            last_packet = now_packet;
+            if (chunk_data.body_size) {
+                handle_chunk(std::move(now_packet));
+            } else {
+                now_packet = nullptr;
+            }
+        }</code></pre>
+
+<p>值得注意的几处：</p>
+<ul>
+  <li><code>switch</code> 故意不写 <code>break</code>，利用 case 穿透实现"fmt 越小解析的字段越多"。</li>
+  <li><code>*now_packet = *last_packet</code> 调用的是 <code>RtmpPacket</code> 自定义的 <code>operator=</code>（<a class="src" data-path="src/Rtmp/Rtmp.cpp" data-line="262">Rtmp.cpp:262</a>），只拷贝头字段，不拷贝负载。</li>
+  <li>完整的消息交给上层后，上层持有这个 <code>RtmpPacket</code>，<code>last_packet</code> 只用来读它的头字段，所以不会有数据被覆盖。</li>
+  <li><code>body_size</code> 比已收数据还小时直接抛异常（"非法的bodySize"），异常会一路抛到 <code>Session</code>，连接被关闭。</li>
+</ul>
+
+<h3>发包：一律 fmt 0 + fmt 3</h3>
+
+<p>发送方向没有做头部压缩：每条消息的第一个 chunk 都是完整的 12 字节头（fmt 0），后续 chunk 只有 1 字节的 fmt 3 头。负载用 <code>BufferPartial</code> 指向原始包的一段，不拷贝数据。</p>
+
+<div class="code-title"><a class="src" data-path="src/Rtmp/RtmpProtocol.cpp" data-line="235">RtmpProtocol.cpp:235</a> sendRtmp 节选</div>
+<pre><code>void RtmpProtocol::sendRtmp(uint8_t type, uint32_t stream_index, const Buffer::Ptr &amp;buf, uint32_t stamp, int chunk_id){
+    if (chunk_id &lt; 2 || chunk_id &gt; 63) {
+        auto strErr = StrPrinter &lt;&lt; "不支持发送该类型的块流 ID:" &lt;&lt; chunk_id &lt;&lt; endl;
+        throw std::runtime_error(strErr);
+    }
+    // 是否有扩展时间戳
+    bool ext_stamp = stamp &gt;= 0xFFFFFF;
+    <span class="c">// ...</span>
+    RtmpHeader *header = (RtmpHeader *) buffer_header-&gt;data();
+<span class="hl">    header-&gt;fmt = 0;</span>
+    header-&gt;chunk_id = chunk_id;
+    header-&gt;type_id = type;
+    set_be24(header-&gt;time_stamp, ext_stamp ? 0xFFFFFF : stamp);
+    set_be24(header-&gt;body_size, (uint32_t)buf-&gt;size());
+    set_le32(header-&gt;stream_index, stream_index);
+    // 发送rtmp头
+    onSendRawData(std::move(buffer_header));
+    <span class="c">// ...</span>
+    header = (RtmpHeader *) buffer_flags-&gt;data();
+<span class="hl">    header-&gt;fmt = 3;</span>
+    header-&gt;chunk_id = chunk_id;
+
+    size_t offset = 0;
+    size_t totalSize = sizeof(RtmpHeader);
+    while (offset &lt; buf-&gt;size()) {
+        if (offset) {
+            onSendRawData(buffer_flags);
+            totalSize += 1;
+        }
+        if (ext_stamp) {
+            // 扩展时间戳
+            onSendRawData(buffer_ext_stamp);
+            totalSize += 4;
+        }
+        size_t chunk = min(_chunk_size_out, buf-&gt;size() - offset);
+        onSendRawData(std::make_shared&lt;BufferPartial&gt;(buf, offset, chunk));
+        totalSize += chunk;
+        offset += chunk;
+    }
+    <span class="c">// ... 按窗口大小发送 Acknowledgement</span>
+}</code></pre>
+
+<p>服务端在 <code>connect</code> 时就把自己的发送 chunk size 设成 60000（<a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="76">RtmpSession.cpp:76</a>），<code>RtmpPusher</code> 握手后也一样（<a class="src" data-path="src/Rtmp/RtmpPusher.cpp" data-line="128">RtmpPusher.cpp:128</a>）。大多数音视频帧因此只占一个 chunk，省下的是拆包和头部的 CPU，代价是大帧会长时间占住连接、与别的 chunk stream 无法交错——对"一条连接只传一路流"的场景没有影响。</p>
+
+<p>发送时 chunk stream id 的分配规则在 <a class="src" data-path="src/Rtmp/Rtmp.h" data-line="52">Rtmp.h:52</a>：协议控制消息用 2，其他请求用 3，<code>sendResponse</code> 在发出第一条 <code>MSG_DATA</code>（metadata）后从 3 改用 4，音频用 6，视频用 7。</p>
+
+<h3>消息类型与控制消息</h3>
+
+<p>一条消息组装完成后进入 <a class="src" data-path="src/Rtmp/RtmpProtocol.cpp" data-line="790">RtmpProtocol::handle_chunk</a>。协议控制类消息在这一层就处理掉，其余交给子类的 <code>onRtmpChunk</code>：</p>
+
+<table>
+<tr><th>type_id</th><th>宏</th><th>含义</th><th>zl 的处理</th></tr>
+<tr><td>1</td><td><code>MSG_SET_CHUNK</code></td><td>Set Chunk Size</td><td>更新 <code>_chunk_size_in</code></td></tr>
+<tr><td>3</td><td><code>MSG_ACK</code></td><td>Acknowledgement：对方已收到的字节数</td><td>只检查长度，不使用</td></tr>
+<tr><td>4</td><td><code>MSG_USER_CONTROL</code></td><td>用户控制：StreamBegin / EOF / Dry、Ping 等</td><td>回复 Ping；StreamBegin / EOF / Dry 回调虚函数（客户端用）</td></tr>
+<tr><td>5</td><td><code>MSG_WIN_SIZE</code></td><td>Window Acknowledgement Size</td><td>保存窗口大小，但夹在 32 KB ~ 1280 KB 之间（太小会导致 issue #1839 的递归，太大可能让 FMS 判心跳超时）</td></tr>
+<tr><td>6</td><td><code>MSG_SET_PEER_BW</code></td><td>Set Peer Bandwidth</td><td>只记录</td></tr>
+<tr><td>22</td><td><code>MSG_AGGREGATE</code></td><td>聚合消息：多条子消息打包在一起</td><td>拆开后递归调用 <code>handle_chunk</code>，禁止嵌套（防止 O(N²) 内存增长）</td></tr>
+<tr><td>8 / 9</td><td><code>MSG_AUDIO</code> / <code>MSG_VIDEO</code></td><td>音视频数据，负载格式与 FLV tag body 相同</td><td>交给 <code>onRtmpChunk</code></td></tr>
+<tr><td>20 / 17</td><td><code>MSG_CMD</code> / <code>MSG_CMD3</code></td><td>命令消息（AMF0 / AMF3）：connect、publish、play……</td><td>交给 <code>onRtmpChunk</code></td></tr>
+<tr><td>18 / 15</td><td><code>MSG_DATA</code> / <code>MSG_DATA3</code></td><td>数据消息：<code>@setDataFrame</code>、<code>onMetaData</code></td><td>交给 <code>onRtmpChunk</code></td></tr>
+</table>
+
+<p>"交给 <code>onRtmpChunk</code>"的消息还会累计收包字节数，超过对方设置的窗口大小时回一个 Acknowledgement（<a class="src" data-path="src/Rtmp/RtmpProtocol.cpp" data-line="945">RtmpProtocol.cpp:945</a>）。很多推流器（尤其是 Flash 时代的）在收不到 ACK 时会停止发送，这是这段代码存在的原因。</p>
+
+<h3>AMF0 编解码</h3>
+
+<p>AMF（Action Message Format）是 RTMP 命令和 metadata 使用的二进制序列化格式，可以理解成"二进制 JSON"：每个值前面 1 字节类型标记（0 = number（double）、1 = boolean、2 = string、3 = object、5 = null、8 = ECMA array……），object 是"key + value"序列，以空 key 加 <code>0x09</code> 结尾。一条命令就是若干个 AMF 值顺序排列，例如 publish 命令是 <code>"publish", 事务号, null, "流名", "live"</code>。</p>
+
+<ul>
+  <li><a class="src" data-path="src/Rtmp/amf.h" data-line="37">AMFValue</a>：带类型标签的 union，object / ECMA array 用 <code>std::map</code> 存。<code>operator[]</code> 取字段，<code>object_for_each</code> 遍历。</li>
+  <li><a class="src" data-path="src/Rtmp/amf.h" data-line="135">AMFEncoder</a>：重载 <code>&lt;&lt;</code>，写出 AMF0。注意 <code>int</code> 会被编码成 double，空字符串会被编码成 null。</li>
+  <li><a class="src" data-path="src/Rtmp/amf.h" data-line="85">AMFDecoder</a>：<code>load&lt;T&gt;()</code> 依次读出值；遇到 AMF0 的 <code>0x11</code>（switch to AMF3）标记会切换到 AMF3 模式。解析 object / array 时用 <code>DepthGuard</code> 把嵌套深度限制在 64 层，防止恶意数据把栈打爆。</li>
+  <li><a class="src" data-path="src/Rtmp/amf.cpp" data-line="711">amfLoadLeadingString</a>：读第一个字符串，但先跳过最多两个 number。注释说明是兼容某些摄像机在 <code>@setDataFrame</code> 前多塞数字的情况。</li>
+</ul>
+
+<p>两个常用写法，以服务端回复 connect 为例：</p>
+
+<div class="code-title"><a class="src" data-path="src/Rtmp/RtmpSession.h" data-line="61">RtmpSession.h:61</a> 回复命令 = 命令名 + 事务号 + 两个值</div>
+<pre><code>    template&lt;typename first, typename second&gt;
+    inline void sendReply(const char *str, const first &amp;reply, const second &amp;status) {
+        AMFEncoder invoke;
+        invoke &lt;&lt; str &lt;&lt; _recv_req_id &lt;&lt; reply &lt;&lt; status;
+        sendResponse(MSG_CMD, invoke.data());
+    }</code></pre>
+
+<h2>主流程</h2>
+
+<h3>RTMP 推流（服务端）</h3>
+
+<p>以 <code>ffmpeg -f flv rtmp://192.168.1.63/live/test</code> 为例，一次完整推流的命令交互：</p>
+
+<figure class="svg-fig"><img src="assets/svg/04-rtmp-publish.svg" alt="RTMP 推流时序：connect、协议控制消息、createStream、publish 鉴权、Publish.Start、metadata、音视频、deleteStream，右侧注明服务端处理函数"><figcaption>图 4 · RTMP 推流时序：ffmpeg / OBS 推流时的完整命令交互</figcaption></figure>
+
+<ol class="steps">
+  <li><b>建立会话</b>：<code>MediaServer</code> 启动时用 <code>TcpServer::start&lt;RtmpSession&gt;</code> 监听端口（<a class="src" data-path="server/main.cpp" data-line="435">main.cpp:435</a>），每个连接一个 <code>RtmpSession</code>。构造函数用 <code>rtmp.keepAliveSecond</code> 设置 socket 发送超时（<a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="20">RtmpSession.cpp:20</a>）。</li>
+  <li><b>收数据</b>：<a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="67">RtmpSession::onRecv</a> 刷新接收计时器、累计流量，然后 <code>onParseRtmp</code> → 上一节的握手和 chunk 状态机。</li>
+  <li><b>命令分发</b>：<a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="506">RtmpSession::onRtmpChunk</a> 把命令消息交给 <a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="480">onProcessCmd</a>，用一张静态表把命令名映射到成员函数：
+<div class="code-title"><a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="480">RtmpSession.cpp:480</a> 命令分发表</div>
+<pre><code>void RtmpSession::onProcessCmd(AMFDecoder &amp;dec) {
+    typedef void (RtmpSession::*cmd_function)(AMFDecoder &amp;dec);
+    static unordered_map&lt;string, cmd_function&gt; s_cmd_functions;
+    static onceToken token([]() {
+        s_cmd_functions.emplace("connect", &amp;RtmpSession::onCmd_connect);
+        s_cmd_functions.emplace("createStream", &amp;RtmpSession::onCmd_createStream);
+        s_cmd_functions.emplace("publish", &amp;RtmpSession::onCmd_publish);
+        s_cmd_functions.emplace("deleteStream", &amp;RtmpSession::onCmd_deleteStream);
+        s_cmd_functions.emplace("play", &amp;RtmpSession::onCmd_play);
+        s_cmd_functions.emplace("play2", &amp;RtmpSession::onCmd_play2);
+        s_cmd_functions.emplace("seek", &amp;RtmpSession::onCmd_seek);
+        s_cmd_functions.emplace("pause", &amp;RtmpSession::onCmd_pause);
+        s_cmd_functions.emplace("onPlayCtrl", &amp;RtmpSession::onCmd_playCtrl);
+    });
+
+    std::string method = dec.load&lt;std::string&gt;();
+    auto it = s_cmd_functions.find(method);
+    if (it == s_cmd_functions.end()) {
+//		TraceP(this) &lt;&lt; "can not support cmd:" &lt;&lt; method;
+        return;
+    }
+    _recv_req_id = dec.load&lt;double&gt;();
+    auto fun = it-&gt;second;
+    (this-&gt;*fun)(dec);
+}</code></pre>
+  表里没有的命令（<code>releaseStream</code>、<code>FCPublish</code>、<code>FCUnpublish</code>、<code>getStreamLength</code> 等）被静默忽略，不回复。主流推流器不等这些命令的回复，所以没有问题。</li>
+  <li><b>connect</b>：<a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="73">onCmd_connect</a> 先发三条协议控制消息，再回 <code>_result</code>。vhost 从 <code>tcUrl</code> 解析（会去掉 <code>?</code> 后面的参数，issue #692），app 取 connect 对象里的 <code>app</code> 字段。这里不做任何鉴权，<code>ok</code> 恒为 true。</li>
+  <li><b>createStream</b>：<a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="120">onCmd_createStream</a> 固定回复 stream id 1（<code>STREAM_MEDIA</code>）。zl 一条连接只支持一路流。</li>
+  <li><b>publish 与鉴权</b>：<a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="124">onCmd_publish</a> 用 <a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="389">getStreamId</a> 取出流名（保留 <code>?</code> 后的 URL 参数），重新解析出完整的 <code>MediaInfo</code>，然后广播 <code>kBroadcastMediaPublish</code>。业务方（通常是 WebHook 的 <code>on_publish</code>）调用 invoker 给出结果；没人监听则直接放行：
+<div class="code-title"><a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="139">RtmpSession.cpp:139</a> 鉴权结果回调与建源（节选）</div>
+<pre><code>    auto now_stream_index = _now_stream_index;
+    auto on_res = [this, token, now_stream_index](const string &amp;err, const ProtocolOption &amp;option) {
+        _now_stream_index = now_stream_index;
+        if (!err.empty()) {
+            sendStatus({ "level", "error",
+                         "code", "NetStream.Publish.BadAuth",
+                         "description", err,
+                         "clientid", "0" });
+            shutdown(SockException(Err_shutdown, StrPrinter &lt;&lt; "Unauthorized:" &lt;&lt; err));
+            return;
+        }
+
+        assert(!_push_src);
+        auto src = MediaSource::find(RTMP_SCHEMA, _media_info.vhost, _media_info.app, _media_info.stream);
+        auto push_failed = (bool)src;
+
+        while (src) {
+            //尝试断连后继续推流
+            auto rtmp_src = dynamic_pointer_cast&lt;RtmpMediaSourceImp&gt;(src);
+            if (!rtmp_src) {
+                //源不是rtmp推流产生的
+                break;
+            }
+            auto ownership = rtmp_src-&gt;getOwnership();
+            if (!ownership) {
+                //获取推流源所有权失败
+                break;
+            }
+            _push_src = std::move(rtmp_src);
+            _push_src_ownership = std::move(ownership);
+            push_failed = false;
+            break;
+        }
+        <span class="c">// ... push_failed 时回复 NetStream.Publish.BadName（Already publishing）并断开</span>
+
+        if (!_push_src) {
+<span class="hl">            _push_src = std::make_shared&lt;RtmpMediaSourceImp&gt;(_media_info);</span>
+            //获取所有权
+            _push_src_ownership = _push_src-&gt;getOwnership();
+<span class="hl">            _push_src-&gt;setProtocolOption(option);</span>
+        }
+
+        _push_src-&gt;setListener(static_pointer_cast&lt;RtmpSession&gt;(shared_from_this()));
+        _continue_push_ms = option.continue_push_ms;
+        sendStatus({"level", "status",
+                    "code", "NetStream.Publish.Start",
+                    "description", "Started publishing stream.",
+                    "clientid", "0" });
+
+        setSocketFlags();
+    };</code></pre>
+  <code>option</code> 来自 hook 的返回值，所以 <code>on_publish</code> 可以针对单路流开关 HLS、MP4 录制等（<code>setProtocolOption</code> 用它创建 <code>MultiMediaSourceMuxer</code>）。"同名流已存在"时，只有它是 RTMP 推流产生的、并且所有权已被释放（上一个推流端断线、正处于续推等待期）才能接管，否则回 <code>Already publishing</code>。</li>
+  <li><b>metadata</b>：推流端发来 <code>@setDataFrame onMetaData {...}</code>（<code>MSG_DATA</code>），<a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="470">setMetaData</a> 只是把它存进 <code>_push_metadata</code>，等第一个音视频包到达时才交给媒体源。</li>
+  <li><b>音视频包</b>：<code>onRtmpChunk</code> 的媒体分支先补设 metadata、补发鉴权期间缓存的配置帧，再把包写进媒体源：
+<div class="code-title"><a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="532">RtmpSession.cpp:532</a> 媒体包进入 RtmpMediaSourceImp</div>
+<pre><code>    case MSG_AUDIO:
+    case MSG_VIDEO: {
+        if (!_push_src) {
+            if (_ring_reader) {
+                throw std::runtime_error("Rtmp player send media packets");
+            }
+            if (packet-&gt;isConfigFrame()) {
+                auto id = packet-&gt;type_id;
+                _push_config_packets.emplace(id, std::move(packet));
+            }
+            WarnL &lt;&lt; "Rtmp pusher send media packet before handshake completed!";
+            return;
+        }
+
+        if (!_set_meta_data) {
+            _set_meta_data = true;
+            _push_src-&gt;setMetaData(_push_metadata ? _push_metadata : TitleMeta().getMetadata());
+        }
+        if (!_push_config_packets.empty()) {
+            for (auto &amp;pr : _push_config_packets) {
+                _push_src-&gt;onWrite(std::move(pr.second));
+            }
+            _push_config_packets.clear();
+        }
+<span class="hl">        _push_src-&gt;onWrite(std::move(packet));</span>
+        break;
+    }</code></pre>
+  之后的去向见<a href="#数据通路mediasourcemuxer-与-demuxer">数据通路</a>一节：<code>RtmpMediaSourceImp::onWrite</code> 一边解复用成 <code>Frame</code> 交给 <code>MultiMediaSourceMuxer</code>，一边（directProxy 时）把原包写进自己的环形缓冲。</li>
+  <li><b>结束</b>：正常结束时推流端发 <code>deleteStream</code>，<a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="225">onCmd_deleteStream</a> 先清空 <code>_push_src</code>、回 <code>Unpublish.Success</code>，再抛异常关闭会话。异常断线走 <a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="25">onError</a>：流量超过 <code>flowThreshold</code> 时广播 <code>kBroadcastFlowReport</code>，并按 <code>continue_push_ms</code> 延迟释放媒体源（见<a href="#断连续推">断连续推</a>）。</li>
+</ol>
+
+<h3>RTMP 播放（服务端）</h3>
+
+<figure class="svg-fig"><img src="assets/svg/04-rtmp-play.svg" alt="RTMP 播放时序：play、StreamBegin、三条 onStatus、onMetaData、配置帧、GOP 缓存和实时包，右侧注明服务端处理函数"><figcaption>图 5 · RTMP 播放时序：先发 metadata 和配置帧，再挂读取器回放 GOP 缓存</figcaption></figure>
+
+<ol class="steps">
+  <li><b>play</b>：<a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="425">onCmd_play</a> 取流名并重新解析 <code>MediaInfo</code>。<code>getStreamId</code> 还处理了一个兼容问题：VLC / ffplay 播放 <code>rtmp://host/record/0.mp4</code> 时发来的流名是 <code>mp4:0</code> 或 <code>mp4:0.mp4</code>，这里统一还原成 <code>0.mp4</code>（<a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="403">RtmpSession.cpp:403</a>）。</li>
+  <li><b>播放鉴权</b>：<a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="353">doPlay</a> 广播 <code>kBroadcastMediaPlayed</code>（<a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="378"></a>），invoker 同样切回会话线程后调用 <code>doPlayResponse</code>。鉴权失败直接回 <code>NetStream.Play.BadAuth</code> 并断开。</li>
+  <li><b>找源</b>：<a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="333">doPlayResponse</a> 调 <code>MediaSource::findAsync</code>，按 schema <code>rtmp</code> 查找。流还没推上来时会等待并广播"流未找到"（细节见 <a href="01-mediasource.html">01</a>）；超时仍没有则回 <code>NetStream.Play.StreamNotFound</code>。</li>
+  <li><b>回复与挂读取器</b>：<a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="248">sendPlayResponse</a> 发完 StreamBegin 和三条 onStatus 后，先补发 metadata 和配置帧（新播放器必须先拿到 SPS/PPS 和 AAC 配置才能解码），再在环形缓冲上 <code>attach</code>：
+<div class="code-title"><a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="284">RtmpSession.cpp:284</a> sendPlayResponse 节选</div>
+<pre><code>    // metadata
+    src-&gt;getMetaData([&amp;](const AMFValue &amp;metadata) {
+        invoke.clear();
+        invoke &lt;&lt; "onMetaData" &lt;&lt; metadata;
+        sendResponse(MSG_DATA, invoke.data());
+    });
+
+    // config frame
+    src-&gt;getConfigFrame([&amp;](const RtmpPacket::Ptr &amp;pkt) {
+        onSendMedia(pkt);
+    });
+
+    src-&gt;pause(false);
+<span class="hl">    _ring_reader = src-&gt;getRing()-&gt;attach(getPoller());</span>
+    <span class="c">// ... setGetInfoCB：让 getMediaPlayerList 等 API 能查到这个播放器</span>
+    _ring_reader-&gt;setReadCB([weak_self](const RtmpMediaSource::RingDataType &amp;pkt) {
+        auto strong_self = weak_self.lock();
+        if (!strong_self) {
+            return;
+        }
+        size_t i = 0;
+        auto size = pkt-&gt;size();
+        strong_self-&gt;setSendFlushFlag(false);
+        pkt-&gt;for_each([&amp;](const RtmpPacket::Ptr &amp;rtmp){
+            if(++i == size){
+                strong_self-&gt;setSendFlushFlag(true);
+            }
+            strong_self-&gt;onSendMedia(rtmp);
+        });
+    });</code></pre>
+  环形缓冲里每个元素是一组 <code>RtmpPacket</code>（合并写开启时是一段时间内的多个包），读回调里只在最后一个包上 flush，减少系统调用次数。<code>attach</code> 时环形缓冲会先把 GOP 缓存回放给新读取器，这是秒开的来源（<a href="index.html">总览</a>已讲）。</li>
+  <li><b>发包</b>：<a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="580">onSendMedia</a> 按类型选 chunk id（音频 6、视频 7），消息流 id 固定为 1，时间戳用包里的 <code>time_stamp</code>。</li>
+  <li><b>控制与结束</b>：<code>pause</code> / <code>seek</code> 命令转给媒体源（只对 MP4 点播这类可控源有意义）。媒体源销毁时读取器的 detach 回调发 StreamEOF 并关闭连接（<a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="319">RtmpSession.cpp:319</a>）。</li>
+</ol>
+
+<h3>HTTP-FLV / WS-FLV 播放</h3>
+
+<p>HTTP-FLV 不经过 <code>RtmpSession</code>，而是 <code>HttpSession</code> 继承 <code>FlvMuxer</code>（<a class="src" data-path="src/Http/HttpSession.h" data-line="26">HttpSession.h:26</a>），直接读 <code>RtmpMediaSource</code>。URL 规则是 <code>http://host:port/app/stream.live.flv</code>，也可以用 <code>?schema=rtmp</code> 代替 <code>.live.flv</code> 后缀。</p>
+
+<figure class="svg-fig"><img src="assets/svg/04-http-flv.svg" alt="HTTP-FLV 请求经 onHttpRequest_GET、checkLiveStreamFlv、checkLiveStream 鉴权找源，回 200 video/x-flv 后由 FlvMuxer 依次写 FLV 头、onMetaData、配置帧和逐包 tag；HTTP-FLV 直接发送，WS-FLV 包成 WebSocket 二进制帧"><figcaption>图 6 · HTTP-FLV / WS-FLV：请求处理和发出去的字节流</figcaption></figure>
+
+<ol class="steps">
+  <li><b>拦截请求</b>：<a class="src" data-path="src/Http/HttpSession.cpp" data-line="617">HttpSession::onHttpRequest_GET</a> 在处理 HTTP API 之后、静态文件之前调用 <code>checkLiveStreamFlv()</code>（<a class="src" data-path="src/Http/HttpSession.cpp" data-line="638"></a>）。WebSocket 升级请求走 <a class="src" data-path="src/Http/HttpSession.cpp" data-line="335">HttpSession.cpp:335</a>，同一个函数。</li>
+  <li><b>鉴权与找源</b>：<a class="src" data-path="src/Http/HttpSession.cpp" data-line="573">checkLiveStreamFlv</a> 调用通用的 <a class="src" data-path="src/Http/HttpSession.cpp" data-line="370">checkLiveStream</a>：去掉后缀、拼出 <code>rtmp://Host/app/stream?参数</code> 解析成 <code>MediaInfo</code>，广播 <code>kBroadcastMediaPlayed</code>（<a class="src" data-path="src/Http/HttpSession.cpp" data-line="461"></a>），然后 <code>findAsync</code>（<a class="src" data-path="src/Http/HttpSession.cpp" data-line="435"></a>）。所以 HTTP-FLV 和 RTMP 播放共用同一个 <code>on_play</code> 鉴权，<code>MediaInfo::schema</code> 都是 <code>rtmp</code>。</li>
+  <li><b>回 HTTP 头</b>：找到源后回 <code>200</code>、<code>Content-Type: video/x-flv</code>、<code>Cache-Control: no-store</code>，不带 Content-Length（长连接持续发送）。如果轨道不是 H264 / AAC，打印一条警告"flv播放器一般只支持H264和AAC编码"——这不是错误，H265 / Opus 能不能播取决于播放器。</li>
+  <li><b>写 FLV 头</b>：<a class="src" data-path="src/Rtmp/FlvMuxer.cpp" data-line="26">FlvMuxer::start</a> → <a class="src" data-path="src/Rtmp/FlvMuxer.cpp" data-line="93">onWriteFlvHeader</a>：先写 13 字节的 FLV 文件头（含 PreviousTagSize0），再写 onMetaData script tag，再写所有配置帧，与 RTMP 播放的顺序一致。</li>
+  <li><b>写 tag</b>：之后从环形缓冲读到的每个 <code>RtmpPacket</code> 都包成一个 FLV tag：
+<div class="code-title"><a class="src" data-path="src/Rtmp/FlvMuxer.cpp" data-line="133">FlvMuxer.cpp:133</a> 一个 RTMP 包 = 一个 FLV tag</div>
+<pre><code>void FlvMuxer::onWriteFlvTag(uint8_t type, const Buffer::Ptr &amp;buffer, uint32_t time_stamp, bool flush) {
+    RtmpTagHeader header;
+    header.type = type;
+    set_be24(header.data_size, (uint32_t) buffer-&gt;size());
+    header.timestamp_ex = (time_stamp &gt;&gt; 24) &amp; 0xff;
+    set_be24(header.timestamp, time_stamp &amp; 0xFFFFFF);
+
+    //tag header
+    onWrite(obtainBuffer((char *) &amp;header, sizeof(header)), false);
+
+    //tag data
+    onWrite(buffer, false);
+
+    //PreviousTagSize
+    uint32_t size = htonl((uint32_t) (buffer-&gt;size() + sizeof(header)));
+    onWrite(obtainBuffer((char *) &amp;size, 4), flush);
+}</code></pre>
+  tag 负载就是 <code>RtmpPacket</code> 本身（<code>RtmpPacket</code> 继承自 <code>Buffer</code>），没有任何拷贝或转换。</li>
+  <li><b>发出去</b>：<a class="src" data-path="src/Http/HttpSession.cpp" data-line="972">HttpSession::onWrite</a> 对 HTTP-FLV 直接 <code>send</code>；对 WS-FLV（<code>_live_over_websocket</code>）把每段数据包成一个 WebSocket 二进制帧。</li>
+</ol>
+
+<p><code>checkLiveStreamFlv</code> 还读取一个 URL 参数 <code>startPts</code>（早期代码拼成 <code>starPts</code>，现在两种都认），非 0 时 <code>FlvMuxer</code> 会丢弃时间戳小于它的包（<a class="src" data-path="src/Rtmp/FlvMuxer.cpp" data-line="62">FlvMuxer.cpp:62</a>）。<code>FlvMuxer::start</code> 如果不在目标 poller 线程里被调用，会延迟 2 秒再启动，注释说是等配置帧收集完毕——这条路径主要给 <code>FlvRecorder</code> 用，HTTP 播放是在会话自己的线程里调用的，不会延迟。</p>
+
+<h2>数据通路：MediaSource、Muxer 与 Demuxer</h2>
+
+<h3>RtmpMediaSource</h3>
+
+<p>源码注释把 RTMP 流概括为三要素：<b>metadata</b>（可选）、<b>配置帧</b>（AVC / HEVC sequence header、AAC AudioSpecificConfig，MP3 这类格式没有）、<b>普通帧</b>。播放端必须按这个顺序收到数据。<a class="src" data-path="src/Rtmp/RtmpMediaSource.h" data-line="43">RtmpMediaSource</a> 因此除了环形缓冲，还单独保存最新的 metadata 和每种类型的最新配置帧：</p>
+
+<div class="code-title"><a class="src" data-path="src/Rtmp/RtmpMediaSourceImp.cpp" data-line="30">RtmpMediaSourceImp.cpp:30</a> RtmpMediaSource::onWrite（实现放在 Imp 的 cpp 里）</div>
+<pre><code>void RtmpMediaSource::onWrite(RtmpPacket::Ptr pkt, bool /*= true*/) {
+    bool is_video = pkt-&gt;type_id == MSG_VIDEO;
+    _speed[is_video ? TrackVideo : TrackAudio] += pkt-&gt;size();
+    // 保存当前时间戳
+    switch (pkt-&gt;type_id) {
+        case MSG_VIDEO: _track_stamps[TrackVideo] = pkt-&gt;time_stamp, _have_video = true; break;
+        case MSG_AUDIO: _track_stamps[TrackAudio] = pkt-&gt;time_stamp, _have_audio = true; break;
+        default: break;
+    }
+
+<span class="hl">    if (pkt-&gt;isConfigFrame()) {</span>
+        std::lock_guard&lt;std::recursive_mutex&gt; lock(_mtx);
+        _config_frame_map[pkt-&gt;type_id] = pkt;
+        if (!_ring) {
+            // 注册后收到config帧更新到各播放器
+            return;
+        }
+    }
+
+    if (!_ring) {
+        <span class="c">// ... 创建 lambda：读取器数量变化时回调 onReaderChanged</span>
+        // GOP默认缓冲512组RTMP包，每组RTMP包时间戳相同(如果开启合并写了，那么每组为合并写时间内的RTMP包),
+        // 每次遇到关键帧第一个RTMP包，则会清空GOP缓存(因为有新的关键帧了，同样可以实现秒开)
+        _ring = std::make_shared&lt;RingType&gt;(_ring_size, std::move(lam));
+        if (_metadata) {
+            regist();
+        }
+    }
+    bool key = pkt-&gt;isVideoKeyFrame();
+    auto stamp = pkt-&gt;time_stamp;
+<span class="hl">    PacketCache&lt;RtmpPacket&gt;::inputPacket(stamp, is_video, std::move(pkt), key);</span>
+}</code></pre>
+
+<ul>
+  <li><b>何时注册</b>：<code>regist()</code> 之后播放器才能找到这个源。条件是"有 metadata"并且"环形缓冲已创建"（第一个非配置包到达时创建）。<code>setMetaData</code>（<a class="src" data-path="src/Rtmp/RtmpMediaSourceImp.cpp" data-line="6">RtmpMediaSourceImp.cpp:6</a>）里也会在环形缓冲已存在时注册，并把新 metadata 作为一个 <code>MSG_DATA</code> 包写进缓冲，让已连接的播放器收到更新。</li>
+  <li><b>配置帧</b>：<code>_config_frame_map</code> 按 <code>type_id</code>（8 / 9）各保留最新一个。环形缓冲创建前到达的配置帧只存不写缓冲；之后到达的（例如编码参数变化）既更新 map 也写进缓冲，已连接的播放器能收到。</li>
+  <li><b>合并写</b>：包先进 <code>PacketCache</code>，凑成一组再写进环形缓冲（<code>onFlush</code>，<a class="src" data-path="src/Rtmp/RtmpMediaSource.h" data-line="170">RtmpMediaSource.h:170</a>）。<code>mergeWriteMS=0</code>（默认）时每个包立即 flush（<a class="src" data-path="src/Common/PacketCache.h" data-line="79">PacketCache.h:79</a>）。没有视频的流 <code>is_key</code> 恒为 true，GOP 缓存里只留最新一组。</li>
+  <li><b>关键帧判断</b>：<a class="src" data-path="src/Rtmp/Rtmp.cpp" data-line="182">RtmpPacket::isVideoKeyFrame</a> 只看第一个字节的 frame type（兼容 Enhanced 头），<a class="src" data-path="src/Rtmp/Rtmp.cpp" data-line="197">isConfigFrame</a> 再看第二个字节或 Enhanced 的 packet type。</li>
+</ul>
+
+<h3>RtmpMediaSourceImp 与 directProxy</h3>
+
+<p><a class="src" data-path="src/Rtmp/RtmpMediaSourceImp.h" data-line="27">RtmpMediaSourceImp</a> 是"RTMP 推流 / 拉流产生的源"，它在 <code>RtmpMediaSource</code> 之上多了一个 <code>RtmpDemuxer</code> 和一个 <code>MultiMediaSourceMuxer</code>：</p>
+
+<div class="code-title"><a class="src" data-path="src/Rtmp/RtmpMediaSourceImp.cpp" data-line="91">RtmpMediaSourceImp.cpp:91</a> 一个包，两条路</div>
+<pre><code>void RtmpMediaSourceImp::onWrite(RtmpPacket::Ptr pkt, bool /*= true*/) {
+    if (!_all_track_ready || _muxer-&gt;isEnabled()) {
+        // 未获取到所有Track后，或者开启转协议，那么需要解复用rtmp
+        _demuxer-&gt;inputRtmp(pkt);
+    }
+    GET_CONFIG(bool, directProxy, Rtmp::kDirectProxy);
+    if (directProxy) {
+        // 直接代理模式才直接使用原始rtmp
+        RtmpMediaSource::onWrite(std::move(pkt));
+    }
+}
+
+int RtmpMediaSourceImp::totalReaderCount() {
+    return readerCount() + (_muxer ? _muxer-&gt;totalReaderCount() : 0);
+}
+
+void RtmpMediaSourceImp::setProtocolOption(const ProtocolOption &amp;option) {
+    GET_CONFIG(bool, direct_proxy, Rtmp::kDirectProxy);
+    _option = option;
+<span class="hl">    _option.enable_rtmp = !direct_proxy;</span>
+    _muxer = std::make_shared&lt;MultiMediaSourceMuxer&gt;(_tuple, _demuxer-&gt;getDuration(), _option);
+    <span class="c">// ... 设置监听器，把已有的 Track 加进 _muxer</span>
+}</code></pre>
+
+<table>
+<tr><th></th><th><code>directProxy=1</code>（默认）</th><th><code>directProxy=0</code></th></tr>
+<tr><td>RTMP / FLV 播放器读到的</td><td>推流端的原始 RTMP 包（写进 <code>RtmpMediaSourceImp</code> 自己的环形缓冲）</td><td><code>MultiMediaSourceMuxer</code> 里 <code>RtmpMediaSourceMuxer</code> 重新打的包</td></tr>
+<tr><td>谁注册成 rtmp 源</td><td><code>RtmpMediaSourceImp</code></td><td><code>RtmpMediaSourceMuxer</code> 内部的 <code>RtmpMediaSource</code>（<code>RtmpMediaSourceImp</code> 的环形缓冲从不创建，也就不会注册）</td></tr>
+<tr><td>优点</td><td>省一次解复用 + 打包；保留推流端的时间戳和 metadata</td><td>输出经过 zl 的时间戳修正和统一打包，推流端发来的不规范包不会原样转给播放器</td></tr>
+</table>
+
+<p>解复用也不是每个包都做：所有 Track 就绪后，只有当 <code>MultiMediaSourceMuxer::isEnabled()</code> 为真时才继续解。各协议的 muxer 在"非按需"模式下总是返回 true，而默认配置里 <code>hls_demand</code>、<code>rtsp_demand</code>、<code>ts_demand</code>、<code>fmp4_demand</code> 都是 0，所以默认情况下解复用一直在做。把这些都改成按需后，纯 RTMP 进、RTMP 出且没有别的观众时，Track 就绪后就不再解复用。</p>
+
+<p>从代码还能推出一个副作用（未实测）：<code>directProxy=0</code> 时注册的 rtmp 源不是 <code>RtmpMediaSourceImp</code>，推流端断线后在续推等待期内重新推同名流，<code>onCmd_publish</code> 里的 <code>dynamic_pointer_cast&lt;RtmpMediaSourceImp&gt;</code> 会失败，结果是 <code>Already publishing</code> 而不是接管。</p>
+
+<h3>RtmpMuxer 与 RtmpMediaSourceMuxer</h3>
+
+<p>反方向：别的协议推进来的流，由 <code>MultiMediaSourceMuxer</code> 在 <code>enable_rtmp</code> 打开时创建 <code>RtmpMediaSourceMuxer</code>（<a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="247">MultiMediaSourceMuxer.cpp:247</a>）。</p>
+
+<ul>
+  <li><a class="src" data-path="src/Rtmp/RtmpMuxer.cpp" data-line="25">RtmpMuxer::addTrack</a>：每种类型（音频 / 视频）只允许一个 Track，多余的打印警告并忽略；用 <code>Factory::getRtmpEncoderByTrack</code> 找编码插件里的 RTMP 打包器；同时用 <code>Metadata::addTrack</code> 把宽高、帧率、采样率、<code>videocodecid</code> 等写进 metadata。</li>
+  <li><a class="src" data-path="src/Rtmp/RtmpMuxer.cpp" data-line="54">RtmpMuxer::inputFrame</a>：按 Track 下标找到编码器，<code>encoder-&gt;inputFrame(frame)</code>。编码器打出的包通过 <code>RtmpRing</code> 写出。</li>
+  <li>所有 Track 添加完成后，<code>RtmpMediaSourceMuxer::addTrackCompleted</code> 生成配置包并设置 metadata（<a class="src" data-path="src/Rtmp/RtmpMediaSourceMuxer.h" data-line="49">RtmpMediaSourceMuxer.h:49</a>）。</li>
+</ul>
+
+<div class="code-title"><a class="src" data-path="src/Rtmp/RtmpMediaSourceMuxer.h" data-line="24">RtmpMediaSourceMuxer.h:24</a> 编码器输出直接"委托"给媒体源；按需打包</div>
+<pre><code>    RtmpMediaSourceMuxer(const MediaTuple&amp; tuple,
+                         const ProtocolOption &amp;option,
+                         const TitleMeta::Ptr &amp;title = nullptr) : RtmpMuxer(title) {
+        _option = option;
+        _media_src = std::make_shared&lt;RtmpMediaSource&gt;(tuple);
+<span class="hl">        getRtmpRing()-&gt;setDelegate(_media_src);</span>
+    }
+    <span class="c">// ...</span>
+    bool inputFrame(const Frame::Ptr &amp;frame) override {
+        if (_clear_cache &amp;&amp; _option.rtmp_demand) {
+            _clear_cache = false;
+            _media_src-&gt;clearCache();
+        }
+        if (_enabled || !_option.rtmp_demand) {
+            return RtmpMuxer::inputFrame(frame);
+        }
+        return false;
+    }</code></pre>
+
+<p><code>RtmpMuxer</code> 内部的 <code>_rtmp_ring</code> 是一个设置了 delegate 的 <code>RingBuffer</code>：<code>write</code> 时直接调用 delegate 的 <code>onWrite</code>（见总览里 <code>RingBuffer::write</code> 的第一个分支），也就是 <code>RtmpMediaSource::onWrite</code>。所以这个"环"只是一根管子，真正的 GOP 缓存在 <code>RtmpMediaSource</code> 里。</p>
+
+<p><code>rtmp_demand=1</code> 时，<code>onReaderChanged</code> 根据观众数切换 <code>_enabled</code>（<a class="src" data-path="src/Rtmp/RtmpMediaSourceMuxer.h" data-line="55">RtmpMediaSourceMuxer.h:55</a>）：没人看就不打包；最后一个观众离开时还会清掉 GOP 缓存，避免下一个观众看到很久以前的画面。</p>
+
+<h3>RtmpDemuxer 与 RtmpCodec</h3>
+
+<p><a class="src" data-path="src/Rtmp/RtmpDemuxer.cpp" data-line="38">RtmpDemuxer::loadMetaData</a> 先尝试从 metadata 建 Track：读 <code>videocodecid</code> / <code>audiocodecid</code> / <code>audiosamplerate</code> / <code>stereo</code> / <code>framerate</code> 等字段，有编码信息就创建 Track 并立即 <code>addTrackCompleted()</code>——此时 Track 数量已经确定，<code>MediaSink</code> 不用再等超时。metadata 里没有编码信息时，就靠第一个音视频包识别：</p>
+
+<div class="code-title"><a class="src" data-path="src/Rtmp/RtmpDemuxer.cpp" data-line="121">RtmpDemuxer.cpp:121</a> 没有 metadata 时从包头识别编码</div>
+<pre><code>void RtmpDemuxer::inputRtmp(const RtmpPacket::Ptr &amp;pkt) {
+    switch (pkt-&gt;type_id) {
+        case MSG_VIDEO: {
+            if (!_try_get_video_track) {
+                // Retry until makeVideoTrack has created a usable decoder.
+                auto codec_id = parseVideoRtmpPacket((uint8_t *)pkt-&gt;data(), pkt-&gt;size());
+                makeVideoTrack(Factory::getTrackByCodecId(codec_id), 0);
+            }
+            if (_video_rtmp_decoder) {
+                _video_rtmp_decoder-&gt;inputRtmp(pkt);
+            }
+            break;
+        }
+
+        case MSG_AUDIO: {
+            if (!_try_get_audio_track) {
+                _try_get_audio_track = true;
+                auto codec = AMFValue(pkt-&gt;getRtmpCodecId());
+                makeAudioTrack(codec, pkt-&gt;getAudioSampleRate(), pkt-&gt;getAudioChannel(), pkt-&gt;getAudioSampleBit(), 0);
+            }
+            if (_audio_rtmp_decoder) {
+                _audio_rtmp_decoder-&gt;inputRtmp(pkt);
+            }
+            break;
+        }
+        default: break;
+    }
+}</code></pre>
+
+<p>注意视频和音频的不对称：视频的 <code>_try_get_video_track</code> 只在建 Track 成功后才置位（<a class="src" data-path="src/Rtmp/RtmpDemuxer.cpp" data-line="181">RtmpDemuxer.cpp:181</a>），所以会一直重试；音频在第一次尝试前就置位，只试一次。音频包头里的 codec id 是 4 bit 的经典值，Enhanced 音频（codec id 9 = <code>ex_header</code>）在这里不会被映射成 Opus 等编码，这种流的音频识别依赖 metadata 里的 <code>audiocodecid</code>（从代码推断，未实测）。</p>
+
+<p>建好 Track 后，<code>Factory::getRtmpDecoderByTrack</code> 返回编码插件里的解包器。以 H264 为例，它把 AVC sequence header 设为 Track 的 extra data，把普通包按 4 字节长度前缀拆成 NALU，加上 <code>00 00 00 01</code> 起始码输出 <code>Frame</code>，pts = dts + 包里的 24 位 composition time（<a class="src" data-path="ext-codec/H264Rtmp.cpp" data-line="19">H264Rtmp.cpp:19</a>）。打包方向的 <a class="src" data-path="ext-codec/H264Rtmp.cpp" data-line="62">H264RtmpEncoder::inputFrame</a> 用 <code>FrameMerger</code> 把同一时间戳的多个 NALU 合成一个 RTMP 包。编码插件的整体设计见 <a href="02-frame-track-codec.html">02</a>。</p>
+
+<p>解出的 Track 通过 <code>TrackListener</code> 回到 <code>RtmpMediaSourceImp::addTrack</code>，被加进 <code>_muxer</code>，之后的 <code>Frame</code> 就进入 <a href="01-mediasource.html">01</a> 讲的 <code>MediaSink</code> 就绪机制。</p>
+
+<h2>Enhanced RTMP</h2>
+
+<p>经典 RTMP / FLV 的视频 codec id 只有 4 bit，FLV 规范里视频只定义到 H264（7）。H265、AV1、VP8、VP9、Opus 要走 RTMP，有两种扩展方式：一种是给它们分配新的 codec id（H265 = 12 等），代码注释称为"国内扩展"；另一种是 Enhanced RTMP 规范（代码注释里的链接是 <code>github.com/veovera/enhanced-rtmp</code>）：视频首字节最高位置 1 表示扩展头，后面跟 4 字节 fourcc（<code>hvc1</code>、<code>av01</code>……）。zl 两种都支持。</p>
+
+<div class="code-title"><a class="src" data-path="src/Rtmp/Rtmp.h" data-line="146">Rtmp.h:146</a> 两种视频头</div>
+<pre><code>struct RtmpVideoHeaderEnhanced {
+#if __BYTE_ORDER == __BIG_ENDIAN
+    uint8_t enhanced : 1;
+    uint8_t frame_type : 3;
+    uint8_t pkt_type : 4;
+    uint32_t fourcc;
+#else
+    uint8_t pkt_type : 4;
+    uint8_t frame_type : 3;
+    uint8_t enhanced : 1;
+    uint32_t fourcc;
+#endif
+};
+
+struct RtmpVideoHeaderClassic {
+#if __BYTE_ORDER == __BIG_ENDIAN
+    uint8_t frame_type : 4;
+    uint8_t codec_id : 4;
+    uint8_t h264_pkt_type;
+#else
+    uint8_t codec_id : 4;
+    uint8_t frame_type : 4;
+    uint8_t h264_pkt_type;
+#endif
+};</code></pre>
+
+<table>
+<tr><th>编码</th><th>经典 / 国内扩展 codec id</th><th>Enhanced fourcc</th><th>zl 发送时用哪种</th></tr>
+<tr><td>H264</td><td>7</td><td><code>avc1</code></td><td>视频包始终用经典头（<code>H264RtmpEncoder</code>）；但 metadata 的 <code>videocodecid</code> 在 <code>enhanced=1</code> 时写成 fourcc 的整数值</td></tr>
+<tr><td>H265</td><td>12</td><td><code>hvc1</code></td><td>由 <code>rtmp.enhanced</code> 决定（<a class="src" data-path="ext-codec/H265Rtmp.cpp" data-line="118">H265Rtmp.cpp:118</a>）</td></tr>
+<tr><td>AV1 / VP8 / VP9</td><td>13 / 14 / 15</td><td><code>av01</code> / <code>vp08</code> / <code>vp09</code></td><td>由 <code>rtmp.enhanced</code> 决定（<code>VpxRtmp.cpp</code>）</td></tr>
+<tr><td>Opus</td><td>13（音频）</td><td><code>Opus</code></td><td>由 <code>rtmp.enhanced</code> 决定，Enhanced 时音频首字节高 4 位为 9（<code>ex_header</code>）（<code>OpusRtmp.cpp</code>）</td></tr>
+<tr><td>AAC / MP3 / G711</td><td>10 / 2 / 7、8</td><td>—</td><td>始终经典格式</td></tr>
+</table>
+
+<ul>
+  <li><b>接收方向自动识别</b>：<a class="src" data-path="src/Rtmp/Rtmp.cpp" data-line="291">parseVideoRtmpPacket</a> 看首字节最高位决定按哪种头解析；<code>H265RtmpDecoder</code> 第一次收到包时判断一次，之后按对应格式解包（<a class="src" data-path="ext-codec/H265Rtmp.cpp" data-line="23">H265Rtmp.cpp:23</a>）。所以推流端用哪种都能推进来。</li>
+  <li><b>发送方向看配置</b>：<code>rtmp.enhanced</code> 是全局开关，<code>RtmpSession</code> 不读客户端 connect 里的 <code>fourCcList</code>，不会按播放器能力协商。老播放器只认 codec id 12 的 H265 时，要把 <code>enhanced</code> 改成 0。</li>
+  <li><b>客户端声明能力</b>：<code>RtmpPlayer</code> 和 <code>RtmpPusher</code> 的 connect 都带 <code>fourCcList: [av01, vp09, hvc1]</code>（<a class="src" data-path="src/Rtmp/RtmpPusher.cpp" data-line="151">RtmpPusher.cpp:151</a>），这是 Enhanced RTMP 规范里客户端告知服务器支持哪些编码的方式。</li>
+  <li>Enhanced 的 <code>PacketTypeCodedFramesX</code> 表示省略了 3 字节 composition time（等于 0），解包时要区分（<a class="src" data-path="ext-codec/H265Rtmp.cpp" data-line="44">H265Rtmp.cpp:44</a>）。</li>
+</ul>
+
+<h2>客户端：RtmpPlayer、RtmpPusher、FlvPlayer</h2>
+
+<p>这里只讲协议交互；"按 URL 选播放器""拉流代理和断线重连"由 <a href="08-player-pusher.html">08</a> 讲。<code>PlayerBase::createPlayer</code> 遇到 <code>rtmp://</code> 创建 <code>RtmpPlayerImp</code>，<code>rtmps://</code> 套一层 <code>TcpClientWithSSL</code>，<code>http(s)://…flv</code> 创建 <code>FlvPlayerImp</code>（<a class="src" data-path="src/Player/PlayerBase.cpp" data-line="65">PlayerBase.cpp:65</a>）。</p>
+
+<h3>RtmpPlayer</h3>
+
+<ol class="steps">
+  <li><a class="src" data-path="src/Rtmp/RtmpPlayer.cpp" data-line="53">RtmpPlayer::play</a> 从 URL 拆出 app、流名和 tcUrl（流名里含 <code>/</code> 且不在 <code>?</code> 参数里时，第一段并入 app），默认端口 1935（rtmps 为 443），启动播放超时定时器（<code>Client::kTimeoutMS</code>）并连接。</li>
+  <li>TCP 连上后 <code>startClientSession</code> 握手，完成后 <a class="src" data-path="src/Rtmp/RtmpPlayer.cpp" data-line="193">send_connect</a> → <code>_result</code> 回调里 <code>send_createStream</code> → 拿到 stream id 后 <a class="src" data-path="src/Rtmp/RtmpPlayer.cpp" data-line="244">send_play</a>（参数依次是事务号、null、流名、起始时间 <code>-2000</code>）。</li>
+  <li>回调靠两个容器匹配：<code>_result</code> / <code>_error</code> 按事务号查 <code>_map_on_result</code>；<code>onStatus</code> 不按事务号匹配，按顺序从 <code>_deque_on_status</code> 取。play 注册了两个 onStatus 回调（zl 服务端会依次回 Play.Reset、Play.Start），之后多出来的 onStatus，level 是 <code>status</code> 或 <code>warning</code> 就忽略，否则抛异常按失败处理（<a class="src" data-path="src/Rtmp/RtmpPlayer.cpp" data-line="311">onCmd_onStatus</a>）。</li>
+  <li><b>播放成功的判定不是 play 的回复</b>，而是第一个非配置帧的媒体包：
+<div class="code-title"><a class="src" data-path="src/Rtmp/RtmpPlayer.cpp" data-line="354">RtmpPlayer.cpp:354</a> 拿到配置帧之后才算"播放成功"</div>
+<pre><code>void RtmpPlayer::onMediaData_l(RtmpPacket::Ptr chunk_data) {
+    _rtmp_recv_ticker.resetTime();
+    if (!_play_timer) {
+        // 已经触发了onPlayResult事件，直接触发onMediaData事件
+        onRtmpPacket(chunk_data);
+        return;
+    }
+
+    if (chunk_data-&gt;isConfigFrame()) {
+        // 输入配置帧以便初始化完成各个track
+        onRtmpPacket(chunk_data);
+    } else {
+        // 先触发onPlayResult事件，这个时候解码器才能初始化完毕
+        onPlayResult_l(SockException(Err_success, "play rtmp success"), false);
+        // 触发onPlayResult事件后，再把帧数据输入到解码器
+        onRtmpPacket(chunk_data);
+    }
+}</code></pre>
+  这样回调 <code>onPlayResult</code> 时，SPS/PPS 等已经喂给 Track，上层可以立刻拿到完整的 Track 信息。成功后再启动一个媒体接收超时定时器（<code>Client::kMediaTimeoutMS</code>），超时按断线处理。</li>
+  <li>收到 <code>onMetaData</code> 或第一个媒体包时调用 <code>onMetadata</code>，由 <a class="src" data-path="src/Rtmp/RtmpPlayerImp.h" data-line="84">FlvPlayerBase::onCheckMeta_l</a> 创建 <code>RtmpDemuxer</code>。如果拉流代理给播放器设置了 <code>RtmpMediaSource</code>（rtmp 拉流且 <code>rtmp.directProxy=1</code>，<a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="299">PlayerProxy.cpp:299</a>），拉到的 RTMP 包还会原样写进这个源——和推流端 directProxy 是同一个思路。</li>
+</ol>
+
+<h3>RtmpPusher</h3>
+
+<p><code>RtmpPusher</code> 从一个已有的 <code>RtmpMediaSource</code> 读数据转推出去（例如 <code>addStreamPusherProxy</code> API 指定 <code>schema=rtmp</code>）。交互顺序与推流器一样：握手 → SetChunkSize(60000) → <code>connect</code>（带 <code>type: nonprivate</code>、<code>fourCcList</code>）→ <code>createStream</code> → <code>publish(流名, "live")</code>。收到 Publish 成功的 onStatus 后进入 <a class="src" data-path="src/Rtmp/RtmpPusher.cpp" data-line="199">send_metaData</a>：</p>
+<ul>
+  <li>先发 <code>@setDataFrame onMetaData</code> 和所有配置帧，再在源的环形缓冲上 <code>attach</code>，之后读到什么发什么。</li>
+  <li>缓冲里遇到 <code>MSG_DATA</code>（metadata 更新）时补上 <code>@setDataFrame</code> 前缀再发（<a class="src" data-path="src/Rtmp/RtmpPusher.cpp" data-line="233">RtmpPusher.cpp:233</a>）。</li>
+  <li>媒体源被释放时 detach 回调报告错误，由上层（<code>PusherProxy</code>）决定是否重试。</li>
+</ul>
+
+<h3>FlvPlayer</h3>
+
+<p><a class="src" data-path="src/Rtmp/FlvPlayer.cpp" data-line="22">FlvPlayer</a> 是一个 HTTP 客户端：GET 请求，检查状态码是 200 / 206 且 <code>Content-Type</code> 以 <code>video/x-flv</code> 开头，响应体交给 <code>FlvSplitter</code>。<a class="src" data-path="src/Rtmp/FlvSplitter.cpp" data-line="18">FlvSplitter</a> 同样借用 <code>HttpRequestSplitter</code>：先找 13 字节的 FLV 头并校验，之后每次找 11 字节的 tag 头，<code>onRecvHeader</code> 返回"负载长度 + 4"（PreviousTagSize）作为 content 长度，<code>onRecvContent</code> 把负载还原成 <code>RtmpPacket</code>（音频 chunk id 6、视频 7，与服务端发送一致）或解析 script tag 里的 metadata。之后的逻辑与 <code>RtmpPlayer</code> 共用 <code>FlvPlayerBase</code>：同样在第一个非配置包时回调播放成功。</p>
+
+<h2>关键实现细节</h2>
+
+<h3>鉴权回调为什么要切线程</h3>
+
+<p>推流和播放的鉴权结果由 invoker 回调给出，而 invoker 可能在任意线程被调用（WebHook 是在 HTTP 客户端收到响应时调用的）。<code>RtmpSession</code> 所有状态都只能在自己的 poller 线程里改，所以 invoker 里先 <code>weak_ptr::lock()</code> 确认会话还在，再 <code>strong_self-&gt;async(...)</code> 切回会话线程执行真正的逻辑（<a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="205">RtmpSession.cpp:205</a>）。</p>
+
+<p>还有一个不显眼的细节：<code>on_res</code> 一开始就恢复 <code>_now_stream_index</code>。这个成员是"最近一条消息的 stream id"，<code>sendResponse</code> 用它填回复消息的 stream id。等待 hook 的这段时间里可能又收到别的消息把它改掉，所以发命令时先保存、回调时再恢复。<code>token</code>（一个 <code>onceToken</code>）随 lambda 一起被持有，最后一个副本析构时打印"publish 回复时间"日志，用来观察 hook 的耗时。</p>
+
+<h3>推流成功前到达的包</h3>
+
+<p>推流器发出 publish 后通常不等回复就开始发 metadata 和音视频。hook 鉴权是异步的，这段时间里 <code>_push_src</code> 还不存在：</p>
+<ul>
+  <li>metadata 本来就只是暂存（<code>_push_metadata</code>），不受影响。</li>
+  <li>配置帧被存进 <code>_push_config_packets</code>，建源后第一时间补写——丢了配置帧，整路流都没法解码。</li>
+  <li>普通帧直接丢弃，并打印 <code>Rtmp pusher send media packet before handshake completed!</code>。hook 很慢时开头会丢几帧，日志里看到这条一般不用担心。</li>
+  <li>播放会话（有 <code>_ring_reader</code>）发来媒体包会抛异常断开连接。</li>
+</ul>
+
+<h3>断连续推</h3>
+
+<p>推流端网络抖动断开时，如果立刻销毁媒体源，所有播放器都会断开；zl 的做法是延迟一会儿再销毁，期间同一路流重新推上来就接着用原来的源（<a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="41">RtmpSession.cpp:41</a>）：</p>
+<ol>
+  <li><code>onError</code> 中，如果是异常断开（不是 <code>Err_shutdown</code>）且 <code>continue_push_ms</code> 非 0：放弃所有权（<code>_push_src_ownership = nullptr</code>），把 <code>_push_src</code> 移进一个延迟任务的 lambda 里，lambda 什么都不做，只是让源多活 <code>continue_push_ms</code> 毫秒。</li>
+  <li>新推流会话在 <code>on_res</code> 里 <code>MediaSource::find</code> 找到这个源，<code>getOwnership()</code> 成功即接管，播放器的读取器一直挂在原来的环形缓冲上，不会断开。</li>
+  <li><code>deleteStream</code> 时先把 <code>_push_src</code> 置空再回复，注释说明：回复可能触发 broken pipe 直接进 <code>onError</code>，先置空可以避免正常结束也走续推逻辑。</li>
+</ol>
+<p><code>getOwnerPoller</code> 返回推流会话所在的 poller，注释提到"由于支持断连续推，存在 OwnerPoller 变更的可能"——续推的新连接可能落在另一个线程。</p>
+
+<h3>GOP 缓存上限 512 的含义</h3>
+
+<p><code>RTMP_GOP_SIZE</code> 是 512（<a class="src" data-path="src/Rtmp/RtmpMediaSource.h" data-line="25">RtmpMediaSource.h:25</a>），作为环形缓冲的 <code>max_size</code>，单位是"写入次数"。默认不合并写时每个 RTMP 包写一次，所以它限制的是 GOP 缓存里的包数。创建环形缓冲时没有传 <code>max_gop_size</code>，取默认值 1（<a class="src" data-path="3rdpart/ZLToolKit/src/Util/RingBuffer.h" data-line="380">RingBuffer.h:380</a>），即只缓存最近一个 GOP。ZLToolKit 的 <code>_RingStorage::write</code>（<a class="src" data-path="3rdpart/ZLToolKit/src/Util/RingBuffer.h" data-line="165">RingBuffer.h:165</a>）发现缓存的包数超过上限、又没有更早的 GOP 可丢时，会清空全部缓存，并且在下一个关键帧到来之前不再缓存。</p>
+
+<div class="callout warn"><div class="title">长 GOP 会让秒开失效</div>
+<p>粗算：25 fps 视频加 44.1 kHz AAC（每秒约 43 个音频包），每秒约 68 个包，512 个包约 7.5 秒。如果编码器的关键帧间隔比这还长（例如 MPP 把 gop 设成 300、帧率 25，即 12 秒），每个 GOP 的后半段缓存都是空的，这段时间连上来的播放器要等下一个 I 帧才出画面。RK3588 上用 MPP 硬编时，gop 设成帧率的 1~2 倍（1~2 秒）比较稳妥。</p></div>
+
+<h3>超时：handshakeSecond 与 keepAliveSecond</h3>
+
+<p><a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="50">RtmpSession::onManager</a> 由 TcpServer 定期调用：</p>
+<ul>
+  <li><code>handshakeSecond</code>：连接建立后超过这个时间，既没有开始推流（<code>_push_src</code>）也没有开始播放（<code>_ring_reader</code>），就以 <code>illegal connection</code> 断开。它覆盖的不只是握手，还包括鉴权和等流的时间。</li>
+  <li><code>keepAliveSecond</code>：只对推流会话检查"多久没收到数据"。播放会话不检查接收，而是靠构造函数里设置的 socket 发送超时——播放器不读数据、TCP 发送缓冲堵满超过这个时间才断开。</li>
+</ul>
+
+<h3>读代码时容易困惑的几处</h3>
+<ul>
+  <li><b>AMFDecoder 的构造参数</b>：签名是 <code>AMFDecoder(buf, pos, version = 0)</code>。<code>RtmpSession::onRtmpChunk</code>（<a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="511">RtmpSession.cpp:511</a>）和 <code>FlvSplitter</code> 把 <code>type_id == MSG_CMD3 ? 3 : 0</code> 传给了第二个参数 <code>pos</code>（起始偏移），而 <code>RtmpPlayer</code>（<a class="src" data-path="src/Rtmp/RtmpPlayer.cpp" data-line="393">RtmpPlayer.cpp:393</a>）和 <code>RtmpPusher</code> 传给的是第三个参数 <code>version</code>。对常见的 AMF0 消息（type 20 / 18）两者都是 0，没有区别；AMF3 消息（type 17 / 15）在两边的处理方式不一致，本文未实测其效果。</li>
+  <li><b>connect 的 <code>ok</code> 恒为 true</b>：<code>bool ok = true; //(app == APP_NAME);</code> 是早期按 app 名限制的残留，现在任何 app 都接受，鉴权全部推迟到 publish / play。</li>
+  <li><b>同一份代码里 <code>pause(false)</code> 调了两次</b>：<code>sendPlayResponse</code> 在 attach 前后各调一次，无副作用。</li>
+  <li><b>拼写</b>：代码里的 <code>handshark</code>、<code>_fist_stamp</code> 都是原样拼写，搜索时注意。URL 参数原来也拼成了 <code>starPts</code>，现已改为 <code>startPts</code> 并兼容旧写法。</li>
+</ul>
+
+<h2>和其他模块的关系</h2>
+
+<table>
+<tr><th>方向</th><th>模块</th><th>关系</th></tr>
+<tr><td rowspan="5">谁用它</td><td><code>server/main.cpp</code>、<code>api/</code>（<a href="12-mediaserver.html">12</a>、<a href="11-c-api.html">11</a>）</td><td>启动 <code>TcpServer&lt;RtmpSession&gt;</code> / <code>RtmpSessionWithSSL</code>（<a class="src" data-path="server/main.cpp" data-line="435">main.cpp:435</a>，<a class="src" data-path="api/source/mk_common.cpp" data-line="227">mk_rtmp_server_start</a>）；C API 的 <code>mk_flv_recorder_*</code> 使用 <code>FlvRecorder</code></td></tr>
+<tr><td><code>MultiMediaSourceMuxer</code>（<a href="01-mediasource.html">01</a>）</td><td><code>enable_rtmp</code> 时持有一个 <code>RtmpMediaSourceMuxer</code> 作为 RTMP / FLV 输出</td></tr>
+<tr><td><code>HttpSession</code>（<a href="05-http.html">05</a>）</td><td>继承 <code>FlvMuxer</code>，实现 HTTP-FLV / WS-FLV 播放</td></tr>
+<tr><td>播放器 / 推流器工厂、<code>PlayerProxy</code>（<a href="08-player-pusher.html">08</a>）</td><td>按 URL 创建 <code>RtmpPlayerImp</code>、<code>FlvPlayerImp</code>、<code>RtmpPusherImp</code>；rtmp 拉流代理在 directProxy 时直接创建 <code>RtmpMediaSource</code></td></tr>
+<tr><td>WebRTC 等其他协议（<a href="09-webrtc.html">09</a>、<a href="10-srt.html">10</a>）</td><td>不直接依赖；它们推进来的流经 <code>MultiMediaSourceMuxer</code> 自动获得 RTMP / FLV 输出</td></tr>
+<tr><td rowspan="4">它用谁</td><td><code>MediaSource</code>、<code>MultiMediaSourceMuxer</code>、<code>MediaSink</code>（<a href="01-mediasource.html">01</a>）</td><td>注册 / 查找源、转其他协议、Track 就绪机制、<code>PacketCache</code> 合并写</td></tr>
+<tr><td><code>Factory</code> 与编码插件（<a href="02-frame-track-codec.html">02</a>）</td><td><code>getRtmpEncoderByTrack</code> / <code>getRtmpDecoderByTrack</code> / <code>getAmfByCodecId</code> / <code>getVideoTrackByAmf</code>；具体打包解包在 <code>ext-codec/*Rtmp.cpp</code></td></tr>
+<tr><td><code>NoticeCenter</code> 广播 → WebHook（<a href="12-mediaserver.html">12</a>）</td><td><code>kBroadcastMediaPublish</code>（<code>on_publish</code>）、<code>kBroadcastMediaPlayed</code>（<code>on_play</code>）、<code>kBroadcastFlowReport</code>（<code>on_flow_report</code>）</td></tr>
+<tr><td>ZLToolKit</td><td><code>Session</code> / <code>TcpClient</code>、<code>RingBuffer</code>、<code>ResourcePool</code>（缓存发送用的小 buffer）</td></tr>
+<tr><td>对照阅读</td><td>RTSP（<a href="03-rtsp.html">03</a>）</td><td>结构几乎一一对应：<code>RtspSession</code> ↔ <code>RtmpSession</code>，<code>RtspMediaSourceImp</code> ↔ <code>RtmpMediaSourceImp</code>，两边都有 <code>directProxy</code>。区别是 RTSP 协议自带 Digest / Basic 认证（额外的 <code>kBroadcastOnGetRtspRealm</code> / <code>kBroadcastOnRtspAuth</code>），RTMP 没有，只能靠 URL 参数 + <code>on_publish</code> / <code>on_play</code></td></tr>
+</table>
+
+<h2>相关配置项</h2>
+
+<p>默认值以 <code>conf/config.ini</code> 为准；"读取位置"指使用该值的代码。</p>
+
+<table>
+<tr><th>配置项</th><th>默认值</th><th>作用</th><th>代码中读取的位置</th></tr>
+<tr><td><code>rtmp.port</code></td><td>1935</td><td>RTMP 监听端口，0 表示不启动</td><td><a class="src" data-path="server/main.cpp" data-line="338"></a></td></tr>
+<tr><td><code>rtmp.sslport</code></td><td>0</td><td>RTMPS 监听端口。代码内置默认值是 19350（<a class="src" data-path="server/main.cpp" data-line="100">main.cpp:100</a>），但 config.ini 里写的是 0，即默认不开</td><td><a class="src" data-path="server/main.cpp" data-line="339"></a></td></tr>
+<tr><td><code>rtmp.handshakeSecond</code></td><td>15</td><td>连接后这么多秒内仍未开始推流或播放就断开</td><td><a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="51"></a></td></tr>
+<tr><td><code>rtmp.keepAliveSecond</code></td><td>15</td><td>推流端多久没数据就断开；同时作为 socket 发送超时</td><td><a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="21"></a>、<a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="52"></a></td></tr>
+<tr><td><code>rtmp.directProxy</code></td><td>1</td><td>推流 / 拉流的原始 RTMP 包直接给 RTMP / FLV 播放器；为 0 时由 <code>MultiMediaSourceMuxer</code> 重新打包</td><td><a class="src" data-path="src/Rtmp/RtmpMediaSourceImp.cpp" data-line="97"></a>、<a class="src" data-path="src/Rtmp/RtmpMediaSourceImp.cpp" data-line="110"></a>、<a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="299"></a></td></tr>
+<tr><td><code>rtmp.enhanced</code></td><td>1</td><td>H265 / Opus / VP8 / VP9 / AV1 打包时用 Enhanced RTMP（fourcc）还是国内扩展 codec id</td><td><a class="src" data-path="src/Extension/Factory.cpp" data-line="245"></a>、<a class="src" data-path="ext-codec/H265Rtmp.cpp" data-line="113"></a>、<a class="src" data-path="ext-codec/OpusRtmp.cpp" data-line="56"></a>、<a class="src" data-path="ext-codec/VpxRtmp.cpp" data-line="73"></a></td></tr>
+<tr><td><code>protocol.enable_rtmp</code></td><td>1</td><td>其他协议推进来的流是否转出 RTMP / FLV</td><td><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="247"></a>（经 <code>ProtocolOption</code>）</td></tr>
+<tr><td><code>protocol.rtmp_demand</code></td><td>0</td><td>按需转 RTMP：有 RTMP / FLV 观众时才打包</td><td><a class="src" data-path="src/Rtmp/RtmpMediaSourceMuxer.h" data-line="56"></a></td></tr>
+<tr><td><code>protocol.continue_push_ms</code></td><td>15000</td><td>推流异常断开后保留媒体源的时间，期间可续推</td><td><a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="190"></a>、<a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="41"></a></td></tr>
+<tr><td><code>general.mergeWriteMS</code></td><td>0</td><td>合并写毫秒数。&gt;0 时关闭 TCP_NODELAY、开启 MSG_MORE，并按时间攒包写入环形缓冲</td><td><a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="620"></a>、<a class="src" data-path="src/Common/PacketCache.h" data-line="89"></a></td></tr>
+<tr><td><code>general.flowThreshold</code></td><td>1024</td><td>会话断开时流量超过这么多 KB 才广播流量事件</td><td><a class="src" data-path="src/Rtmp/RtmpSession.cpp" data-line="34"></a></td></tr>
+<tr><td><code>general.maxStreamWaitMS</code></td><td>15000</td><td>播放的流不存在时最多等待的毫秒数</td><td><a class="src" data-path="src/Common/MediaSource.cpp" data-line="402"></a></td></tr>
+<tr><td><code>hook.on_publish</code> / <code>hook.on_play</code></td><td>空</td><td>推流 / 播放鉴权的 WebHook 地址；需要 <code>hook.enable=1</code></td><td><a class="src" data-path="server/WebHook.cpp" data-line="385"></a>、<a class="src" data-path="server/WebHook.cpp" data-line="419"></a></td></tr>
+</table>
+
+<h2>动手验证与调试</h2>
+
+<p>以下命令用你的板子：zl 跑在 <code>192.168.1.63</code>，RTMP 端口 1935，HTTP 端口 8080。<code>secret</code> 换成你 config.ini 里 <code>[api] secret</code> 的值。</p>
+
+<h3>推流与播放</h3>
+<pre><code># Mac 上用 ffmpeg 推一个文件（-c copy 不转码）
+ffmpeg -re -stream_loop -1 -i test.mp4 -c copy -f flv rtmp://192.168.1.63/live/test
+
+# RTMP 播放
+ffplay rtmp://192.168.1.63/live/test
+# HTTP-FLV 播放（注意端口是 HTTP 的 8080）
+ffplay http://192.168.1.63:8080/live/test.live.flv
+# 不写 .live.flv 后缀的等价写法
+ffplay "http://192.168.1.63:8080/live/test?schema=rtmp"
+
+# 看 metadata：title 字段应为 "Streamed by ZLMediaKit(...)"
+ffprobe rtmp://192.168.1.63/live/test</code></pre>
+
+<p>板子上用 MPP 硬编推 RTMP（与你之前推 RTSP 的管线类似，只是换成 flvmux + rtmp sink；<code>rtmpsink</code> / <code>rtmp2sink</code> 需要对应的 gst 插件，以板子上 <code>gst-inspect-1.0</code> 的结果为准，本文未在板子上核实）：</p>
+<pre><code>gst-launch-1.0 videotestsrc is-live=true ! video/x-raw,width=1280,height=720,framerate=25/1 \
+  ! mpph264enc ! h264parse ! flvmux streamable=true \
+  ! rtmpsink location="rtmp://127.0.0.1/live/gst"</code></pre>
+
+<p>验证"一路流进来，所有协议都能拉"：用 gst 推 RTSP 到 <code>live/cam</code>，然后直接 <code>ffplay rtmp://192.168.1.63/live/cam</code>——这时 RTMP 数据来自 <code>RtmpMediaSourceMuxer</code> 重新打的包，而不是 directProxy。</p>
+
+<h3>用 API 观察</h3>
+<pre><code># 列出所有 rtmp schema 的源（directProxy=1 时 RTMP 推流产生的源 originType 为 rtmp_push）
+curl -s "http://192.168.1.63:8080/index/api/getMediaList?secret=你的secret&amp;schema=rtmp"
+
+# 把本地流转推到另一个 RTMP 服务器（走 RtmpPusher）
+curl -s "http://192.168.1.63:8080/index/api/addStreamPusherProxy?secret=你的secret&amp;schema=rtmp&amp;vhost=__defaultVhost__&amp;app=live&amp;stream=test&amp;dst_url=rtmp://另一台服务器/live/test"</code></pre>
+
+<h3>日志关键字</h3>
+<p><code>MediaServer</code> 默认日志等级是 Debug（<code>-l 1</code>）。想看 chunk 层的 Trace 日志，用 <code>-l 0</code> 启动。</p>
+<table>
+<tr><th>关键字</th><th>等级</th><th>含义</th></tr>
+<tr><td><code>publish 回复时间</code> / <code>play 回复时间</code></td><td>Debug</td><td>鉴权 + 找源花了多久，hook 慢时这里会很大</td></tr>
+<tr><td><code>RTMP推流器(</code> / <code>RTMP播放器(</code></td><td>Warn</td><td>会话断开，附原因和持续时间</td></tr>
+<tr><td><code>Rtmp pusher send media packet before handshake completed!</code></td><td>Warn</td><td>鉴权完成前收到媒体包（见上文）</td></tr>
+<tr><td><code>Already publishing</code></td><td>Warn</td><td>同名流已存在，推流被拒（出现在"RTMP推流器(…)断开:"日志的原因里）</td></tr>
+<tr><td><code>check rtmp complex handshark success!</code></td><td>Info</td><td>复杂握手校验成功</td></tr>
+<tr><td><code>MSG_SET_CHUNK:</code>、<code>MSG_WIN_SIZE:</code>、<code>CONTROL_STREAM_BEGIN:</code></td><td>Trace</td><td>协议控制消息</td></tr>
+<tr><td><code>unhandled message:</code></td><td>Warn</td><td>收到 zl 不处理的消息类型（带十六进制内容）</td></tr>
+<tr><td><code>flv播放器一般只支持H264和AAC编码</code></td><td>Warn</td><td>HTTP-FLV 播放非 H264 / AAC 的流</td></tr>
+<tr><td><code>Rtmp video codec not supported</code></td><td>Warn</td><td>不认识的视频 codec id / fourcc</td></tr>
+</table>
+
+<h3>抓包</h3>
+<ul>
+  <li>Wireshark 的 RTMP 解析器名叫 <b>RTMPT</b>，显示过滤器填 <code>rtmpt</code>，可以直接看到 connect / publish / onStatus 的 AMF 内容、每个 chunk 的 fmt 和 csid。端口不是 1935 时在"Decode As"里指定。</li>
+  <li>看服务端发出的包会发现每条消息的第一个 chunk 都是 fmt 0、chunk size 是 60000，与上文"发包"一节一致。</li>
+  <li>HTTP-FLV 用 <code>curl -s http://192.168.1.63:8080/live/test.live.flv | head -c 64 | xxd</code> 可以看到开头的 <code>46 4c 56 01</code>（"FLV" + 版本 1）和后面的 onMetaData script tag。</li>
+</ul>
+
+<h2>读源码建议顺序</h2>
+<ol>
+  <li><code>Rtmp.h</code>：常量、<code>RtmpHeader</code>、<code>RtmpPacket</code>、编码枚举。先建立"消息 / chunk / 包"的概念。</li>
+  <li><code>amf.h</code>：只看接口，知道怎么编解码就够了。</li>
+  <li><code>RtmpProtocol.cpp</code>：<code>onSearchPacketTail</code> → <code>handle_C0C1</code> → <code>handle_C2</code> → <code>handle_rtmp</code> → <code>handle_chunk</code> → <code>sendRtmp</code>。复杂握手的 HMAC 细节可以跳过。</li>
+  <li><code>RtmpSession.cpp</code>：<code>onRtmpChunk</code> → <code>onProcessCmd</code> → <code>onCmd_connect</code> → <code>onCmd_publish</code> → <code>onCmd_play</code> / <code>doPlay</code> / <code>sendPlayResponse</code> → <code>onError</code> / <code>onManager</code>。</li>
+  <li><code>RtmpMediaSource.h</code> + <code>RtmpMediaSourceImp.cpp</code>：三要素、注册时机、directProxy。</li>
+  <li><code>RtmpDemuxer.cpp</code> + <code>ext-codec/H264Rtmp.cpp</code>：包 → Frame。</li>
+  <li><code>RtmpMuxer.cpp</code> + <code>RtmpMediaSourceMuxer.h</code>：Frame → 包，按需打包。</li>
+  <li><code>FlvMuxer.cpp</code> + <code>HttpSession::checkLiveStreamFlv</code>：HTTP-FLV。</li>
+  <li>客户端：<code>RtmpPlayer.cpp</code> → <code>RtmpPlayerImp.h</code> → <code>RtmpPusher.cpp</code> → <code>FlvSplitter.cpp</code> / <code>FlvPlayer.cpp</code>。最后再回头看 <code>Rtmp.cpp</code> 里的 <code>parseVideoRtmpPacket</code> 和 <code>ext-codec/H265Rtmp.cpp</code> 理解 Enhanced RTMP。</li>
+</ol>
+
+</main>
+</body>
+</html>

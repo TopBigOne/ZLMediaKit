@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .rail { stroke: #8c959f; stroke-width: 1.2; fill: none; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="440" fill="#ffffff"/>
+  <rect class="lane" x="10" y="10" width="940" height="200" rx="8"/>
+  <text class="h" x="20" y="30">RTP 方向：RtspMuxer::inputFrame → H264RtpEncoder（RtspMuxer::addTrack 时由 Factory 创建）</text>
+  <rect class="key" x="20" y="44" width="200" height="60" rx="6"/>
+  <text class="tm" x="30" y="64">H264RtpEncoder</text>
+  <text class="sm" x="30" y="81">inputFrame</text>
+  <text class="s" x="30" y="96">SPS / PPS 只缓存，不直接发</text>
+  <rect class="box" x="245" y="44" width="210" height="60" rx="6"/>
+  <text class="tm" x="255" y="64">_last_frame</text>
+  <text class="s" x="255" y="81">pts 变化时发上一帧并打 mark</text>
+  <text class="s" x="255" y="96">lowLatency=1 时每个都立即发</text>
+  <rect class="box" x="480" y="44" width="200" height="60" rx="6"/>
+  <text class="tm" x="490" y="64">inputFrame_l</text>
+  <text class="sm" x="490" y="81">insertConfigFrame</text>
+  <text class="s" x="490" y="96">关键帧前先发 SPS、PPS</text>
+  <rect class="box" x="705" y="44" width="235" height="60" rx="6"/>
+  <text class="tm" x="715" y="64">packRtp</text>
+  <text class="sm" x="715" y="81">len + 3 &lt;= MTU - 12 ?</text>
+  <text class="s" x="715" y="96">是：小包；否：FU-A 分片</text>
+  <rect class="box" x="705" y="130" width="235" height="60" rx="6"/>
+  <text class="tm" x="715" y="150">packRtpFu</text>
+  <text class="s" x="715" y="167">FU indicator + FU header</text>
+  <text class="s" x="715" y="182">按 MTU 切片，最后一片带 mark</text>
+  <rect class="box" x="480" y="130" width="200" height="60" rx="6"/>
+  <text class="tm" x="490" y="150">packRtpSmallFrame</text>
+  <text class="sm" x="490" y="167">h264_stap_a=1：STAP-A</text>
+  <text class="sm" x="490" y="182">h264_stap_a=0：单 NALU</text>
+  <rect class="ring" x="245" y="130" width="210" height="45" rx="6"/>
+  <text class="tm" x="255" y="150">RtpCodec::inputRtp</text>
+  <text class="s" x="255" y="167">写进 RtpRing</text>
+  <rect class="box" x="20" y="130" width="200" height="45" rx="6"/>
+  <text class="tm" x="30" y="150">RtspMediaSource</text>
+  <text class="s" x="30" y="167">RTSP / WebRTC 播放读这个环</text>
+  <path class="lnb" d="M220,74 L243,74"/>
+  <path class="lnb" d="M455,74 L478,74"/>
+  <path class="lnb" d="M680,74 L703,74"/>
+  <path class="ln" d="M822,104 L822,128"/>
+  <path class="ln" d="M740,104 C740,118 600,116 600,128"/>
+  <path class="lnb" d="M480,152 L457,152"/>
+  <path class="lnb" d="M822,190 V198 H350 V177"/>
+  <path class="lnb" d="M245,152 L222,152"/>
+  <rect class="lane" x="10" y="225" width="940" height="200" rx="8"/>
+  <text class="h" x="20" y="245">RTMP 方向：RtmpMuxer::inputFrame → H264RtmpEncoder（RtmpMuxer::addTrack 时由 Factory 创建）</text>
+  <rect class="key" x="20" y="259" width="200" height="60" rx="6"/>
+  <text class="tm" x="30" y="279">H264RtmpEncoder</text>
+  <text class="sm" x="30" y="296">inputFrame</text>
+  <text class="s" x="30" y="311">新建 RtmpPacket，预留 5 字节</text>
+  <rect class="box" x="245" y="259" width="210" height="60" rx="6"/>
+  <text class="tm" x="255" y="279">FrameMerger</text>
+  <text class="sm" x="255" y="296">mp4_nal_size</text>
+  <text class="s" x="255" y="311">同一时间戳的 NALU 合成一帧</text>
+  <rect class="box" x="480" y="259" width="200" height="60" rx="6"/>
+  <text class="tm" x="490" y="279">输出回调</text>
+  <text class="s" x="490" y="296">填 flags、包类型、cts</text>
+  <text class="s" x="490" y="311">time_stamp = dts</text>
+  <rect class="ring" x="705" y="259" width="235" height="45" rx="6"/>
+  <text class="tm" x="715" y="279">RtmpCodec::inputRtmp</text>
+  <text class="s" x="715" y="296">写进 RtmpRing</text>
+  <rect class="box" x="705" y="345" width="235" height="45" rx="6"/>
+  <text class="tm" x="715" y="365">RtmpMediaSource</text>
+  <text class="s" x="715" y="382">RTMP / HTTP-FLV 播放读这个环</text>
+  <rect class="box" x="480" y="345" width="200" height="60" rx="6"/>
+  <text class="tm" x="490" y="365">makeConfigPacket</text>
+  <text class="s" x="490" y="382">addTrackCompleted 时调用一次</text>
+  <text class="s" x="490" y="397">getExtraData：AVC 配置包</text>
+  <rect class="box" x="245" y="345" width="210" height="60" rx="6"/>
+  <text class="tm" x="255" y="365">数据格式</text>
+  <text class="s" x="255" y="382">每个 NALU 前写 4 字节长度</text>
+  <text class="s" x="255" y="397">（AVCC），直接写进包 buffer</text>
+  <path class="lnb" d="M220,289 L243,289"/>
+  <path class="lnb" d="M455,289 L478,289"/>
+  <path class="lnb" d="M680,289 L703,289"/>
+  <path class="lnb" d="M822,304 L822,343"/>
+  <path class="ln" d="M680,375 H692 V306 H703"/>
+  <path class="ln" d="M350,319 L350,343"/>
+</svg>

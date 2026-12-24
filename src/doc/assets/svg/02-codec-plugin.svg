@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 330" width="960" height="330" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .rail { stroke: #8c959f; stroke-width: 1.2; fill: none; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="330" fill="#ffffff"/>
+  <rect class="lane" x="10" y="10" width="290" height="305" rx="8"/>
+  <text class="h" x="20" y="30">① 静态初始化（main 之前）</text>
+  <rect class="box" x="20" y="44" width="270" height="60" rx="6"/>
+  <text class="tm" x="30" y="64">REGISTER_CODEC(xxx_plugin)</text>
+  <text class="s" x="30" y="81">Factory.cpp 里 14 行，一个插件一行</text>
+  <text class="s" x="30" y="96">extern 引用插件，链接器必须拉入 .o</text>
+  <rect class="box" x="20" y="134" width="270" height="60" rx="6"/>
+  <text class="tm" x="30" y="154">onceToken 回调</text>
+  <text class="sm" x="30" y="171">getPendingCodecPlugins()</text>
+  <text class="s" x="30" y="186">.push_back(&amp;plugin)，只记地址</text>
+  <rect class="ring" x="20" y="224" width="270" height="60" rx="6"/>
+  <text class="tm" x="30" y="244">pending 列表</text>
+  <text class="sm" x="30" y="261">vector&lt;const CodecPlugin *&gt;</text>
+  <text class="s" x="30" y="276">函数内 static，避开初始化顺序问题</text>
+  <path class="ln" d="M155,104 L155,132"/>
+  <path class="ln" d="M155,194 L155,222"/>
+  <rect class="lane" x="310" y="10" width="320" height="305" rx="8"/>
+  <text class="h" x="320" y="30">② 第一次查找时注册（只执行一次）</text>
+  <rect class="key" x="320" y="44" width="300" height="60" rx="6"/>
+  <text class="tm" x="330" y="64">getCodecPlugin(codec)</text>
+  <text class="s" x="330" y="81">Factory 的每个函数都先调它</text>
+  <text class="s" x="330" y="96">函数内 static 引用，lambda 只跑一次</text>
+  <rect class="box" x="320" y="134" width="300" height="60" rx="6"/>
+  <text class="tm" x="330" y="154">Factory::registerPlugin</text>
+  <text class="s" x="330" y="171">遍历 pending 列表，逐个登记</text>
+  <text class="sm" x="330" y="186">日志 Load codec: H264 ...</text>
+  <rect class="ring" x="320" y="224" width="300" height="60" rx="6"/>
+  <text class="tm" x="330" y="244">插件表 getCodecPlugins()</text>
+  <text class="sm" x="330" y="261">unordered_map&lt;int, CodecPlugin*&gt;</text>
+  <text class="s" x="330" y="276">以后每次查找只做一次 find</text>
+  <path class="ln" d="M470,104 L470,132"/>
+  <path class="ln" d="M470,194 L470,222"/>
+  <path class="ln" d="M290,254 C305,254 300,164 318,164"/>
+  <rect class="lane" x="640" y="10" width="310" height="305" rx="8"/>
+  <text class="h" x="650" y="30">③ Factory 按 codec id 查表</text>
+  <rect class="key" x="650" y="44" width="290" height="60" rx="6"/>
+  <text class="tm" x="660" y="64">Factory::getTrackBySdp 等</text>
+  <text class="s" x="660" y="81">先由 SDP / AMF / 参数得到 codec id</text>
+  <text class="s" x="660" y="96">再 getCodecPlugin(codec)</text>
+  <rect class="box" x="650" y="134" width="135" height="60" rx="6"/>
+  <text class="tm" x="660" y="154">命中</text>
+  <text class="s" x="660" y="171">调插件的函数指针</text>
+  <text class="s" x="660" y="186">如 h264_plugin</text>
+  <rect class="box" x="805" y="134" width="135" height="60" rx="6"/>
+  <text class="tm" x="815" y="154">未命中</text>
+  <text class="s" x="815" y="171">退回通用实现</text>
+  <text class="s" x="815" y="186">部分函数会告警</text>
+  <rect class="box" x="650" y="224" width="290" height="60" rx="6"/>
+  <text class="tm" x="660" y="244">通用实现</text>
+  <text class="sm" x="660" y="261">CommonRtpEncoder / Decoder</text>
+  <text class="s" x="660" y="276">Audio/VideoTrackImp、FrameFromPtr</text>
+  <path class="ln" d="M717,104 L717,132"/>
+  <path class="ln" d="M872,104 L872,132"/>
+  <path class="ln" d="M872,194 L872,222"/>
+  <path class="ln" d="M650,74 L622,74"/>
+</svg>

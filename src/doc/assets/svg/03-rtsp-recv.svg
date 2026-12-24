@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 390" width="960" height="390" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .t    { font-size: 13px; fill: #1f2328; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .life { stroke: #c4ccd4; stroke-width: 1; stroke-dasharray: 4 4; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="390" fill="#ffffff"/>
+  <text class="h" x="20" y="26">TCP interleaved</text>
+  <rect class="box" x="20" y="36" width="120" height="60" rx="6"/>
+  <text class="tm" x="30" y="62.0">TCP 连接</text>
+  <text class="s" x="30" y="78.0">信令与 $ 包混发</text>
+  <rect class="box" x="164" y="36" width="220" height="60" rx="6"/>
+  <text class="tm" x="174" y="54.0">RtspSplitter</text>
+  <text class="sm" x="174" y="70.0">onSearchPacketTail_l</text>
+  <text class="s" x="174" y="86.0">首字节 $ 且已 SETUP(TCP)</text>
+  <rect class="box" x="408" y="36" width="222" height="60" rx="6"/>
+  <text class="tm" x="418" y="54.0">RtspSession::onRtpPacket</text>
+  <text class="s" x="418" y="70.0">偶数通道 RTP：按 PT 找 track</text>
+  <text class="s" x="418" y="86.0">奇数通道 RTCP → onRtcpPacket</text>
+  <path class="ln" d="M140,66 L162,66"/>
+  <path class="ln" d="M384,66 L406,66"/>
+  <text class="h" x="20" y="126">UDP 单播</text>
+  <rect class="box" x="20" y="136" width="120" height="60" rx="6"/>
+  <text class="tm" x="30" y="162.0">UDP 端口对</text>
+  <text class="s" x="30" y="178.0">每个 track 一对</text>
+  <rect class="box" x="164" y="136" width="220" height="60" rx="6"/>
+  <text class="tm" x="174" y="154.0">startListenPeerUdpData</text>
+  <text class="s" x="174" y="170.0">只收 RTSP 对端 IP 的包</text>
+  <text class="s" x="174" y="186.0">async 切回会话线程</text>
+  <rect class="box" x="408" y="136" width="222" height="60" rx="6"/>
+  <text class="tm" x="418" y="154.0">onRcvPeerUdpData</text>
+  <text class="s" x="418" y="170.0">偶数 RTP / 奇数 RTCP</text>
+  <text class="s" x="418" y="186.0">首包记下对端 NAT 地址</text>
+  <path class="ln" d="M140,166 L162,166"/>
+  <path class="ln" d="M384,166 L406,166"/>
+  <rect class="key" x="668" y="86" width="272" height="60" rx="6"/>
+  <text class="tm" x="678" y="104.0">RtpMultiReceiver</text>
+  <text class="sm" x="678" y="120.0">handleOneRtp(track_idx, ...)</text>
+  <text class="s" x="678" y="136.0">每个 track 一个 RtpTrackImp</text>
+  <path class="lnb" d="M630,66 L648,66 L648,106 L666,106"/>
+  <path class="lnb" d="M630,166 L648,166 L648,126 L666,126"/>
+  <path class="lnb" d="M804,146 L804,222 L130,222 L130,246"/>
+  <rect class="box" x="20" y="248" width="220" height="60" rx="6"/>
+  <text class="tm" x="30" y="266.0">RtpTrack::inputRtp</text>
+  <text class="s" x="30" y="282.0">查长度、版本、PT、SSRC</text>
+  <text class="s" x="30" y="298.0">拷贝并在前面加 4 字节 $ 头</text>
+  <rect class="ring" x="264" y="248" width="196" height="60" rx="6"/>
+  <text class="tm" x="274" y="266.0">PacketSortor</text>
+  <text class="sm" x="274" y="282.0">sortPacket(seq, rtp)</text>
+  <text class="s" x="274" y="298.0">按 seq 重排，处理回绕</text>
+  <rect class="key" x="484" y="248" width="210" height="60" rx="6"/>
+  <text class="tm" x="494" y="266.0">RtspSession</text>
+  <text class="sm" x="494" y="282.0">onRtpSorted</text>
+  <text class="sm" x="494" y="298.0">_push_src-&gt;onWrite()</text>
+  <rect class="box" x="718" y="248" width="222" height="60" rx="6"/>
+  <text class="tm" x="728" y="266.0">RtspMediaSourceImp</text>
+  <text class="s" x="728" y="282.0">解复用 + 写 RTSP 环</text>
+  <text class="s" x="728" y="298.0">（见图 1）</text>
+  <path class="lnb" d="M240,278 L262,278"/>
+  <path class="lnb" d="M460,278 L482,278"/>
+  <path class="lnb" d="M694,278 L716,278"/>
+  <path class="ln" d="M130,308 L130,330"/>
+  <rect class="box" x="20" y="332" width="420" height="46" rx="6"/>
+  <text class="tm" x="30" y="351.0">onBeforeRtpSorted → updateRtcpContext</text>
+  <text class="s" x="30" y="367.0">排序前先交给 RtcpContextForRecv 统计 seq、抖动；每 5 秒回一个 RR</text>
+  <text class="s" x="470" y="350">TCP 不会乱序，排序器基本直通；UDP 丢包时最多等 1 秒 / 256 个</text>
+  <text class="s" x="470" y="366">序号 / 1024 个包就跳过缺口，日志里出现 "packet dropped"。</text>
+</svg>

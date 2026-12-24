@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 484" width="960" height="484" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .t    { font-size: 13px; fill: #1f2328; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .life { stroke: #c4ccd4; stroke-width: 1; stroke-dasharray: 4 4; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="484" fill="#ffffff"/>
+  <rect class="lane" x="10" y="10" width="940" height="118" rx="8"/>
+  <text class="h" x="20" y="28">发起查找的线程（例如 RTSP 播放连接）</text>
+  <rect class="box" x="20" y="50" width="170" height="62" rx="6"/>
+  <text class="tm" x="30" y="77.0">播放 record/... URL</text>
+  <text class="s" x="30" y="93.0">RTSP / RTMP / FLV 等</text>
+  <rect class="box" x="210" y="50" width="210" height="62" rx="6"/>
+  <text class="tm" x="220" y="69.0">MediaSource 查找</text>
+  <text class="sm" x="220" y="85.0">find_l</text>
+  <text class="s" x="220" y="101.0">没找到、from_mp4、不是 hls</text>
+  <rect class="key" x="440" y="50" width="230" height="62" rx="6"/>
+  <text class="tm" x="450" y="69.0">createFromMP4</text>
+  <text class="s" x="450" y="85.0">app 必须等于 [record] appName</text>
+  <text class="s" x="450" y="101.0">new MP4Reader，再 startReadMP4</text>
+  <rect class="box" x="690" y="50" width="250" height="62" rx="6"/>
+  <text class="tm" x="700" y="69.0">MP4Reader 构造 / setup</text>
+  <text class="s" x="700" y="85.0">关闭 enable_mp4 / enable_hls</text>
+  <text class="sm" x="700" y="101.0">MultiMP4Demuxer::openMP4</text>
+  <path class="ln" d="M190,81 L208,81"/>
+  <path class="ln" d="M420,81 L438,81"/>
+  <path class="ln" d="M670,81 L688,81"/>
+  <path class="ln" d="M555,112 L555,150 L115,150 L115,206"/>
+  <text class="s" x="563" y="140">startReadMP4</text>
+  <rect class="lane" x="10" y="164" width="940" height="270" rx="8"/>
+  <text class="h" x="940" y="182" text-anchor="end">WorkThreadPool 的 poller：定时器每 sampleMS（默认 500ms）触发一次</text>
+  <rect class="box" x="20" y="208" width="190" height="62" rx="6"/>
+  <text class="tm" x="30" y="227.0">startReadMP4</text>
+  <text class="s" x="30" y="243.0">调用线程先读到轨道就绪</text>
+  <text class="s" x="30" y="259.0">再在后台 poller 开 Timer</text>
+  <rect class="key" x="230" y="208" width="270" height="62" rx="6"/>
+  <text class="tm" x="240" y="227.0">readSample</text>
+  <text class="sm" x="240" y="243.0">while _last_dts &lt; getCurrentStamp()</text>
+  <text class="s" x="240" y="259.0">读出的帧交给 muxer-&gt;inputFrame</text>
+  <rect class="box" x="540" y="208" width="220" height="62" rx="6"/>
+  <text class="tm" x="550" y="227.0">MultiMediaSourceMuxer</text>
+  <text class="s" x="550" y="243.0">app = record 的新流</text>
+  <text class="s" x="550" y="259.0">生成 RTSP / RTMP / ... 源</text>
+  <rect class="box" x="780" y="208" width="160" height="62" rx="6"/>
+  <text class="tm" x="790" y="235.0">播放器</text>
+  <text class="s" x="790" y="251.0">从各协议的环里读</text>
+  <path class="ln" d="M210,239 L228,239"/>
+  <path class="ln" d="M500,239 L538,239"/>
+  <path class="ln" d="M760,239 L778,239"/>
+  <rect class="box" x="20" y="320" width="210" height="62" rx="6"/>
+  <text class="tm" x="30" y="339.0">seekTo / speed / pause</text>
+  <text class="s" x="30" y="355.0">RTSP Range/Scale、API 调到这里</text>
+  <text class="s" x="30" y="371.0">改变 getCurrentStamp 的结果</text>
+  <rect class="box" x="260" y="320" width="250" height="62" rx="6"/>
+  <text class="tm" x="270" y="339.0">MultiMP4Demuxer::readFrame</text>
+  <text class="s" x="270" y="355.0">多个 mp4 首尾拼成一条时间轴</text>
+  <text class="s" x="270" y="371.0">makeFrame：长度前缀改回起始码</text>
+  <rect class="box" x="580" y="320" width="360" height="62" rx="6"/>
+  <text class="tm" x="590" y="339.0">eof</text>
+  <text class="s" x="590" y="355.0">fileRepeat 时 seekTo(0) 从头再播</text>
+  <text class="s" x="590" y="371.0">否则 readSample 返回 false，定时器停止</text>
+  <path class="ln" d="M240,320 L240,272"/>
+  <path class="ln" d="M330,270 L330,318"/>
+  <text class="s" x="338" y="302">readFrame</text>
+  <path class="ln" d="M430,320 L430,272"/>
+  <text class="s" x="438" y="302">Frame</text>
+  <path class="ln" d="M485,270 L485,296 L700,296 L700,318"/>
+  <text class="s" x="708" y="312">读到文件尾</text>
+  <text class="s" x="20" y="408">当前时刻 = _seek_to + !_paused × _speed × 自上次 seek 的毫秒数；每次醒来把 dts 落后于它的帧全部送出。</text>
+  <text class="s" x="20" y="426">没人看时：app 为 record 的流不发“无人观看”事件，直接关闭。</text>
+  <text class="s" x="20" y="452">路径 = {mp4_save_path}/{app}/{stream}；是目录时，目录下所有 .mp4 按文件名排序拼成一条时间轴。</text>
+  <text class="s" x="20" y="470">另一个入口：HTTP API loadMP4File 可以加载任意路径的 MP4，自己指定 vhost/app/stream。</text>
+</svg>

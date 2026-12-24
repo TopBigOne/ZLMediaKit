@@ -1,0 +1,907 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WebRTC · zl 源码导读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+
+<h1>WebRTC</h1>
+<div class="page-meta">对应代码：<code>master@d6ee9d41</code> · 涉及目录：<code>webrtc/</code>（另引用 <code>server/WebApi.cpp</code>、<code>server/main.cpp</code>、<code>www/webrtc/</code>）</div>
+
+<p class="lead">
+ZLMediaKit（zl）的 <code>webrtc/</code> 让浏览器不装插件就能推流和播放。zl 在这里扮演的是“媒体服务器那一端”：浏览器把 offer SDP 用 HTTP POST 过来，zl 回 answer SDP，然后浏览器主动连 zl 的 UDP 8000 端口，依次完成 ICE、DTLS、SRTP，开始收发 RTP。
+推上来的 RTP 原样写进一个 <code>RtspMediaSource</code>，播放时又从 <code>RtspMediaSource</code> 的环形缓冲里读 RTP 发出去，所以 WebRTC 和 RTSP 共享同一份 RTP（见 <a href="03-rtsp.html">03</a>）。
+本篇先讲一次连接怎么建立，再讲收包怎么找到连接、推流和播放的数据路径，最后讲 NACK / TWCC 等可靠性机制。
+</p>
+
+<h2>职责与位置</h2>
+
+<p>先说结论：<b>一个 WebRTC 连接在 zl 里就是一个 <code>WebRtcTransportImp</code> 子类对象</b>。推流是 <code>WebRtcPusher</code>，播放是 <code>WebRtcPlayer</code>，对讲是 <code>WebRtcTalk</code>，调试用的回显是 <code>WebRtcEchoTest</code>。它们都由 HTTP 接口创建，由 UDP / TCP 8000 端口上的 <code>WebRtcSession</code> 喂数据。除此之外，<code>webrtc/</code> 还有作为客户端去拉别人 WebRTC 流的代理播放器 / 推流器、一个 WebSocket 信令服务器和一个 STUN/TURN 服务器，这三样默认都不启用或只在调用相应 API 时才工作。</p>
+
+<p>本篇会用到这些术语，各用一句话解释：</p>
+<table>
+<tr><th>术语</th><th>一句话解释</th></tr>
+<tr><td>SDP offer / answer</td><td>双方用文本描述“我支持哪些编码、用什么端口、密钥指纹是多少”。浏览器发 offer，zl 回 answer。</td></tr>
+<tr><td>ICE / STUN</td><td>ICE 是找通路的过程：一方用 STUN Binding Request 去探测对方的某个地址，对方回 Binding Success，探通了就选这条路。</td></tr>
+<tr><td>ICE-Lite</td><td>精简版 ICE：只回答别人的探测，自己不发起探测。zl 作为服务器时就是 Lite，answer 里带 <code>a=ice-lite</code>。</td></tr>
+<tr><td>ufrag / pwd</td><td>ICE 的用户名片段和密码。STUN 包的 USERNAME 写成“对方 ufrag:自己 ufrag”，zl 正是靠它识别是哪个连接。</td></tr>
+<tr><td>DTLS</td><td>跑在 UDP 上的 TLS。WebRTC 用它做一次握手，目的只是协商出 SRTP 的密钥；证书指纹写在 SDP 的 <code>a=fingerprint</code> 里。</td></tr>
+<tr><td>SRTP / SRTCP</td><td>加密的 RTP / RTCP。DTLS 握手完成后，所有媒体包都用它加解密。</td></tr>
+<tr><td>SCTP / DataChannel</td><td>DTLS 之上再跑一层 SCTP，就是 DataChannel，用来传任意消息。zl 依赖第三方库 usrsctp 实现，可选。</td></tr>
+<tr><td>NACK / RTX</td><td>NACK 是接收方说“这几个 seq 丢了，重发”；RTX 是专门承载重传包的一路 RTP（单独的 pt 和 ssrc，载荷前 2 字节是原 seq）。</td></tr>
+<tr><td>TWCC / REMB</td><td>两种带宽反馈。TWCC 是接收方把每个包的到达时间报回去，由发送方估带宽；REMB 是接收方直接告诉发送方“最多发多少码率”。</td></tr>
+<tr><td>Simulcast</td><td>同一路视频推多种分辨率，每路用 rid（RTP 扩展头）区分。</td></tr>
+<tr><td>WHIP / WHEP</td><td>用一次 HTTP POST 交换 SDP 的标准推流 / 播放协议，成功返回 201，<code>Location</code> 头给出删除会话用的地址。</td></tr>
+</table>
+
+<div class="layers">
+  <div class="layer">
+    <div class="box"><b>server/WebApi.cpp</b><small>/index/api/webrtc、whip、whep、delete_webrtc</small></div>
+    <div class="box"><b>WebRtcSignalingSession</b><small>WebSocket 信令（P2P 房间），默认端口 0 不启用</small></div>
+    <div class="box"><b>IceSession</b><small>STUN / TURN 服务，默认端口 0 不启用</small></div>
+  </div>
+  <div class="layer">
+    <div class="box"><b>WebRtcPusher · WebRtcPlayer · WebRtcTalk · WebRtcEchoTest · WebRtcPlayerClient</b><small>业务角色：决定收还是发、数据接到哪个 MediaSource</small></div>
+  </div>
+  <div class="layer">
+    <div class="box key"><b>WebRtcTransportImp</b><small>RTP / RTCP 处理、track 映射、NACK、TWCC、RTX、Simulcast</small></div>
+    <div class="box"><b>Sdp.h/.cpp</b><small>RtcSession 解析 SDP，RtcConfigure 生成 answer</small></div>
+  </div>
+  <div class="layer">
+    <div class="box"><b>WebRtcTransport</b><small>把 ICE、DTLS、SRTP、SCTP 串起来，按包类型分流</small></div>
+  </div>
+  <div class="layer">
+    <div class="box"><b>IceAgent / StunPacket</b><small>自研</small></div>
+    <div class="box"><b>DtlsTransport</b><small>取自 mediasoup，依赖 OpenSSL</small></div>
+    <div class="box"><b>SrtpSession</b><small>取自 mediasoup，依赖 libsrtp</small></div>
+    <div class="box"><b>SctpAssociation</b><small>取自 mediasoup，依赖 usrsctp（可选）</small></div>
+  </div>
+  <div class="layer">
+    <div class="box"><b>WebRtcSession</b><small>UDP / TCP 8000 端口上的会话，只负责把字节交给 transport</small></div>
+    <div class="box"><b>RtspMediaSource</b><small>推流写进去、播放从这里读，见 <a href="01-mediasource.html">01</a> / <a href="03-rtsp.html">03</a></small></div>
+  </div>
+</div>
+
+<p>“取自 mediasoup”的说法来自 <a class="src" data-path="webrtc/readme.md" data-line="1">webrtc/readme.md</a>：<code>DtlsTransport</code>、<code>SrtpSession</code>、<code>SctpAssociation</code> 三组文件从 MediaSoup 提取并做了裁剪。ICE / STUN / TURN、SDP、NACK、TWCC 是 zl 自己写的。</p>
+
+<h3>编译开关</h3>
+<p><code>ENABLE_WEBRTC</code> 默认 ON，但 <a class="src" data-path="webrtc/CMakeLists.txt" data-line="25"></a> 找不到 libsrtp 或者没开 OpenSSL 时会自动关掉 WebRTC，只打一行 <code>srtp 未找到</code> 警告，不会报错——编出来的 MediaServer 没有 8000 端口，<code>/index/api/webrtc</code> 也不存在。DataChannel 另由 <code>ENABLE_SCTP</code> 控制（<a class="src" data-path="webrtc/CMakeLists.txt" data-line="41"></a>），找不到 usrsctp 时只是不定义 <code>ENABLE_SCTP</code> 宏。</p>
+
+<div class="callout warn"><div class="title">你的 RK3588 构建：没有 DataChannel</div>
+<p>板子上的 zl 链接的是自己交叉编译的 libsrtp 2.6.0，sysroot 里没有 usrsctp，所以 WebRTC 音视频正常，DataChannel 不可用。表现有三处：浏览器 offer 里带了 <code>m=application</code> 时，answer 里这一行的端口被置 0，日志打印 <code>answer sdp忽略application mline, 请安装usrsctp后再测试datachannel功能</code>（<a class="src" data-path="webrtc/Sdp.cpp" data-line="2132"></a>）；调用 <code>sendDatachannel</code> 只会打印 <code>WebRTC datachannel disabled!</code>（<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="727"></a>）；因此 <code>/index/api/broadcastMessage</code> 发给 WebRTC 播放器的消息也到不了浏览器。</p></div>
+
+<p>相关配置都在 <code>conf/config.ini</code> 的 <code>[rtc]</code> 段（<a class="src" data-path="conf/config.ini" data-line="589"></a>），完整表格见文末“配置项”。</p>
+
+<h2>文件地图</h2>
+
+<table>
+<tr><th>文件</th><th>主要类</th><th>职责</th></tr>
+<tr><td><code>WebRtcTransport.h/.cpp</code></td><td><code>WebRtcTransport</code>、<code>WebRtcTransportImp</code>、<code>WebRtcTransportManager</code>、<code>WebRtcPluginManager</code></td><td>核心。连接对象、包分流、RTP/RTCP 处理、按 ufrag 查连接、按 type 创建连接；<code>[rtc]</code> 配置项也定义在这里</td></tr>
+<tr><td><code>WebRtcSession.h/.cpp</code></td><td><code>WebRtcSession</code></td><td>8000 端口上的 UDP / TCP 会话，按 STUN USERNAME 找到 transport 后把数据交给它</td></tr>
+<tr><td><code>WebRtcPusher.h/.cpp</code></td><td><code>WebRtcPusher</code>、<code>WebRtcPlayerClient</code></td><td>浏览器推流（写 RtspMediaSourceImp）；作为客户端拉别人的流</td></tr>
+<tr><td><code>WebRtcPlayer.h/.cpp</code></td><td><code>WebRtcPlayer</code>、<code>H264BFrameFilter</code></td><td>浏览器播放：从 RtspMediaSource 的环读 RTP 发出去；可选 B 帧过滤</td></tr>
+<tr><td><code>WebRtcTalk.h/.cpp</code></td><td><code>WebRtcTalk</code></td><td>对讲：收浏览器的音频交给 RtpSender，同时把 RTSP 源播放给浏览器</td></tr>
+<tr><td><code>WebRtcEchoTest.h/.cpp</code></td><td><code>WebRtcEchoTest</code></td><td>收到什么回什么，只在 Debug 构建里注册</td></tr>
+<tr><td><code>Sdp.h/.cpp</code>、<code>RtpMap.h</code></td><td><code>RtcSession</code>、<code>RtcMedia</code>、<code>RtcConfigure</code></td><td>SDP 解析 / 生成、编码协商、answer 生成</td></tr>
+<tr><td><code>IceTransport.hpp/.cpp</code>、<code>StunPacket.hpp/.cpp</code></td><td><code>IceAgent</code>、<code>IceServer</code>、<code>StunPacket</code></td><td>ICE 状态机、STUN / TURN 报文</td></tr>
+<tr><td><code>DtlsTransport.hpp/.cpp</code></td><td><code>DtlsTransport</code></td><td>DTLS 握手、证书和指纹、导出 SRTP 密钥（mediasoup）</td></tr>
+<tr><td><code>SrtpSession.hpp/.cpp</code></td><td><code>SrtpSession</code></td><td>libsrtp 封装（mediasoup）</td></tr>
+<tr><td><code>SctpAssociation.hpp/.cpp</code></td><td><code>SctpAssociationImp</code></td><td>DataChannel，整个文件被 <code>#ifdef ENABLE_SCTP</code> 包住（mediasoup）</td></tr>
+<tr><td><code>Nack.h/.cpp</code></td><td><code>NackList</code>、<code>NackContext</code></td><td>发送侧重传缓存；接收侧生成 NACK</td></tr>
+<tr><td><code>TwccContext.h/.cpp</code></td><td><code>TwccContext</code></td><td>接收侧生成 TWCC 反馈</td></tr>
+<tr><td><code>RtpExt.h/.cpp</code></td><td><code>RtpExt</code>、<code>RtpExtContext</code></td><td>RTP 扩展头（mid、rid、transport-cc 等）的解析和改写</td></tr>
+<tr><td><code>WebRtcClient.h/.cpp</code>、<code>WebRtcProxyPlayer*</code>、<code>WebRtcProxyPusher*</code></td><td><code>WebRtcClient</code>、<code>WebRTCUrl</code></td><td>zl 作为客户端：<code>webrtc://</code> 拉流 / 推流（WHEP/WHIP 或 WebSocket 信令）</td></tr>
+<tr><td><code>WebRtcSignaling*.h/.cpp</code>、<code>IceSession.*</code></td><td><code>WebRtcSignalingSession</code>、<code>WebRtcSignalingPeer</code>、<code>IceSession</code></td><td>P2P 用的 WebSocket 信令服务器 / 客户端，STUN/TURN 服务器</td></tr>
+</table>
+
+<h2>类关系</h2>
+
+<pre class="diagram">
+                  WebRtcInterface                      (getAnswerSdp / getIdentifier ...)
+                    ^         ^
+      WebRtcException         WebRtcTransport          ICE + DTLS + SRTP (+ SCTP)
+                                    ^                  listener of IceAgent / DtlsTransport
+                                    |
+                            WebRtcTransportImp         RTP/RTCP, NACK, TWCC, tracks
+          +-----------+-------------+-------------+------------------+
+          |           |             |             |                  |
+    WebRtcPusher  WebRtcPlayer  WebRtcTalk  WebRtcEchoTest  WebRtcPlayerClient
+    (+MediaSourceEvent)                                     (used by WebRtcProxyPlayer)
+
+  WebRtcTransportManager : map&lt;ufrag, weak_ptr&lt;WebRtcTransportImp&gt;&gt;
+  WebRtcPluginManager    : map&lt;type, Plugin&gt;   "push" / "play" / "talk" / "echo"
+  WebRtcSession          : toolkit::Session + HttpRequestSplitter, holds shared_ptr to transport
+</pre>
+
+<p>声明位置：<a class="src" data-path="webrtc/WebRtcTransport.h" data-line="248">WebRtcTransport</a>、<a class="src" data-path="webrtc/WebRtcTransport.h" data-line="1057">WebRtcTransportImp</a>、<a class="src" data-path="webrtc/WebRtcTransport.h" data-line="1389">WebRtcTransportManager</a>、<a class="src" data-path="webrtc/WebRtcTransport.h" data-line="1460">WebRtcPluginManager</a>。两个枚举决定连接的行为：<a class="src" data-path="webrtc/WebRtcTransport.h" data-line="257">Role</a>（<code>PEER</code> 表示 zl 是被叫，<code>CLIENT</code> 表示 zl 主动去连别人）和 <a class="src" data-path="webrtc/WebRtcTransport.h" data-line="273">SignalingProtocols</a>（<code>WHEP_WHIP</code> 或 <code>WEBSOCKET</code>）。浏览器通过 HTTP 接口来的连接一律是 <code>PEER + WHEP_WHIP</code>。</p>
+
+<p>生命周期要注意一点：<code>WebRtcTransportImp</code> 在 <code>onCreate</code> 里调用 <a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="2221">registerSelf</a>，用成员 <code>_self</code> 强引用自己，同时把 weak_ptr 登记到 <code>WebRtcTransportManager</code>。所以 HTTP 请求返回以后、浏览器还没连上来之前，连接对象也不会被释放；它只会在 <a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="2203">onShutdown</a> 里 <code>unrefSelf()</code> 后被释放，常见触发是超时（见“超时与连接迁移”）。</p>
+
+<h2>主流程一：建立连接</h2>
+
+<p>WHEP 播放和 WHIP 推流的建立过程完全一样，区别只在第 ① 段选哪个插件。图 1 画的是 WHEP 播放：</p>
+
+<figure class="svg-fig">
+  <img src="assets/svg/09-webrtc-setup.svg" alt="浏览器 POST offer 到 WebApi，经 negotiateSdp 和 play_plugin 创建 WebRtcPlayer 并生成 answer；随后浏览器向 8000 端口发 STUN，WebRtcSession 按 ufrag 找到 WebRtcPlayer 完成 ICE；再完成 DTLS 握手，建立 SRTP 后开始收发媒体">
+  <figcaption>图 1 · 一个 WebRTC 播放连接的建立：HTTP 交换 SDP → ICE → DTLS → SRTP</figcaption>
+</figure>
+
+<h3>① HTTP 交换 SDP</h3>
+
+<ol class="steps">
+  <li><b>入口</b>：<code>/index/api/webrtc?app=..&amp;stream=..&amp;type=play|push|talk|echo</code>，HTTP body 就是 offer SDP。这个接口<b>不校验 secret</b>，鉴权靠 on_play / on_publish hook。WHIP / WHEP 走 <a class="src" data-path="server/WebApi.cpp" data-line="2260">/index/api/whip</a> 和 <a class="src" data-path="server/WebApi.cpp" data-line="2261">/index/api/whep</a>，逻辑相同，只是回 201 + <code>application/sdp</code>，并在 <code>Location</code> 头里给出 <code>/index/api/delete_webrtc?id=..&amp;token=..</code>，客户端对它发 DELETE 即可挂断（<a class="src" data-path="server/WebApi.cpp" data-line="2263"></a>）。</li>
+</ol>
+
+<div class="code-title"><a class="src" data-path="server/WebApi.cpp" data-line="2210">WebApi.cpp:2210</a> /index/api/webrtc：拿 type 选插件，拿到连接对象后立即生成 answer</div>
+<pre><code>    api_regist("/index/api/webrtc",[](API_ARGS_STRING_ASYNC){
+        CHECK_ARGS("type");
+        auto type = allArgs["type"];
+        auto offer = allArgs.args;
+        CHECK(!offer.empty(), "http body(webrtc offer sdp) is empty");
+
+        auto &amp;session = static_cast&lt;Session&amp;&gt;(sender);
+        auto args = std::make_shared&lt;WebRtcArgsImp&lt;std::string&gt;&gt;(allArgs, sender.getIdentifier());
+<span class="hl">        WebRtcPluginManager::Instance().negotiateSdp(session, type, *args, [invoker, val, offer, headerOut](const WebRtcInterface &amp;exchanger) mutable {</span>
+            auto &amp;handler = const_cast&lt;WebRtcInterface &amp;&gt;(exchanger);
+            try {
+<span class="hl">                val["sdp"] = handler.getAnswerSdp(offer);</span>
+                val["id"] = exchanger.getIdentifier();
+                val["type"] = "answer";
+                invoker(200, headerOut, val.toStyledString());
+            } catch (std::exception &amp;ex) {
+                val["code"] = API::Exception;
+                val["msg"] = ex.what();
+                invoker(200, headerOut, val.toStyledString());
+            }
+        });
+    });</code></pre>
+
+<div class="callout warn"><div class="title">出错时 HTTP 状态码仍是 200</div>
+<p><code>/index/api/webrtc</code> 失败时返回的是 200 + <code>{"code":-400,"msg":"..."}</code>（<code>API::Exception</code>），不是 4xx。排查时要看 JSON 里的 <code>code</code> 和 <code>msg</code>。WHIP / WHEP 失败则返回 406 + 纯文本。</p></div>
+
+<ol class="steps" start="2">
+  <li><b>选插件</b>：<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="2285">WebRtcPluginManager::negotiateSdp</a> 第一次被调用时才注册插件（<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="2482">registerWebrtcPluginOnce</a>）：<code>push</code>、<code>play</code>、<code>talk</code> 总是注册，<code>echo</code> 只在没定义 <code>NDEBUG</code> 的 Debug 构建里注册——Release 版选 echo 会得到 <code>the type can not supported</code>。</li>
+  <li><b>鉴权并创建连接</b>：<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="2376">play_plugin</a> 先广播 <code>kBroadcastMediaPlayed</code>（就是 on_play hook），通过后把 schema 改成 <code>rtsp</code> 去找源——<b>WebRTC 播放的永远是 RTSP 源</b>——找到后再把 schema 改回 <code>rtc</code>，让后续 hook 能区分协议。<code>url</code> 参数来自 <a class="src" data-path="server/WebApi.h" data-line="372">WebRtcArgsImp::getUrl</a>，形如 <code>rtc://Host/app/stream?原参数&amp;session=会话id</code>。</li>
+</ol>
+
+<div class="code-title"><a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="2378">WebRtcTransport.cpp:2378</a> play_plugin：用 RTSP 源创建 WebRtcPlayer</div>
+<pre><code>    MediaInfo info(args["url"]);
+    auto session_ptr = static_pointer_cast&lt;Session&gt;(sender.shared_from_this());
+    Broadcast::AuthInvoker invoker = [cb, info, session_ptr](const string &amp;err) mutable {
+        if (!err.empty()) {
+            cb(WebRtcException(SockException(Err_other, err)));
+            return;
+        }
+
+        // webrtc播放的是rtsp的源
+<span class="hl">        info.schema = RTSP_SCHEMA;</span>
+<span class="hl">        MediaSource::findAsync(info, session_ptr, [=](const MediaSource::Ptr &amp;src_in) mutable {</span>
+            auto src = dynamic_pointer_cast&lt;RtspMediaSource&gt;(src_in);
+            if (!src) {
+                cb(WebRtcException(SockException(Err_other, "stream not found")));
+                return;
+            }
+            // 还原成rtc，目的是为了hook时识别哪种播放协议
+            info.schema = "rtc";
+<span class="hl">            auto rtc = Type::create(EventPollerPool::Instance().getPoller(), src, info,</span>
+<span class="hl">                WebRtcTransport::Role::PEER, WebRtcTransport::SignalingProtocols::WHEP_WHIP);</span>
+            cb(*rtc);
+        });
+    };</code></pre>
+
+<ol class="steps" start="4">
+  <li><b>推流的插件</b>：<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="2315">push_plugin</a> 广播 <code>kBroadcastMediaPublish</code>（on_publish hook），然后找同名 RTSP 源：不存在就新建一个 <code>RtspMediaSourceImp</code>；存在且是 <code>RtspMediaSourceImp</code> 并能拿到所有权（上一个推流者断开后还在 <code>continue_push_ms</code> 等待期内）就接着用；否则返回 <code>already publishing</code>。最后 <code>push_src-&gt;setListener(rtc)</code>，让 <code>WebRtcPusher</code> 成为这个源的事件监听者（关流、观看人数等）。</li>
+  <li><b>设置连接参数</b>：插件回调里先执行监听器 <a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="2414">setWebRtcArgs</a>：把 HTTP <code>Host</code> 头里的 IP 记成 <code>_local_ip</code>（不是 IP 或是 127.0.0.1 则忽略），读 <code>preferred_tcp</code>、<code>remb_bitrate</code>、<code>cand_udp</code>、<code>cand_tcp</code> 这些 URL 参数。</li>
+  <li><b>生成 answer</b>：<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="864">getAnswerSdp</a> 解析 offer、记下对方的 DTLS 指纹、让子类填写 <code>RtcConfigure</code>（播放是 sendonly，推流是 recvonly），再由 <code>RtcConfigure::createAnswer</code> 生成 answer，最后在 <a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="1203">onCheckAnswer</a> 里填上 IP、端口和我方 ssrc。</li>
+</ol>
+
+<div class="code-title"><a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="864">WebRtcTransport.cpp:864</a> getAnswerSdp：解析 offer → 配置 → 生成 answer</div>
+<pre><code>std::string WebRtcTransport::getAnswerSdp(const string &amp;offer) {
+    try {
+        // 1. 解析远端 offer → 子类校验 → 合法性检查 → 记录远端 DTLS 指纹（握手时校验对端证书）
+        // // 解析offer sdp ////
+        _offer_sdp = std::make_shared&lt;RtcSession&gt;();
+        _offer_sdp-&gt;loadFrom(offer);
+        onCheckSdp(SdpType::offer, *_offer_sdp);
+        _offer_sdp-&gt;checkValid();
+<span class="hl">        setRemoteDtlsFingerprint(SdpType::offer, *_offer_sdp);</span>
+
+        // 2. 由子类填充本端能力（ICE 凭据、指纹、编码偏好、candidate、方向等）
+        // // sdp 配置 ////
+        RtcConfigure configure;
+<span class="hl">        onRtcConfigure(configure);</span>
+
+        // 3. 与 offer 求交集生成 answer，子类改写地址/SSRC，写入码率限制后再做合法性检查
+        // // 生成answer sdp ////
+<span class="hl">        _answer_sdp = configure.createAnswer(*_offer_sdp);</span>
+        onCheckSdp(SdpType::answer, *_answer_sdp);
+        setSdpBitrate(*_answer_sdp);
+        _answer_sdp-&gt;checkValid();
+        return _answer_sdp-&gt;toString();</code></pre>
+
+<h3>编码协商：按偏好顺序挑，挑不到就把这一路设为 inactive</h3>
+
+<p><a class="src" data-path="webrtc/Sdp.cpp" data-line="2105">RtcConfigure::matchMedia</a> 对 offer 里的每个 m-line 单独协商。外层循环按偏好顺序遍历 zl 支持的编码，内层在 offer 的 payload 里找第一个编码相同、规格也匹配的。偏好顺序默认来自配置 <code>preferredCodecA</code> / <code>preferredCodecV</code>；<b>播放时</b> <a class="src" data-path="webrtc/Sdp.cpp" data-line="2290">setPlayRtspInfo</a> 会把偏好列表换成 RTSP 源实际的编码，只剩一个。</p>
+
+<div class="code-title"><a class="src" data-path="webrtc/Sdp.cpp" data-line="2137">Sdp.cpp:2137</a> matchMedia：先严格匹配，失败后依次放宽 profile、codec</div>
+<pre><code>    for (auto &amp;codec : configure.preferred_codec) {
+        if (offer_media.ice_lite &amp;&amp; configure.ice_lite) {
+            WarnL &lt;&lt; "answer sdp配置为ice_lite模式，与offer sdp中的ice_lite模式冲突";
+            continue;
+        }
+        const RtcCodecPlan *selected_plan = nullptr;
+        for (auto &amp;plan : offer_media.plan) {
+            // 先检查编码格式是否为偏好
+<span class="hl">            if (check_codec &amp;&amp; getCodecId(plan.codec) != codec) {</span>
+                continue;
+            }
+            // 命中偏好的编码格式,然后检查规格
+<span class="hl">            if (check_profile &amp;&amp; !onCheckCodecProfile(plan, codec)) {</span>
+                continue;
+            }
+            // 找到中意的codec
+            selected_plan = &amp;plan;
+            break;
+        }
+        if (!selected_plan) {
+            // offer中该媒体的所有的codec都不支持
+            continue;
+        }
+    <span class="c">// ...</span>
+    if (check_profile) {
+        // 如果是由于检查profile导致匹配失败，那么重试一次，且不检查profile
+        check_profile = false;
+        goto RETRY;
+    }
+
+    if (check_codec) {
+        // 如果是由于检查codec导致匹配失败，那么重试一次，且不检查codec
+<span class="hl">        check_codec = false;</span>
+        goto RETRY;
+    }</code></pre>
+
+<p>注意最后一次重试 <code>check_codec = false</code>：这时会随便选 offer 里第一个 payload，但方向被设成 <code>inactive</code>（<a class="src" data-path="webrtc/Sdp.cpp" data-line="2189"></a>）。也就是说<b>编码对不上不会报错，而是那一路静默无数据</b>。两个常见情形：</p>
+<ul>
+  <li>RTSP 源的音频是 AAC（<code>mpeg4-generic</code>）。浏览器的 offer 里没有 AAC，所以音频 m-line 被设成 inactive，画面正常但没有声音。</li>
+  <li>RTSP 源是 H.265，而浏览器的 offer 里没有 H.265：视频 inactive。浏览器是否支持 H.265 WebRTC 取决于浏览器版本和硬件，本篇<b>未核实</b>；以 chrome://webrtc-internals 里看到的 offer 为准。</li>
+</ul>
+<p>H.264 的规格检查只比较 <code>profile-level-id</code> 字符串（<a class="src" data-path="webrtc/Sdp.cpp" data-line="2330"></a>）。对不上时会退到“不查 profile”的第二轮，选 offer 里第一个 H.264 payload，一般仍能播放。<code>packetization-mode</code> 则在 <a class="src" data-path="webrtc/Sdp.cpp" data-line="2363">onSelectPlan</a> 里改成与 RTSP 源一致。</p>
+
+<h3>answer 里的 candidate 和 IP</h3>
+
+<p>zl 的 answer 里固定带 <code>a=ice-lite</code>（<a class="src" data-path="webrtc/Sdp.cpp" data-line="1707"></a>），并直接列出 host candidate，浏览器拿到 answer 就知道该连哪个地址。candidate 的地址按下面的优先级决定：</p>
+
+<div class="code-title"><a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="1291">WebRtcTransport.cpp:1291</a> WebRtcTransportImp::onRtcConfigure：URL 参数 &gt; externIP &gt; Host 头 &gt; 自动取网卡 IP</div>
+<pre><code>void WebRtcTransportImp::onRtcConfigure(RtcConfigure &amp;configure) const {
+    WebRtcTransport::onRtcConfigure(configure);
+    // 1. 信令参数（cand_udp / cand_tcp）指定了 candidate：只使用这些
+<span class="hl">    if (!_cands.empty()) {</span>
+        for (auto &amp;cand : _cands) {
+            configure.addCandidate(cand);
+        }
+        return;
+    }
+
+    // 2. 仅 WHEP_WHIP 信令在 answer 中直接携带服务端 candidate（WebSocket P2P 模式走 trickle）
+    //P2P的不直接在answer中返回candication
+    if (getSignalingProtocols() == SignalingProtocols::WHEP_WHIP) {
+
+        GET_CONFIG(uint16_t, local_udp_port, Rtc::kPort);
+        GET_CONFIG(uint16_t, local_tcp_port, Rtc::kTcpPort);
+        // 添加接收端口candidate信息
+        GET_CONFIG_FUNC(std::vector&lt;std::string&gt;, extern_ips, Rtc::kExternIP, [](string str) {
+            std::vector&lt;std::string&gt; ret;
+            if (str.length()) {
+                ret = split(str, ",");
+            }
+            translateIPFromEnv(ret);
+            return ret;
+        });
+<span class="hl">        if (extern_ips.empty()) {</span>
+            // 2.1 未配置 externIP：使用信令 Host IP（或本机 IP），UDP 优先级 120，TCP 为 115（优先 TCP 时 125）
+<span class="hl">            std::string local_ip = _local_ip.empty() ? SockUtil::get_local_ip() : _local_ip;</span>
+            if (local_udp_port) {
+                configure.addCandidate(*makeIceCandidate(local_ip, local_udp_port, 120, "udp"));
+            }
+            if (local_tcp_port) {
+                configure.addCandidate(*makeIceCandidate(local_ip, local_tcp_port, _preferred_tcp ? 125 : 115, "tcp"));
+            }</code></pre>
+
+<p>所以在局域网直接用 IP 访问时（例如 <code>http://192.168.1.63:8080</code>），candidate 就是 Host 头里的 <code>192.168.1.63</code>，不用配 <code>externIP</code>。用域名访问、或者 zl 在 NAT / Docker 后面时，Host 头里拿不到可用 IP，就会退到 <code>SockUtil::get_local_ip()</code>；板子上有多块网卡时它可能选错，浏览器会一直卡在 ICE checking。这时设 <code>[rtc] externIP</code>（可逗号分隔多个，可写 <code>$ENV</code> 环境变量）最稳。<code>m=</code> 行里的 IP 和端口也由 <code>onCheckAnswer</code> 用同样规则改写（<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="1220"></a>）。</p>
+
+<div class="callout warn"><div class="title">端口映射必须一一对应</div>
+<p>answer 里写的端口就是配置的 <code>port</code> / <code>tcpPort</code>（默认都是 8000）。zl 在 NAT 后面时，外网映射端口必须和它一致，否则浏览器连的是错误端口（config.ini 的注释里也强调了这一点）。</p></div>
+
+<h3>② ICE：用 STUN USERNAME 找到连接</h3>
+
+<p>浏览器拿到 answer 后向 candidate 地址发 STUN Binding Request。USERNAME 属性是“服务器 ufrag:浏览器 ufrag”，服务器 ufrag 就是 transport 的 <code>_identifier</code>（<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="367">WebRtcTransport 构造函数</a>里生成，格式是 base64(本机 IP + UDP 端口 + TCP 端口) 去掉 <code>=</code> 后加 <code>/</code> 和自增序号，见 <a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="160">getServerPrefix</a>；构造函数的注释说它“只执行一次”，实际每次构造都会调用）。它同时也是 <code>/index/api/webrtc</code> 返回的 <code>id</code>。下一节讲 UDP 包怎么靠它找到连接；找到之后，<a class="src" data-path="webrtc/IceTransport.cpp" data-line="1695">IceAgent::handleBindingRequest</a> 回 Binding Success：</p>
+
+<div class="code-title"><a class="src" data-path="webrtc/IceTransport.cpp" data-line="1732">IceTransport.cpp:1732</a> handleBindingRequest：带 USE-CANDIDATE 时直接完成 ICE</div>
+<pre><code>    auto response = packet-&gt;createSuccessResponse();
+    response-&gt;setUfrag(_ufrag);
+    response-&gt;setPassword(_password);
+
+    sockaddr_storage peer_addr;
+    if (!pair-&gt;get_relayed_addr(peer_addr)) {
+        pair-&gt;get_peer_addr(peer_addr);
+    }
+
+    // Add XOR-MAPPED-ADDRESS.
+    auto attr_xor_mapped_address = std::make_shared&lt;StunAttrXorMappedAddress&gt;(response-&gt;getTransactionId());
+    attr_xor_mapped_address-&gt;setAddr(peer_addr);
+    response-&gt;addAttribute(std::move(attr_xor_mapped_address));
+
+<span class="hl">    if (packet-&gt;hasAttribute(StunAttribute::Type::USE_CANDIDATE)) {</span>
+<span class="hl">        if (getRole() == Role::Controlled) {</span>
+<span class="hl">            _nominated_response = response;</span>
+<span class="hl">            onCompleted(pair);</span>
+        }
+    } else {
+        sendPacket(response, pair);
+        tryTriggerredCheck(pair);
+    }
+</code></pre>
+
+<p>zl 作为 <code>PEER</code> 时是 Controlled 角色，在 WHEP/WHIP 模式下用 Lite 实现（<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="376">onCreate</a>）。Lite 不做 candidate 校验，浏览器提名（USE-CANDIDATE）的那条路直接被选中（<a class="src" data-path="webrtc/IceTransport.cpp" data-line="2098">onCompleted</a>），随后回调 <code>onIceTransportCompleted</code>。</p>
+
+<h3>③ DTLS 与 ④ SRTP</h3>
+
+<p>answer 里 DTLS 角色按 <a class="src" data-path="webrtc/Sdp.cpp" data-line="1927">mathDtlsRole</a> 取：浏览器 offer 写 <code>actpass</code> 时 zl 回 <code>passive</code>，也就是 zl 当 DTLS server、等浏览器发 ClientHello。ICE 完成后开始 DTLS，握手成功后用导出的密钥建两个 <code>SrtpSession</code>：</p>
+
+<div class="code-title"><a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="501">WebRtcTransport.cpp:501</a> ICE 完成 → 按角色跑 DTLS → DTLS 完成 → 建 SRTP，开始收发</div>
+<pre><code>void WebRtcTransport::onIceTransportCompleted() {
+    InfoL &lt;&lt; getIdentifier();
+    <span class="c">// ...</span>
+    if ((getRole() == Role::PEER &amp;&amp; _answer_sdp-&gt;media[0].role == DtlsRole::passive)
+        || (getRole() == Role::CLIENT &amp;&amp; _answer_sdp-&gt;media[0].role == DtlsRole::active)) {
+<span class="hl">        _dtls_transport-&gt;Run(RTC::DtlsTransport::Role::SERVER);</span>
+    } else {
+        _dtls_transport-&gt;Run(RTC::DtlsTransport::Role::CLIENT);
+    }
+}
+<span class="c">// ...</span>
+void WebRtcTransport::OnDtlsTransportConnected(
+    const RTC::DtlsTransport *dtlsTransport, RTC::SrtpSession::CryptoSuite srtpCryptoSuite, uint8_t *srtpLocalKey,
+    size_t srtpLocalKeyLen, uint8_t *srtpRemoteKey, size_t srtpRemoteKeyLen, std::string &amp;remoteCert) {
+    InfoL &lt;&lt; getIdentifier();
+    // 1. 用 DTLS-SRTP 导出的密钥建立收发两个方向的 SRTP 会话；此后 inputSockData / sendRtpPacket 才开始处理媒体
+<span class="hl">    _srtp_session_send = std::make_shared&lt;RTC::SrtpSession&gt;(</span>
+        RTC::SrtpSession::Type::OUTBOUND, srtpCryptoSuite, srtpLocalKey, srtpLocalKeyLen);
+<span class="hl">    _srtp_session_recv = std::make_shared&lt;RTC::SrtpSession&gt;(</span>
+        RTC::SrtpSession::Type::INBOUND, srtpCryptoSuite, srtpRemoteKey, srtpRemoteKeyLen);
+#ifdef ENABLE_SCTP
+    // 2. 建立 datachannel 的 SCTP association：OS/MIS 各 128 条流，最大消息 262144 字节，isDataChannel=true
+    _sctp = std::make_shared&lt;RTC::SctpAssociationImp&gt;(getPoller(), this, 128, 128, 262144, true);
+    _sctp-&gt;TransportConnected();
+#endif
+    // 3. 通知子类建立媒体路由，再通知外部使用者
+<span class="hl">    onStartWebRTC();</span>
+    if (_on_start) {
+        _on_start();
+    }
+}</code></pre>
+
+<p><code>onStartWebRTC</code> 是子类开始干活的地方：<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="1099">WebRtcTransportImp::onStartWebRTC</a> 按 answer 建立 mid / pt / ssrc 到 <code>MediaTrack</code> 的映射，<code>WebRtcPlayer</code> 在这之后挂上 RTSP 环的读者，<code>WebRtcPusher</code> 把 answer 转成 RTSP SDP 设给源（详见主流程三、四）。</p>
+
+<p>DTLS 证书的来源：<a class="src" data-path="webrtc/DtlsTransport.cpp" data-line="177">DtlsEnvironment</a> 先尝试复用 zl 的 HTTPS 证书（<code>SSL_Initor</code> 里加载的那张），成功时打印 <code>Load webrtc dtls certificate:</code>；没有就当场生成一张自签名 EC 证书。浏览器只校验指纹和 SDP 里一致，不校验证书链，所以自签名完全可以。</p>
+
+<h2>主流程二：收到的包如何找到连接</h2>
+
+<p>一个 UDP 端口服务所有 WebRTC 连接，而 zl 的每个连接对象绑定在某个 poller 线程上。zl 用两步解决“包该给谁、在哪个线程处理”：</p>
+
+<figure class="svg-fig">
+  <img src="assets/svg/09-webrtc-demux.svg" alt="UdpServer 收到新地址的第一个包时，WebRtcSession::queryPoller 解析 STUN 的 USERNAME 取出 ufrag，经 WebRtcTransportManager 找到 transport，并在它的 poller 上创建 socket；找不到则丢包。之后 WebRtcSession::onRecv_l 把数据交给 WebRtcTransport::inputSockData，按 STUN、DTLS、RTP、RTCP 依次分流">
+  <figcaption>图 2 · 收包分流：先按 STUN USERNAME 定位连接和线程，再按包的类型分给 ICE、DTLS、SRTP</figcaption>
+</figure>
+
+<ol class="steps">
+  <li><b>选线程</b>：zl 的 <code>UdpServer</code> 为每个新的对端地址建一个“已连接”的 UDP socket 和一个 Session。建 socket 前会回调 <a class="src" data-path="server/main.cpp" data-line="376">setOnCreateSocket</a>，WebRTC 的实现调用 <code>WebRtcSession::queryPoller</code>，用 STUN 包里的 ufrag 找到 transport，把 socket 建在 transport 所在的 poller 上；不是 STUN 或者找不到，就返回空 socket，这个包被丢弃。</li>
+</ol>
+
+<div class="code-title"><a class="src" data-path="webrtc/WebRtcSession.cpp" data-line="38">WebRtcSession.cpp:38</a> getUserName / queryPoller：USERNAME 冒号前就是服务器 ufrag</div>
+<pre><code>static string getUserName(const char *buf, size_t len) {
+    if (!RTC::StunPacket::isStun((const uint8_t *) buf, len)) {
+        return "";
+    }
+    auto packet = RTC::StunPacket::parse((const uint8_t *) buf, len);
+    if (!packet) {
+        return "";
+    }
+
+    // 收到binding request请求
+<span class="hl">    auto vec = split(packet-&gt;getUsername(), ":");</span>
+    return vec[0];
+}
+
+EventPoller::Ptr WebRtcSession::queryPoller(const Buffer::Ptr &amp;buffer) {
+    auto user_name = getUserName(buffer-&gt;data(), buffer-&gt;size());
+    if (user_name.empty()) {
+        return nullptr;
+    }
+<span class="hl">    auto ret = WebRtcTransportManager::Instance().getItem(user_name);</span>
+    return ret ? ret-&gt;getPoller() : nullptr;
+}</code></pre>
+
+<ol class="steps" start="2">
+  <li><b>绑定 transport</b>：<a class="src" data-path="webrtc/WebRtcSession.cpp" data-line="72">WebRtcSession::onRecv_l</a> 只在第一个包时找一次 transport，之后一直用它。TCP 连接没法在建 socket 前看到数据，所以如果发现 transport 在别的线程，会 <code>cloneSocket</code> 到 transport 的线程、在那边新建一个 <code>WebRtcSession</code> 重放这个包，然后抛异常销毁当前会话，日志是 <code>webrtc over tcp change poller: ...</code>（这条日志是正常现象，不是错误）。TCP 上的每个包前面有 2 字节长度（<a class="src" data-path="webrtc/WebRtcSession.cpp" data-line="162">onSearchPacketTail</a>）。</li>
+  <li><b>按包类型分流</b>：<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="936">WebRtcTransport::inputSockData</a> 依次判断：先交给 ICE 看是不是 STUN；再看首字节是否在 20~63 之间（DTLS 记录，RFC 7983 的分流规则）；再判断 RTP / RTCP。</li>
+</ol>
+
+<div class="code-title"><a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="915">WebRtcTransport.cpp:915</a> inputSockData：一个端口上的四种包</div>
+<pre><code>bool isDtls(const char *buf) {
+<span class="hl">    return ((*buf &gt; 19) &amp;&amp; (*buf &lt; 64));</span>
+}
+<span class="c">// ...</span>
+void WebRtcTransport::inputSockData(const char *buf, int len, const IceTransport::Pair::Ptr&amp; pair) {
+    // DebugL;
+    // 0. 任何数据（含 STUN 保活）都刷新接收超时计时
+    _recv_ticker.resetTime();
+    // 1. STUN 消息或 TURN ChannelData 由 ICE agent 处理；中继数据解出后会经 onIceTransportRecvData 再次进入本函数
+<span class="hl">    if (_ice_agent-&gt;processSocketData((const uint8_t *)buf, len, pair)) {</span>
+        return;
+    }
+    // 2. DTLS 握手 / alert / application_data（SCTP）
+<span class="hl">    if (isDtls(buf)) {</span>
+        _dtls_transport-&gt;ProcessDtlsData((uint8_t *)buf, len);
+        return;
+    }
+    // 3. RTP/RTCP 复用同一端口（RFC 5761 §4）：按第二字节的 PT 区分，64~95（即 RTCP 类型 192~223）为 RTCP，其余为 RTP
+    if (isRtp(buf, len)) {
+        // DTLS 未完成时没有 SRTP 密钥，无法解密，直接丢弃
+        if (!_srtp_session_recv) {
+            WarnL &lt;&lt; "received rtp packet when dtls not completed from:" &lt;&lt; pair-&gt;get_peer_ip();
+            return;
+        }
+        // 原地解密，len 更新为去掉 SRTP auth tag 后的明文长度；解密/认证失败（含重放）则丢弃
+<span class="hl">        if (_srtp_session_recv-&gt;DecryptSrtp((uint8_t *)buf, &amp;len)) {</span>
+            onRtp(buf, len, _ticker.createdTime());
+        }
+        return;
+    }
+    // 4. SRTCP：同样需要 DTLS 完成后才能解密
+    if (isRtcp(buf, len)) {
+        if (!_srtp_session_recv) {
+            WarnL &lt;&lt; "received rtcp packet when dtls not completed from:" &lt;&lt; pair-&gt;get_peer_ip();
+            return;
+        }
+        if (_srtp_session_recv-&gt;DecryptSrtcp((uint8_t *)buf, &amp;len)) {
+            onRtcp(buf, len);
+        }
+        return;
+    }
+    // 5. 其余无法识别的数据静默丢弃
+}</code></pre>
+
+<p><code>received rtp packet when dtls not completed</code> 这条告警说明 RTP 到了但 DTLS 还没完成，偶尔出现一两次是握手和媒体交错，持续出现则说明 DTLS 失败了。</p>
+
+<h2>主流程三：浏览器推流</h2>
+
+<figure class="svg-fig">
+  <img src="assets/svg/09-webrtc-push.svg" alt="SRTP 包解密后进入 WebRtcTransportImp::onRtp，解析扩展头并找到 track，经 Wrapped Track 和 RtpChannel 排序，排序后 onSortedRtp 定期发 PLI，再由 WebRtcPusher::onRecvRtp 写入 RtspMediaSourceImp，一份进 RTSP RingBuffer，一份经 RtspDemuxer 交给 Muxer">
+  <figcaption>图 3 · 推流数据路径：解密 → 找 track → 排序 → 写进 RtspMediaSourceImp</figcaption>
+</figure>
+
+<ol class="steps">
+  <li><b>找 track</b>：<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="1695">WebRtcTransportImp::onRtp</a> 先解析 RTP 扩展头；带 transport-cc 扩展就喂给 TWCC；然后按 <code>sdes_mid</code> 扩展 → ssrc 映射 → payload type 的顺序确定 mid，再用 <code>_mid_to_track_recv[mid][pt]</code> 找到处理对象。第一次见到某个 ssrc 时打印 <code>register incoming rtp stream</code>，这条日志能看出 ssrc、pt、mid、rid 和编码。</li>
+</ol>
+
+<div class="code-title"><a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="1702">WebRtcTransport.cpp:1702</a> onRtp：扩展头 → mid → track</div>
+<pre><code>    _rtp_ext_ctx.parseRtpExt(rtp, len);
+
+    auto &amp;ext_mid = _rtp_ext_ctx.getRtpExt(RtpExtType::sdes_mid);
+    auto &amp;ext_twcc = _rtp_ext_ctx.getRtpExt(RtpExtType::transport_cc);
+    if (ext_twcc) {
+<span class="hl">        _twcc_ctx.onRtp(ssrc, ext_twcc.getTransportCCSeq(), stamp_ms);</span>
+    }
+
+    if (ext_mid) {
+        // got mid from rtp ext
+<span class="hl">        mid = ext_mid.getSdesMid();</span>
+        // 清除mid，因为原始mid和目标mid可能不一致，原始rtp包可能也放不下目标mid
+        const_cast&lt;RtpExt&amp;&gt;(ext_mid).clearExt();
+    <span class="c">// ...</span>
+    auto it_pt = _mid_to_track_recv.find(mid);
+    if (it_pt == _mid_to_track_recv.end()) {
+        WarnL &lt;&lt; "mid not existed: " &lt;&lt; mid &lt;&lt; ", rtp: " &lt;&lt; rtp-&gt;dumpString(len);
+        return;
+    }
+    auto it_track = it_pt-&gt;second.find(rtp-&gt;pt);
+    if (it_track == it_pt-&gt;second.end()) {
+        WarnL &lt;&lt; "pt not existed, mid: " &lt;&lt; mid &lt;&lt; ", rtp: " &lt;&lt; rtp-&gt;dumpString(len);
+        return;
+    }
+    auto &amp;track = it_track-&gt;second;
+    auto &amp;m_track = _ssrc_to_track_recv[ssrc];
+    if (!m_track) {
+        // 建立ssrc到MediaTrack的映射
+        m_track = track-&gt;track;
+        InfoL &lt;&lt; "register incoming rtp stream: " &lt;&lt; ssrc &lt;&lt; ", pt: " &lt;&lt; (int)rtp-&gt;pt &lt;&lt; ", mid: " &lt;&lt; mid &lt;&lt; ", rid: " &lt;&lt; _rtp_ext_ctx.getRid() &lt;&lt; ", codec: " &lt;&lt; m_track-&gt;plan_rtp-&gt;codec;
+    }
+    // 如果是rtx包，会移动rtp payload
+<span class="hl">    track-&gt;inputRtp(buf, len, stamp_ms, rtp, _rtp_ext_ctx.getRid());</span></code></pre>
+
+<ol class="steps" start="2">
+  <li><b>RTX / RED 还原</b>：同一 mid 下不同 pt 对应不同的包装类。<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="1787">WrappedRtxTrack</a> 按 RFC 4588 从载荷前 2 字节取出原始 seq，改回原 pt / seq / ssrc 后当作重传包输入；<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="1833">WrappedRedTrack</a> 把 RFC 2198 冗余音频拆成多个包。</li>
+  <li><b>排序与 NACK</b>：每个 ssrc（simulcast 时每个 rid）一个 <a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="1393">RtpChannel</a>。它继承 RTSP 模块的 <code>RtpTrackImp</code> 做 jitter buffer 排序，同时把 seq 喂给 <code>NackContext</code> 生成 NACK（主流程五），非重传包还会更新 RTCP RR 统计。视频的排序参数来自 <code>nackMaxSize</code> / <code>nackMaxMS</code>，音频来自 <code>jitterAudio*</code>。</li>
+  <li><b>排好序之后</b>：<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="1970">onSortedRtp</a> 对视频每 2 秒发一次 PLI 要关键帧。浏览器默认很少发关键帧，这样做是为了让 RTMP / HLS 等其他协议的观众能更快出画面。</li>
+  <li><b>写进源</b>：<a class="src" data-path="webrtc/WebRtcPusher.cpp" data-line="85">WebRtcPusher::onRecvRtp</a> 把包写进 <code>RtspMediaSourceImp</code>。源的 SDP 在 <a class="src" data-path="webrtc/WebRtcPusher.cpp" data-line="114">onStartWebRTC</a> 里由 answer 转换而来（<code>toRtspSdp()</code>）。之后的事情就和 RTSP 推流一样：RTP 原样进 RTSP 环，同时由 <code>RtspDemuxer</code> 解成 Frame 交给 Muxer，生成 RTMP / FLV / HLS 等（见 <a href="03-rtsp.html">03</a>、<a href="01-mediasource.html">01</a>）。</li>
+</ol>
+
+<div class="code-title"><a class="src" data-path="webrtc/WebRtcPusher.cpp" data-line="85">WebRtcPusher.cpp:85</a> onRecvRtp：simulcast 时每个 rid 克隆出一个流</div>
+<pre><code>void WebRtcPusher::onRecvRtp(MediaTrack &amp;track, const string &amp;rid, RtpPacket::Ptr rtp) {
+    if (!_simulcast) {
+        assert(_push_src);
+<span class="hl">        _push_src-&gt;onWrite(rtp, false);</span>
+        return;
+    }
+
+    if (rtp-&gt;type == TrackAudio) {
+        // 音频
+        for (auto &amp;pr : _push_src_sim) {
+            pr.second-&gt;onWrite(rtp, false);
+        }
+    } else {
+        // 视频
+        std::lock_guard&lt;std::recursive_mutex&gt; lock(_mtx);
+        auto &amp;src = _push_src_sim[rid];
+        if (!src) {
+            const auto&amp; stream = _push_src-&gt;getMediaTuple().stream;
+<span class="hl">            auto src_imp = _push_src-&gt;clone(rid.empty() ? stream : stream + '_' + rid);</span>
+            _push_src_sim_ownership[rid] = src_imp-&gt;getOwnership();
+            src_imp-&gt;setListener(static_pointer_cast&lt;WebRtcPusher&gt;(shared_from_this()));
+            src = src_imp;
+        }
+        src-&gt;onWrite(std::move(rtp), false);
+    }
+}</code></pre>
+
+<p>Simulcast 推流时，视频按 rid 分别写进 <code>stream_rid</code> 命名的新流（rid 为空时用原流名），音频写到所有流里。例如推 <code>live/test</code>，带 <code>h</code>、<code>l</code> 两层，就会出现 <code>live/test_h</code> 和 <code>live/test_l</code>。</p>
+
+<div class="callout"><div class="title">手机推流的画面旋转</div>
+<p>手机浏览器推流时会带 video-orientation 扩展，靠接收端旋转画面。zl 的默认扩展列表里把它注释掉了（<a class="src" data-path="webrtc/Sdp.cpp" data-line="1757"></a>），代码注释的理由是：协商了这个扩展的话，WebRTC 播放正常，但转成其他协议后画面是转过去的。</p></div>
+
+<h2>主流程四：浏览器播放</h2>
+
+<figure class="svg-fig">
+  <img src="assets/svg/09-webrtc-play.svg" alt="RtspMediaSource 的 RingBuffer 把 RTP 投递到 WebRtcPlayer 所在线程，ReadCB 补发 SPS/PPS 并可选过滤 B 帧，交给 WebRtcTransportImp::onSendRtp 绑定发送 track、记统计并存入 nack_list，再由 sendRtpPacket 改写 pt、ssrc 后加密，最后由 IceAgent::sendSocketData 从选中的 candidate pair 发出">
+  <figcaption>图 4 · 播放数据路径：从 RTSP 环读 RTP → 绑定发送 track → 改写头部并加密 → 发出</figcaption>
+</figure>
+
+<ol class="steps">
+  <li><b>挂读者</b>：<a class="src" data-path="webrtc/WebRtcPlayer.cpp" data-line="235">WebRtcPlayer::onStartWebRTC</a> 在 DTLS 完成后才挂上 RTSP 环的读者，所以 ICE / DTLS 慢不会导致包堆积。环被销毁（源断流）时读者的 DetachCB 会关闭连接，日志是 <code>rtsp ring buffer detached</code>。</li>
+</ol>
+
+<div class="code-title"><a class="src" data-path="webrtc/WebRtcPlayer.cpp" data-line="244">WebRtcPlayer.cpp:244</a> onStartWebRTC：从 RTSP 环读包，逐个 onSendRtp</div>
+<pre><code>    if (canSendRtp()) {
+        playSrc-&gt;pause(false);
+<span class="hl">        _reader = playSrc-&gt;getRing()-&gt;attach(getPoller(), true);</span>
+        weak_ptr&lt;WebRtcPlayer&gt; weak_self = static_pointer_cast&lt;WebRtcPlayer&gt;(shared_from_this());
+        weak_ptr&lt;Session&gt; weak_session = static_pointer_cast&lt;Session&gt;(getSession());
+        _reader-&gt;setGetInfoCB([weak_session]() {
+            Any ret;
+            ret.set(static_pointer_cast&lt;Session&gt;(weak_session.lock()));
+            return ret;
+        });
+        _reader-&gt;setReadCB([weak_self](const RtspMediaSource::RingDataType &amp;pkt) {
+            auto strong_self = weak_self.lock();
+            if (!strong_self) {
+                return;
+            }
+
+            size_t i = 0;
+            pkt-&gt;for_each([&amp;](const RtpPacket::Ptr &amp;rtp) {
+                if (strong_self-&gt;_send_config_frames_once &amp;&amp; rtp-&gt;type == TrackVideo) {
+<span class="hl">                    strong_self-&gt;sendConfigFrames(rtp);</span>
+                    strong_self-&gt;_send_config_frames_once = false;
+                }
+                if (strong_self-&gt;_bfliter_flag) {
+                    if (TrackVideo == rtp-&gt;type &amp;&amp; strong_self-&gt;_is_h264) {
+                        auto rtp_filter = strong_self-&gt;_bfilter-&gt;processPacket(rtp);
+                        if (rtp_filter) {
+                            strong_self-&gt;onSendRtp(rtp_filter, ++i == pkt-&gt;size());
+                        }
+                    } else {
+                        strong_self-&gt;onSendRtp(rtp, ++i == pkt-&gt;size());
+                    }
+                } else {
+<span class="hl">                    strong_self-&gt;onSendRtp(rtp, ++i == pkt-&gt;size());</span>
+                }
+            });
+        });</code></pre>
+
+<ol class="steps" start="2">
+  <li><b>首帧前补发参数集</b>：<code>[rtsp] directProxy=1</code>（默认）时 RTSP 环里是推流端的原始 RTP，SPS/PPS 可能只在 SDP 里而不在码流里。<a class="src" data-path="webrtc/WebRtcPlayer.cpp" data-line="333">sendConfigFrames</a> 从 SDP 取出参数集，打成 RTP 包，在第一个视频包之前发一次。</li>
+  <li><b>绑定发送 track</b>：<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="2033">onSendRtp</a> 第一次见到某个源 ssrc 时，按媒体类型找一个还没被占用的发送 track 绑定（日志 <code>send ssrc: ... mapped to track</code>）；然后更新发送统计、把包存进 <code>nack_list</code> 供重传，每 5 秒发一次 SR。</li>
+  <li><b>改写并加密</b>：RTSP 源里的 pt、ssrc、扩展头 id 和浏览器协商出来的不一样，<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="2145">onBeforeEncryptRtp</a> 在加密前把它们改成 answer 里的值。<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="976">sendRtpPacket</a> 复制一份包再改，原包还在 RTSP 环里给别的读者用；复制时多预留 2 字节，是给 RTX 插入原始 seq 用的。</li>
+</ol>
+
+<div class="callout warn"><div class="title">bfilter（B 帧过滤）只在 directProxy=1 时生效（按代码推断）</div>
+<p>浏览器的 WebRTC H.264 解码器不期望 B 帧。<code>[rtc] bfilter=1</code> 打开 <code>H264BFrameFilter</code>，但过滤的前提 <code>_is_h264</code> 只在 <code>sendConfigFrames</code> 里被赋值（<a class="src" data-path="webrtc/WebRtcPlayer.cpp" data-line="347"></a>），而 <code>sendConfigFrames</code> 只在 <code>directProxy=1</code> 时调用（<a class="src" data-path="webrtc/WebRtcPlayer.cpp" data-line="227"></a>）。所以关掉 directProxy 后 bfilter 不起作用。未实测。</p></div>
+
+<h2>主流程五：NACK、TWCC 等反馈</h2>
+
+<p>UDP 会丢包，WebRTC 靠 RTCP 反馈补救。zl 在两个方向上做的事情不对称：收流时既发 NACK 又发 TWCC；发流时只响应 NACK。</p>
+
+<figure class="svg-fig">
+  <img src="assets/svg/09-webrtc-feedback.svg" alt="收流方向：RtpChannel 发现缺口后由 NackContext 生成 NACK，经 onSendNack 发给浏览器，reSendNack 定时器按 RTT 重发；TwccContext 攒够包后经 onSendTwcc 发 transport-cc 反馈。发流方向：浏览器的 NACK 进入 onRtcp，从 nack_list 找到原包，用 RTX 或原包重发">
+  <figcaption>图 5 · 反馈机制：上半是 zl 收流时发出的 NACK 和 TWCC，下半是 zl 发流时如何响应浏览器的 NACK</figcaption>
+</figure>
+
+<h3>收流方向：zl 发 NACK</h3>
+<p><a class="src" data-path="webrtc/Nack.cpp" data-line="193">NackContext::received</a> 维护“已连续收到的最大 seq”和一个乱序集合。<a class="src" data-path="webrtc/Nack.cpp" data-line="255">makeNack</a> 不会一发现缺口就发：缺口之后收到的包跨度要达到 <code>nackRtpSize</code>（视频默认 8，音频 4）才打包成一个 NACK，避免把轻微乱序当丢包。发出后由 <code>RtpChannel</code> 启动一个定时器反复调用 <code>reSendNack</code>：</p>
+
+<div class="code-title"><a class="src" data-path="webrtc/Nack.cpp" data-line="370">Nack.cpp:370</a> reSendNack：按 RTT 间隔重发，超时或超次数放弃</div>
+<pre><code>uint64_t NackContext::reSendNack() {
+    set&lt;uint16_t&gt; nack_rtp;
+    auto now = getCurrentMillisecond();
+    GET_CONFIG(uint32_t, nack_maxms, Rtc::kNackMaxMS);
+    GET_CONFIG(uint32_t, nack_maxcount, Rtc::kNackMaxCount);
+    GET_CONFIG(float, nack_intervalratio, Rtc::kNackIntervalRatio);
+    // 1. 遍历所有未收到重传的丢包，筛选出本轮需要再次请求的 seq
+    for (auto it = _nack_send_status.begin(); it != _nack_send_status.end();) {
+        // 1.1 超时放弃：从首次 NACK 起已超过 nackMaxMS
+<span class="hl">        if (now - it-&gt;second.first_stamp &gt; nack_maxms) {</span>
+            // 该rtp丢失太久了，不再要求重传
+            it = _nack_send_status.erase(it);
+            continue;
+        }
+        // 1.2 间隔未到：距上次 NACK 不足 nackIntervalRatio * RTT（默认 1 倍 RTT），说明重传包可能还在路上
+<span class="hl">        if (now - it-&gt;second.update_stamp &lt; nack_intervalratio * _rtt) {</span>
+            // 距离上次nack不足2倍的rtt，不用再发送nack
+            ++it;
+            continue;
+        }
+        // 1.3 需要重发：加入本轮列表、更新时间戳并累加次数；达到 nackMaxCount 时本轮仍会发送，之后不再跟踪
+        // 此rtp需要请求重传
+        nack_rtp.emplace(it-&gt;first);
+        // 更新nack发送时间戳
+        it-&gt;second.update_stamp = now;
+<span class="hl">        if (++(it-&gt;second.nack_count) == nack_maxcount) {</span>
+            // nack次数太多，移除之
+            it = _nack_send_status.erase(it);
+            continue;
+        }
+        ++it;
+    }</code></pre>
+
+<p>RTT 不是从 RTCP 里算的，而是“发出 NACK 到收到重传包”的时间（<a class="src" data-path="webrtc/Nack.cpp" data-line="330">clearNackStatus</a>），并被限制在 <code>[10, nackMaxMS / nackMaxCount]</code> 毫秒之间。</p>
+
+<h3>收流方向：zl 发 TWCC 或 REMB</h3>
+<p><a class="src" data-path="webrtc/TwccContext.cpp" data-line="30">TwccContext::onRtp</a> 记下每个 transport-cc 序号的到达时间，攒满 20 个或时间跨度达到 256ms 就发一个反馈（<a class="src" data-path="webrtc/TwccContext.cpp" data-line="60">needSendTwcc</a>）。浏览器据此估带宽、调整推流码率。<code>rembBitRate</code> 非 0 时 answer 里不再协商 TWCC（<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="829"></a>），改为随 PLI 每 2 秒发一个固定码率的 REMB，相当于把推流码率钉死在这个值附近。</p>
+
+<h3>发流方向：zl 响应 NACK</h3>
+
+<div class="code-title"><a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="1616">WebRtcTransport.cpp:1616</a> onRtcp：收到浏览器的 NACK，从缓存里找原包重发</div>
+<pre><code>            case RTPFBType::RTCP_RTPFB_NACK: {
+                RtcpFB *fb = (RtcpFB *)rtcp;
+                auto it = _ssrc_to_track_send.find(fb-&gt;ssrc_media);
+                if (it == _ssrc_to_track_send.end()) {
+                    WarnL &lt;&lt; "未识别的 rtcp包:" &lt;&lt; rtcp-&gt;dumpString();
+                    return;
+                }
+                auto &amp;track = it-&gt;second;
+                auto &amp;fci = fb-&gt;getFci&lt;FCI_NACK&gt;();
+<span class="hl">                track-&gt;nack_list.forEach(fci, [&amp;](const RtpPacket::Ptr &amp;rtp) {</span>
+                    // rtp重传
+<span class="hl">                    onSendRtp(rtp, true, true, track.get());</span>
+                });
+                break;</code></pre>
+
+<p>重传包走 <code>onSendRtp(rtp, true, true, track)</code>，第三个参数 <code>rtx=true</code>。浏览器协商了 RTX 时，<code>onBeforeEncryptRtp</code> 把它改成 RTX 包：换成 RTX 的 pt 和 ssrc、使用独立递增的 seq，载荷前插入 2 字节原始 seq（<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="2160"></a>）；没协商 RTX 就原样重发。发送缓存 <a class="src" data-path="webrtc/Nack.cpp" data-line="81">NackList::pushBack</a> 按 <code>maxRtpCacheSize</code>（2048 个）和 <code>maxRtpCacheMS</code>（5000ms）两个条件淘汰。</p>
+
+<div class="callout warn"><div class="title">发流方向没有拥塞控制</div>
+<p><code>onRtcp</code> 的 RTPFB 分支只处理 NACK，TWCC 反馈被忽略；PSFB（PLI / FIR）整个跳过（<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="1609"></a>）。所以 zl 给浏览器发流时不会根据带宽降码率，也不会因为浏览器要关键帧而去向源请求——播放端花屏后要等源自己的下一个 GOP。源的码率超过链路带宽时，只能靠 NACK 硬撑，表现为卡顿和延迟增大。</p></div>
+
+<h3>为什么 SRTP 的防重放窗口开得很大</h3>
+
+<div class="code-title"><a class="src" data-path="webrtc/SrtpSession.cpp" data-line="274">SrtpSession.cpp:274</a> SrtpSession：允许重复发送，放大重放窗口</div>
+<pre><code>    policy.ssrc.value = 0;
+    policy.key = key;
+    // Required for sending RTP retransmission without RTX.
+<span class="hl">    policy.allow_repeat_tx = 1;</span>
+    // 6. 重放保护窗口大小（单位：包）。libsrtp 允许的范围是 [64, 0x8000)，0 表示使用默认值 128。
+    //    这里取最大值 0x7FFF：并没有真正关闭重放检查，而是把窗口放到最大，
+    //    减少乱序、重传包被误判为重放（srtp_err_status_replay_old / replay_fail）而丢弃的情况。
+    //    #if 0 分支是原先按方向区分窗口大小的写法，已停用。
+#if 0
+    if (type == Type::OUTBOUND) {
+        policy.window_size = 0x8000 - 1;
+    } else {
+        policy.window_size = 1024;
+    }
+#else
+    // TODO 关闭防重放攻击
+<span class="hl">    policy.window_size = 0x8000 - 1;</span>
+#endif</code></pre>
+
+<p>libsrtp 默认会拒绝重复的包（同一 seq 加密两次）和太旧的包。zl 在没有 RTX 时会用原 seq 重发，所以要 <code>allow_repeat_tx</code>；NACK 重传的包可能比当前 seq 落后很多，所以把重放窗口设成 <code>0x8000 - 1</code>，代码注释称之为“关闭防重放攻击”。</p>
+
+<h2>关键实现细节</h2>
+
+<h3>track 映射：mid、pt、ssrc 三张表</h3>
+<p>DTLS 完成后，<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="1099">WebRtcTransportImp::onStartWebRTC</a> 遍历 answer 的每个音视频 m-line，建一个 <code>MediaTrack</code>，再登记到三张表里：发送用 <code>_ssrc_to_track_send</code>（answer 里我方的 ssrc，收 RTCP 时用来找 track）；接收用 <code>_mid_to_track_recv[mid][pt]</code>（RTP、RTX、RED 三种 pt 各对应一个包装类）和 <code>_ssrc_to_track_recv</code>（offer 里浏览器声明的 ssrc）。</p>
+
+<div class="code-title"><a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="1142">WebRtcTransport.cpp:1142</a> onStartWebRTC：接收方向按 mid + pt 登记包装类</div>
+<pre><code>        if (canRecvRtp(m_answer)) {
+            // rtp pt --&gt; MediaTrack
+<span class="hl">            _mid_to_track_recv[track-&gt;media-&gt;mid][track-&gt;plan_rtp-&gt;pt] = std::unique_ptr&lt;WrappedMediaTrack&gt;(new WrappedRtpTrack(track, *this));</span>
+            if (track-&gt;plan_rtx) {
+                // rtx pt --&gt; MediaTrack
+<span class="hl">                _mid_to_track_recv[track-&gt;media-&gt;mid][track-&gt;plan_rtx-&gt;pt] = std::unique_ptr&lt;WrappedMediaTrack&gt;(new WrappedRtxTrack(track, *this));</span>
+            }
+            // red pt --&gt; MediaTrack (RFC 2198 音频冗余编码FEC)
+            auto plan_red = m_answer.getPlan("red");
+            if (plan_red &amp;&amp; m_answer.type == TrackAudio) {
+<span class="hl">                _mid_to_track_recv[track-&gt;media-&gt;mid][plan_red-&gt;pt] = std::unique_ptr&lt;WrappedMediaTrack&gt;(new WrappedRedTrack(track, *this));</span>
+            }
+
+            // recv ssrc --&gt; MediaTrack
+            if (track-&gt;offer_ssrc_rtp) {
+<span class="hl">                _ssrc_to_track_recv[track-&gt;offer_ssrc_rtp] = track;</span>
+                InfoL &lt;&lt; "register incoming rtp stream: " &lt;&lt; track-&gt;offer_ssrc_rtp &lt;&lt; ", pt: " &lt;&lt; (int)track-&gt;plan_rtp-&gt;pt &lt;&lt; ", mid: " &lt;&lt; track-&gt;media-&gt;mid &lt;&lt; ", codec: " &lt;&lt; track-&gt;plan_rtp-&gt;codec;
+            }
+            if (track-&gt;plan_rtx &amp;&amp; track-&gt;offer_ssrc_rtx) {
+                _ssrc_to_track_recv[track-&gt;offer_ssrc_rtx] = track;
+                InfoL &lt;&lt; "register incoming rtp stream: " &lt;&lt; track-&gt;offer_ssrc_rtx &lt;&lt; ", pt: " &lt;&lt; (int)track-&gt;plan_rtx-&gt;pt &lt;&lt; ", mid: " &lt;&lt; track-&gt;media-&gt;mid &lt;&lt; ", codec: " &lt;&lt; track-&gt;plan_rtx-&gt;codec;
+            }
+</code></pre>
+
+<p>为什么不只用 ssrc：offer 不一定写出 ssrc（例如用 rid 方式做 simulcast 时），这时真正的 ssrc 要等第一个 RTP 到了才知道。所以 <code>onRtp</code> 优先用 RTP 扩展头里的 mid 找 track，第一次见到新 ssrc 时再补登记。Simulcast 如果是“SDP munging”方式（只有 <code>a=ssrc-group:SIM</code> 没有 rid），代码会手工生成 <code>r0</code>、<code>r1</code>… 作为 rid（<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="1185"></a>），推流时的分流名也就是 <code>stream_r0</code> 这样的形式。</p>
+
+<h3>DataChannel（需要 ENABLE_SCTP）</h3>
+<p>有 usrsctp 的构建里，DTLS 的应用数据交给 <code>SctpAssociationImp</code>（<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="635">OnDtlsTransportApplicationDataReceived</a>），收到的消息按配置回显，并广播 <code>kBroadcastRtcSctpReceived</code>，插件可以监听它实现自定义信令：</p>
+
+<div class="code-title"><a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="696">WebRtcTransport.cpp:696</a> OnSctpAssociationMessageReceived：回显 + 广播</div>
+<pre><code>void WebRtcTransport::OnSctpAssociationMessageReceived(
+    RTC::SctpAssociation *sctpAssociation, uint16_t streamId, uint32_t ppid, const uint8_t *msg, size_t len) {
+    InfoL &lt;&lt; getIdentifier() &lt;&lt; " " &lt;&lt; streamId &lt;&lt; " " &lt;&lt; ppid &lt;&lt; " " &lt;&lt; len &lt;&lt; " " &lt;&lt; string((char *)msg, len);
+    RTC::SctpStreamParameters params;
+    params.streamId = streamId;
+
+    // 1. 测试用回显：在同一 stream、以相同 ppid 原样发回（默认开启）
+    GET_CONFIG(bool, datachannel_echo, Rtc::kDataChannelEcho);
+<span class="hl">    if (datachannel_echo) {</span>
+        // 回显数据
+        _sctp-&gt;SendSctpMessage(params, ppid, msg, len);
+    }
+
+    // 2. 广播收到消息事件，供业务（如 WebHook、插件）处理
+    try {
+<span class="hl">        NOTICE_EMIT(BroadcastRtcSctpReceivedArgs, Broadcast::kBroadcastRtcSctpReceived, *this, streamId, ppid, msg, len);</span>
+    } catch (std::exception &amp;ex) {
+        WarnL &lt;&lt; "Exception occurred: " &lt;&lt; ex.what();
+    }
+}</code></pre>
+
+<p>反方向，<code>/index/api/broadcastMessage</code>（<a class="src" data-path="server/WebApi.cpp" data-line="1113"></a>）把消息发给某个流的所有读者，<code>WebRtcPlayer</code> 在读者的 MessageCB 里用 PPID 51（文本）通过 DataChannel 发给浏览器。你的 RK3588 构建没有 SCTP，这两条路都不通。</p>
+
+<h3>超时与连接迁移</h3>
+<p>WebRTC 有三个独立的超时，都用 <code>[rtc] timeoutSec</code>（默认 15 秒）：</p>
+<ul>
+  <li><code>WebRtcTransportImp</code> 的定时器（<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="1013">onCreate</a>）：从对象创建起计时，只有收到 RTP / RTCP（以及只有 DataChannel 时的 SCTP 数据）才重置。HTTP 拿到 answer 后浏览器一直不连上来，就靠它释放对象，日志是 <code>接受rtp/rtcp/datachannel超时</code>。</li>
+  <li><code>WebRtcTransport</code> 的检查（<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="515"></a>）：ICE 完成后启动，任何包都会重置，超时日志是 <code>webrtc data receive timeout</code>。</li>
+  <li><code>WebRtcSession::onManager</code>（<a class="src" data-path="webrtc/WebRtcSession.cpp" data-line="145"></a>）：单个 socket 的超时，只关闭这一条路径。</li>
+</ul>
+<p>第三点就是连接迁移的基础：手机从 Wi-Fi 切到 4G 后，新地址发来 STUN，新建一个 <code>WebRtcSession</code> 并指向同一个 transport，<a class="src" data-path="webrtc/IceTransport.cpp" data-line="2220">setSelectedPair</a> 换成新路径，旧路径放进 <code>_old_pairs</code>；旧 socket 超时后 <a class="src" data-path="webrtc/WebRtcSession.cpp" data-line="121">onError</a> 只把自己从 transport 上摘掉，transport 不受影响。DTLS 不会重做：<a class="src" data-path="webrtc/DtlsTransport.cpp" data-line="770">DtlsTransport::Run</a> 发现角色没变就直接返回。</p>
+
+<h3>推流断开后续推：代码里可能走不到</h3>
+<p><a class="src" data-path="webrtc/WebRtcPusher.cpp" data-line="122">WebRtcPusher::onDestory</a> 里有续推逻辑：如果 <code>_push_src</code> 还在且 <code>[protocol] continue_push_ms</code>（默认 15000）不为 0，就放弃源的所有权，用一个延时任务把源再保留这么久，期间同名推流重连上来，<code>push_plugin</code> 能拿到所有权接着用。主动关闭（<a class="src" data-path="webrtc/WebRtcPusher.cpp" data-line="50">close</a>）和浏览器发 DTLS close_notify（<a class="src" data-path="webrtc/WebRtcPusher.cpp" data-line="159">OnDtlsTransportClosed</a>）时先把 <code>_push_src</code> 清空，表示不等待。</p>
+<div class="callout warn"><div class="title">按代码推断，超时断开也不会续推（未实测）</div>
+<p><a class="src" data-path="webrtc/WebRtcPusher.cpp" data-line="170">WebRtcPusher::onShutdown</a> 同样把 <code>_push_src</code> 置空，而连接对象只有在 <code>onShutdown</code> 里 <code>unrefSelf()</code> 后才会析构、走到 <code>onDestory</code>。所以超时断开时 <code>onDestory</code> 看到的 <code>_push_src</code> 已经是空，续推分支走不到。需要断网重连不断流的场景，要实测确认。</p></div>
+
+<h3>对讲（talk）</h3>
+<p><code>type=talk</code> 用 <code>play_plugin&lt;WebRtcTalk&gt;</code> 创建连接。<a class="src" data-path="webrtc/WebRtcTalk.cpp" data-line="44">WebRtcTalk::onStartWebRTC</a> 一边像播放器一样把 RTSP 源发给浏览器，一边把浏览器麦克风的音频解出来，用 <code>RtpSender</code> 以 <code>kVoiceTalk</code> 方式只发音频出去，用于 GB28181 设备语音对讲（发送细节见 <a href="07-rtp-gb28181.html">07</a>）。</p>
+
+<h3>zl 作为 WebRTC 客户端</h3>
+<p><code>addStreamProxy</code> 的 url 写成 <code>webrtc://host:port/app/stream</code>（https 用 <code>webrtcs://</code>）时，<code>PlayerBase</code> 创建 <code>WebRtcProxyPlayerImp</code>（<a class="src" data-path="src/Player/PlayerBase.cpp" data-line="90"></a>）；推流代理同理创建 <code>WebRtcProxyPusher</code>（<a class="src" data-path="src/Pusher/PusherBase.cpp" data-line="99"></a>）。<a class="src" data-path="webrtc/WebRtcClient.cpp" data-line="32">WebRTCUrl::parse</a> 把它转换成对端的 <code>/index/api/whep</code> 或 <code>/index/api/whip</code> 地址，所以对端也得是 zl 或其他 WHEP/WHIP 服务。这时 zl 的角色是 <code>CLIENT</code>：发 offer、ICE 走 Full 实现并主动发起连通性检查（<a class="src" data-path="webrtc/WebRtcClient.cpp" data-line="142">onNegotiateFinish</a>）。</p>
+<p>URL 参数 <code>signaling_protocols=1</code> 切到 WebSocket 信令，对端房间号的参数名是 <code>peer_room_id</code>（<a class="src" data-path="webrtc/WebRtcClient.cpp" data-line="93"></a>）。注意文件开头的注释示例写的是 <code>room_id</code>，和代码不一致，以代码为准。</p>
+
+<h3>P2P 信令和 STUN/TURN 服务</h3>
+<p><code>signalingPort</code> 和 <code>icePort</code> 不为 0 时，<code>server/main.cpp</code> 会启动 WebSocket 信令服务（<a class="src" data-path="server/main.cpp" data-line="465"></a>）和 STUN/TURN 服务（<a class="src" data-path="server/main.cpp" data-line="468"></a>）。一个 zl 可以通过 <code>/index/api/addWebrtcRoomKeeper</code> 在另一个 zl 的信令服务上注册成房间（<a class="src" data-path="server/WebApi.cpp" data-line="2325"></a>），别的客户端通过信令“呼叫”这个房间来推拉流。被叫端收到呼叫后仍然调用 <code>negotiateSdp</code>，走的是同一套 push / play 插件（<a class="src" data-path="webrtc/WebRtcSignalingPeer.cpp" data-line="464"></a>）。这部分功能和 HTTP 方式无关，不用时保持端口为 0 即可。</p>
+
+<div class="callout"><div class="title">USAGE.md 里的端口和 config.ini 不一样</div>
+<p><code>webrtc/USAGE.md</code> 的示例写 <code>signalingPort=3000</code>、<code>icePort=3478</code>，那是“需要 P2P 时可以这样配”的例子；<code>conf/config.ini</code> 的默认值都是 0（不启动）。</p></div>
+
+<h2>与其他模块的关系</h2>
+<table>
+<tr><th>模块</th><th>关系</th></tr>
+<tr><td><a href="01-mediasource.html">01 MediaSource</a></td><td>推流写 <code>RtspMediaSourceImp</code>，播放读 <code>RtspMediaSource</code> 的 RingBuffer；<code>findAsync</code> 实现“先播后推”和按需拉流</td></tr>
+<tr><td><a href="02-frame-track-codec.html">02 Frame / Track</a></td><td><code>sendConfigFrames</code> 用 <code>Factory::getTrackBySdp</code> 和 RTP 编码器生成 SPS/PPS 包</td></tr>
+<tr><td><a href="03-rtsp.html">03 RTSP</a></td><td>复用 <code>RtpTrackImp</code> 排序、<code>RtcpContext</code> 统计、RTSP SDP；推流后由 <code>RtspDemuxer</code> 解出 Frame</td></tr>
+<tr><td><a href="05-http.html">05 HTTP</a></td><td>SDP 交换走 HTTP API；HTTPS 证书被 DTLS 复用</td></tr>
+<tr><td><a href="07-rtp-gb28181.html">07 RTP / GB28181</a></td><td>对讲时把浏览器音频交给 <code>RtpSender</code></td></tr>
+<tr><td><a href="08-player-pusher.html">08 播放器 / 推流器</a></td><td><code>webrtc://</code> URL 由 <code>WebRtcProxyPlayerImp</code> / <code>WebRtcProxyPusher</code> 实现</td></tr>
+<tr><td><a href="11-c-api.html">11 C API</a></td><td><code>mk_webrtc_get_answer_sdp</code> 等接口（<code>api/include/mk_webrtc.h</code>）包装了 <code>negotiateSdp</code></td></tr>
+<tr><td><a href="12-mediaserver.html">12 MediaServer</a></td><td><code>main.cpp</code> 启动 8000 端口和可选的信令 / ICE 端口；<code>WebApi.cpp</code> 注册 webrtc 相关接口</td></tr>
+</table>
+
+<h2>配置项</h2>
+<p>默认值取自 <code>conf/config.ini</code> 的 <code>[rtc]</code> 段，代码里的默认值见 <a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="118"></a> 和 <a class="src" data-path="webrtc/Nack.cpp" data-line="69"></a>。</p>
+<table>
+<tr><th>键</th><th>默认</th><th>作用</th><th>读取位置</th></tr>
+<tr><td><code>port</code> / <code>tcpPort</code></td><td>8000 / 8000</td><td>媒体端口，也写进 answer 的 candidate；设 0 关闭对应协议</td><td><a class="src" data-path="server/main.cpp" data-line="393"></a>、<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="1305"></a></td></tr>
+<tr><td><code>externIP</code></td><td>空</td><td>写进 candidate 的 IP，可多个、可用 <code>$ENV</code></td><td><a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="1309"></a></td></tr>
+<tr><td><code>timeoutSec</code></td><td>15</td><td>连接无数据超时</td><td><a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="1022"></a>、<a class="src" data-path="webrtc/WebRtcSession.cpp" data-line="146"></a></td></tr>
+<tr><td><code>preferredCodecA</code></td><td>PCMA,PCMU,opus,mpeg4-generic</td><td>推流时音频编码偏好</td><td><a class="src" data-path="webrtc/Sdp.cpp" data-line="1716"></a></td></tr>
+<tr><td><code>preferredCodecV</code></td><td>H264,H265,AV1,VP9,VP8</td><td>推流时视频编码偏好</td><td><a class="src" data-path="webrtc/Sdp.cpp" data-line="1737"></a></td></tr>
+<tr><td><code>rembBitRate</code></td><td>0</td><td>非 0 时关 TWCC、改发 REMB 限推流码率</td><td><a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="826"></a></td></tr>
+<tr><td><code>start_bitrate</code> / <code>max_bitrate</code> / <code>min_bitrate</code></td><td>0</td><td>非 0 时写进 answer 的 x-google-*-bitrate</td><td><a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="838"></a></td></tr>
+<tr><td><code>maxRtpCacheMS</code> / <code>maxRtpCacheSize</code></td><td>5000 / 2048</td><td>发送侧重传缓存</td><td><a class="src" data-path="webrtc/Nack.cpp" data-line="82"></a></td></tr>
+<tr><td><code>nackMaxSize</code> / <code>nackMaxMS</code></td><td>2048 / 3000</td><td>视频 jitter buffer 大小和最大延迟；NACK 最长等待</td><td><a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="1411"></a>、<a class="src" data-path="webrtc/Nack.cpp" data-line="373"></a></td></tr>
+<tr><td><code>nackMaxCount</code> / <code>nackIntervalRatio</code></td><td>15 / 1.0</td><td>同一个包最多 NACK 几次、间隔是 RTT 的几倍</td><td><a class="src" data-path="webrtc/Nack.cpp" data-line="374"></a></td></tr>
+<tr><td><code>nackRtpSize</code> / <code>nackAudioRtpSize</code></td><td>8 / 4</td><td>攒多少个包才发 NACK</td><td><a class="src" data-path="webrtc/Nack.cpp" data-line="264"></a></td></tr>
+<tr><td><code>jitterAudioMaxCache</code> / <code>jitterAudioMaxJump</code> / <code>jitterAudioMaxMS</code></td><td>10 / 5 / 300</td><td>音频 jitter buffer</td><td><a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="1417"></a></td></tr>
+<tr><td><code>bfilter</code></td><td>0</td><td>播放时过滤 H.264 B 帧（见上文前提）</td><td><a class="src" data-path="webrtc/WebRtcPlayer.cpp" data-line="229"></a></td></tr>
+<tr><td><code>preferred_tcp</code></td><td>0</td><td>提高 TCP candidate 的优先级；URL 参数可覆盖</td><td><a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="2434"></a></td></tr>
+<tr><td><code>datachannel_echo</code></td><td>1</td><td>DataChannel 收到的消息原样回送（测试用，需 SCTP）</td><td><a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="703"></a></td></tr>
+<tr><td><code>signalingPort</code> / <code>signalingSslPort</code></td><td>0 / 0</td><td>WebSocket 信令服务端口</td><td><a class="src" data-path="server/main.cpp" data-line="395"></a></td></tr>
+<tr><td><code>icePort</code> / <code>iceTcpPort</code> / <code>enableTurn</code></td><td>0 / 0 / 1</td><td>STUN/TURN 服务</td><td><a class="src" data-path="server/main.cpp" data-line="397"></a>、<a class="src" data-path="webrtc/IceTransport.cpp" data-line="829"></a></td></tr>
+<tr><td><code>iceUfrag</code> / <code>icePwd</code></td><td>ZLMediaKit</td><td>STUN/TURN 服务的认证（与浏览器连接的 ufrag 无关）</td><td><a class="src" data-path="webrtc/IceSession.cpp" data-line="36"></a></td></tr>
+<tr><td><code>iceTransportPolicy</code> / <code>iceSessionTimeoutSec</code></td><td>0 / 60</td><td>ICE 选路策略（0 不限 / 1 只走中继 / 2 只走直连）；STUN/TURN 会话超时</td><td><a class="src" data-path="webrtc/IceTransport.cpp" data-line="114"></a>、<a class="src" data-path="webrtc/IceSession.cpp" data-line="83"></a></td></tr>
+<tr><td><code>port_range</code> / <code>max_stun_retry</code></td><td>49152-65535 / 7</td><td>TURN 分配端口范围；STUN 重试次数</td><td><a class="src" data-path="webrtc/IceTransport.cpp" data-line="42"></a></td></tr>
+<tr><td><code>interfaces</code></td><td>空</td><td>ICE 绑定的网卡（弹性公网 IP 场景）</td><td><a class="src" data-path="webrtc/IceTransport.cpp" data-line="1259"></a></td></tr>
+</table>
+<p>另外两个非 <code>[rtc]</code> 段的配置也影响 WebRTC：<code>[rtsp] directProxy</code>（播放时是否补发 SPS/PPS、bfilter 是否生效）和 <code>[protocol] continue_push_ms</code>（推流续推）。</p>
+
+<h2>动手验证</h2>
+
+<h3>在 Mac 上用浏览器播放板子上的流</h3>
+<ol class="steps">
+  <li>先确认流存在：用 gst + MPP 推 RTSP 到板子（例如 <code>rtsp://192.168.1.63/live/test</code>），再查一下：
+<pre><code>curl 'http://192.168.1.63:8080/index/api/getMediaList?secret=你的secret&amp;schema=rtsp'</code></pre></li>
+  <li>打开 <code>http://192.168.1.63:8080/webrtc/?app=live&amp;stream=test&amp;type=play</code>。页面从地址栏读 app / stream / type 拼出 <code>/index/api/webrtc</code> 地址（<a class="src" data-path="www/webrtc/index.html" data-line="133"></a>），点“开始”即可。</li>
+  <li>浏览器的 offer 请求和 zl 的 answer 可以在开发者工具的 Network 面板里看到；answer 里的 <code>a=candidate:</code> 行应该是 <code>192.168.1.63 8000</code>。</li>
+</ol>
+
+<div class="callout warn"><div class="title">从 http 页面推流会失败</div>
+<p>浏览器只允许在安全上下文（https 或 localhost）里调用摄像头 / 麦克风，demo 页面在非 https 下也会弹窗提醒（<a class="src" data-path="www/webrtc/index.html" data-line="135"></a>）。播放不受影响。要在 Mac 上测试推流到 <code>http://192.168.1.63:8080</code>，可以在 Chrome 的 <code>chrome://flags/#unsafely-treat-insecure-origin-as-secure</code> 里加入这个地址，或者给 zl 配 HTTPS 端口。</p></div>
+
+<h3>用 curl 走一遍 WHEP</h3>
+<p>先在 chrome://webrtc-internals 里复制一份浏览器生成的 offer 存成 <code>offer.sdp</code>，然后：</p>
+<pre><code>curl -i -X POST -H 'Content-Type: application/sdp' --data-binary @offer.sdp \
+     'http://192.168.1.63:8080/index/api/whep?app=live&amp;stream=test'</code></pre>
+<p>正常时返回 <code>HTTP/1.1 201</code>、<code>Location: http://192.168.1.63:8080/index/api/delete_webrtc?id=...&amp;token=...</code>，body 是 answer SDP。只是验证协商不会真正建立连接（没有浏览器来做 ICE），这个连接会在 <code>timeoutSec</code> 后超时释放。要提前删掉它：</p>
+<pre><code>curl -X DELETE 'Location 头里的完整地址'</code></pre>
+
+<h3>chrome://webrtc-internals 看什么</h3>
+<ul>
+  <li><b>ICE candidate pair</b>：状态应为 succeeded，远端地址是 <code>192.168.1.63:8000</code>。一直 in-progress 通常是 candidate IP 不对或 UDP 8000 不通。</li>
+  <li><b>DTLS state</b>：connected。卡在 connecting 时看 zl 日志有没有 DTLS 错误。</li>
+  <li><b>inbound-rtp（播放）</b>：<code>packetsLost</code>、<code>nackCount</code>、<code>framesDecoded</code>。<code>framesDecoded</code> 一直为 0 但 <code>bytesReceived</code> 在涨，多半是编码 / profile 问题或者缺 SPS/PPS。</li>
+  <li><b>outbound-rtp（推流）</b>：<code>nackCount</code>、<code>retransmittedPacketsSent</code>，以及带宽估计（由 zl 的 TWCC 反馈驱动）。</li>
+</ul>
+
+<h3>日志关键字</h3>
+<table>
+<tr><th>关键字</th><th>含义</th></tr>
+<tr><td><code>Load webrtc plugin:</code></td><td>第一次协商时注册插件（<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="2271"></a>）</td></tr>
+<tr><td><code>prefix:</code></td><td>每创建一个连接打印一次 ufrag 前缀和取到的本机 IP（<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="190"></a>）</td></tr>
+<tr><td><code>stream not found</code> / <code>already publishing</code></td><td>播放找不到 RTSP 源 / 推流时同名流已存在</td></tr>
+<tr><td><code>Initial selected_pair</code></td><td>ICE 选定了路径（<a class="src" data-path="webrtc/IceTransport.cpp" data-line="2243"></a>）</td></tr>
+<tr><td><code>received rtp packet when dtls not completed</code></td><td>DTLS 没完成就收到 RTP</td></tr>
+<tr><td><code>register incoming rtp stream</code> / <code>send ssrc: ... mapped to track</code></td><td>收 / 发方向的 ssrc 绑定成功，能看到编码名</td></tr>
+<tr><td><code>answer sdp忽略application mline</code> / <code>WebRTC datachannel disabled!</code></td><td>没有 SCTP 支持</td></tr>
+<tr><td><code>webrtc over tcp change poller</code></td><td>TCP 连接切换线程，正常</td></tr>
+<tr><td><code>接受rtp/rtcp/datachannel超时</code> / <code>webrtc data receive timeout</code></td><td>连接超时（前者也会在浏览器从未连上时出现）</td></tr>
+<tr><td><code>rtsp ring buffer detached</code></td><td>播放时源断开</td></tr>
+</table>
+
+<h2>推荐阅读顺序</h2>
+<ol>
+  <li><code>server/WebApi.cpp</code> 的 <code>/index/api/webrtc</code>，再到 <code>WebRtcTransport.cpp</code> 末尾的 <code>negotiateSdp</code>、<code>push_plugin</code>、<code>play_plugin</code>、<code>setWebRtcArgs</code>：先弄清连接对象是怎么来的。</li>
+  <li><code>WebRtcTransport.h</code> 的类声明，然后 <code>WebRtcTransport::onCreate</code> → <code>getAnswerSdp</code> → <code>onIceTransportCompleted</code> → <code>OnDtlsTransportConnected</code> → <code>inputSockData</code>：建连主线。</li>
+  <li><code>WebRtcSession.cpp</code> 全文（不长）和 <code>server/main.cpp</code> 的 <code>setOnCreateSocket</code>：收包怎么找到连接。</li>
+  <li><code>WebRtcTransportImp::onStartWebRTC</code>、<code>onRtp</code>、<code>onSendRtp</code>、<code>onBeforeEncryptRtp</code>、<code>onRtcp</code>，配合 <code>WebRtcPusher.cpp</code> 和 <code>WebRtcPlayer.cpp</code>。</li>
+  <li><code>Sdp.cpp</code> 后半部分的 <code>RtcConfigure</code>（<code>setDefaultSetting</code>、<code>createAnswer</code>、<code>matchMedia</code>）：遇到协商问题再细读。</li>
+  <li><code>Nack.cpp</code>、<code>TwccContext.cpp</code>。</li>
+  <li>最后按需看 <code>IceTransport.cpp</code>（很长，客户端和 TURN 逻辑占大半）、<code>WebRtcClient.cpp</code> 和信令相关文件。<code>DtlsTransport</code> / <code>SrtpSession</code> 来自 mediasoup，一般不用读。</li>
+</ol>
+
+</main>
+</body>
+</html>

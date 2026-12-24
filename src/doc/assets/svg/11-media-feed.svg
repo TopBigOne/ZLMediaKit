@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 455" width="960" height="455" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .t    { font-size: 13px; fill: #1f2328; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .life { stroke: #c4ccd4; stroke-width: 1; stroke-dasharray: 4 4; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="455" fill="#ffffff"/>
+  <rect class="lane" x="10" y="10" width="940" height="110" rx="8"/>
+  <text class="h" x="20" y="28">你的线程（main / 编码线程）</text>
+  <rect class="box" x="20" y="42" width="175" height="62" rx="6"/>
+  <text class="tm" x="30" y="69.0">mk_media_create</text>
+  <text class="s" x="30" y="85.0">new MediaHelper</text>
+  <rect class="box" x="205" y="42" width="175" height="62" rx="6"/>
+  <text class="tm" x="215" y="69.0">mk_media_init_track</text>
+  <text class="s" x="215" y="85.0">先 mk_track_create</text>
+  <rect class="box" x="390" y="42" width="175" height="62" rx="6"/>
+  <text class="tm" x="400" y="69.0">mk_media_init_complete</text>
+  <text class="s" x="400" y="85.0">只有视频也不再等 3 秒</text>
+  <rect class="box" x="575" y="42" width="175" height="62" rx="6"/>
+  <text class="tm" x="585" y="69.0">mk_frame_create</text>
+  <text class="s" x="585" y="85.0">dts / pts 单位毫秒</text>
+  <rect class="key" x="760" y="42" width="175" height="62" rx="6"/>
+  <text class="tm" x="770" y="61.0">mk_media_input_frame</text>
+  <text class="s" x="770" y="77.0">getCacheAbleFrame 后</text>
+  <text class="s" x="770" y="93.0">async 投递，立即返回</text>
+  <path class="ln" d="M195,73 L203,73"/>
+  <path class="ln" d="M380,73 L388,73"/>
+  <path class="ln" d="M565,73 L573,73"/>
+  <path class="ln" d="M750,73 L758,73"/>
+  <text class="s" x="605" y="117">每帧循环：create → input → unref</text>
+  <rect class="lane" x="10" y="140" width="940" height="275" rx="8"/>
+  <text class="h" x="20" y="158">这路流的 poller 线程（MediaHelper::_poller）</text>
+  <rect class="box" x="20" y="175" width="175" height="62" rx="6"/>
+  <text class="tm" x="30" y="202.0">new DevChannel</text>
+  <text class="s" x="30" y="218.0">在 _poller-&gt;sync 里构造</text>
+  <rect class="box" x="205" y="175" width="175" height="62" rx="6"/>
+  <text class="tm" x="215" y="194.0">MediaSink::addTrack</text>
+  <text class="s" x="215" y="210.0">存 track-&gt;clone()</text>
+  <text class="s" x="215" y="226.0">= 一个空的 H264Track</text>
+  <rect class="box" x="390" y="175" width="175" height="62" rx="6"/>
+  <text class="tm" x="400" y="202.0">addTrackCompleted</text>
+  <text class="s" x="400" y="218.0">_max_track_size = 轨道数</text>
+  <rect class="key" x="760" y="175" width="175" height="62" rx="6"/>
+  <text class="tm" x="770" y="202.0">MediaSink::inputFrame</text>
+  <text class="s" x="770" y="218.0">按 index 找到 Track</text>
+  <path class="ln" d="M107,104 L107,173"/>
+  <text class="sm" x="113" y="134">sync</text>
+  <path class="ln" d="M292,104 L292,173"/>
+  <text class="sm" x="298" y="134">sync</text>
+  <path class="ln" d="M477,104 L477,173"/>
+  <text class="sm" x="483" y="134">sync</text>
+  <path class="lnb" d="M847,104 L847,173"/>
+  <text class="sm" x="853" y="134">async</text>
+  <rect class="box" x="760" y="290" width="175" height="62" rx="6"/>
+  <text class="tm" x="770" y="309.0">H264Track::inputFrame</text>
+  <text class="s" x="770" y="325.0">记下 SPS/PPS，拆 NALU</text>
+  <text class="s" x="770" y="341.0">未就绪：进 _frame_unread</text>
+  <rect class="box" x="575" y="290" width="175" height="62" rx="6"/>
+  <text class="tm" x="585" y="317.0">checkTrackIfReady</text>
+  <text class="s" x="585" y="333.0">全部就绪？或超时？</text>
+  <rect class="key" x="390" y="290" width="175" height="62" rx="6"/>
+  <text class="tm" x="400" y="309.0">emitAllTrackReady</text>
+  <text class="s" x="400" y="325.0">创建各协议 Muxer</text>
+  <text class="s" x="400" y="341.0">补发缓存的帧</text>
+  <rect class="box" x="205" y="290" width="175" height="62" rx="6"/>
+  <text class="tm" x="215" y="317.0">MediaSource 注册</text>
+  <text class="s" x="215" y="333.0">rtsp / rtmp / hls ...</text>
+  <rect class="box" x="20" y="290" width="175" height="62" rx="6"/>
+  <text class="tm" x="30" y="317.0">你的 on_regist</text>
+  <text class="s" x="30" y="333.0">也在这个 poller 线程里调用</text>
+  <path class="lnb" d="M847,237 L847,288"/>
+  <path class="lnb" d="M760,321 L752,321"/>
+  <path class="lnb" d="M575,321 L567,321"/>
+  <path class="lnb" d="M390,321 L382,321"/>
+  <path class="lnb" d="M205,321 L197,321"/>
+  <text class="s" x="20" y="440">sync 会阻塞你的线程直到 poller 执行完；input_frame 只投递任务，帧在 poller 线程里排队处理，没有背压。</text>
+</svg>

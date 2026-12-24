@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 390" width="960" height="390" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="390" fill="#ffffff"/>
+
+  <!-- 控制 -->
+  <rect class="lane" x="10" y="10" width="940" height="98" rx="8"/>
+  <text class="h" x="22" y="30">控制：建立发送</text>
+
+  <rect class="box" x="20" y="38" width="210" height="62" rx="6"/>
+  <text class="tm" x="30" y="58">startSendRtp</text>
+  <text class="s"  x="30" y="75">MediaSource::find 找源</text>
+  <text class="s"  x="30" y="92">参数填进 SendRtpArgs</text>
+
+  <rect class="box" x="255" y="38" width="210" height="62" rx="6"/>
+  <text class="tm" x="265" y="58">MultiMediaSourceMuxer</text>
+  <text class="sm" x="265" y="75">::startSendRtp</text>
+  <text class="s"  x="265" y="92">createGopCacheIfNeed 建 _ring</text>
+
+  <rect class="box" x="490" y="38" width="210" height="62" rx="6"/>
+  <text class="tm" x="500" y="58">RtpSender::startSend</text>
+  <text class="s"  x="500" y="75">按 type 选 RtpCachePS / Raw</text>
+  <text class="s"  x="500" y="92">按 con_type 建立连接</text>
+
+  <rect class="key" x="725" y="38" width="215" height="62" rx="6"/>
+  <text class="tm" x="735" y="58">连接成功回调</text>
+  <text class="s"  x="735" y="75">加 Track，在 _ring 上 attach</text>
+  <text class="s"  x="735" y="92">同 SSRC 的旧发送被替换</text>
+
+  <path class="ln" d="M230,69 L253,69"/>
+  <path class="ln" d="M465,69 L488,69"/>
+  <path class="ln" d="M700,69 L723,69"/>
+
+  <!-- 数据 -->
+  <rect class="lane" x="10" y="122" width="940" height="108" rx="8"/>
+  <text class="h" x="22" y="142">数据：RtpSender 用源的 poller，读写都在源所在的线程</text>
+
+  <rect class="box" x="20" y="152" width="210" height="62" rx="6"/>
+  <text class="tm" x="30" y="172">onTrackFrame_l</text>
+  <text class="s"  x="30" y="189">源的每一帧</text>
+  <text class="s"  x="30" y="206">都写一份进 _ring</text>
+
+  <rect class="ring" x="255" y="152" width="210" height="62" rx="6"/>
+  <text class="tm" x="265" y="172">_ring：RingBuffer&lt;Frame&gt;</text>
+  <text class="s"  x="265" y="189">缓存 gop_cache 个 GOP</text>
+  <text class="s"  x="265" y="206">新读者先拿到关键帧</text>
+
+  <rect class="box" x="490" y="152" width="210" height="62" rx="6"/>
+  <text class="tm" x="500" y="172">RtpSender::inputFrame</text>
+  <text class="s"  x="500" y="189">PSEncoderImp：封 PS / TS</text>
+  <text class="s"  x="500" y="206">RawEncoderImp：裸 ES</text>
+
+  <rect class="box" x="725" y="152" width="215" height="62" rx="6"/>
+  <text class="tm" x="735" y="172">RtpCache</text>
+  <text class="s"  x="735" y="189">把 RTP 攒成一批</text>
+  <text class="s"  x="735" y="206">onFlushRtpList 一次写出</text>
+
+  <path class="lnb" d="M230,183 L253,183"/>
+  <path class="lnb" d="M465,183 L488,183"/>
+  <path class="lnb" d="M700,183 L723,183"/>
+  <path class="ln" d="M780,100 L780,114 L360,114 L360,150"/>
+  <text class="s" x="368" y="146">attach 读取器</text>
+  <path class="lnb" d="M832,214 L832,252"/>
+  <text class="s" x="840" y="240">写 socket</text>
+
+  <!-- 连接方式 -->
+  <rect class="lane" x="10" y="246" width="940" height="108" rx="8"/>
+  <text class="h" x="22" y="266">con_type：_socket_rtp 从哪来</text>
+
+  <rect class="box" x="20" y="276" width="172" height="62" rx="6"/>
+  <text class="tm" x="30" y="296">kTcpActive = 0</text>
+  <text class="s"  x="30" y="313">主动连对方的 TCP 端口</text>
+  <text class="s"  x="30" y="330">startSendRtp，is_udp=0</text>
+
+  <rect class="box" x="207" y="276" width="172" height="62" rx="6"/>
+  <text class="tm" x="217" y="296">kUdpActive = 1</text>
+  <text class="s"  x="217" y="313">直接发往对方 UDP 端口</text>
+  <text class="s"  x="217" y="330">startSendRtp，is_udp=1</text>
+
+  <rect class="box" x="394" y="276" width="172" height="62" rx="6"/>
+  <text class="tm" x="404" y="296">kTcpPassive = 2</text>
+  <text class="s"  x="404" y="313">开 TCP 端口等对方连</text>
+  <text class="s"  x="404" y="330">…Passive，is_udp=0</text>
+
+  <rect class="box" x="581" y="276" width="172" height="62" rx="6"/>
+  <text class="tm" x="591" y="296">kUdpPassive = 3</text>
+  <text class="s"  x="591" y="313">等对方先发包再回发</text>
+  <text class="s"  x="591" y="330">…Passive，is_udp=1</text>
+
+  <rect class="key" x="768" y="276" width="172" height="62" rx="6"/>
+  <text class="tm" x="778" y="296">kVoiceTalk = 4</text>
+  <text class="s"  x="778" y="313">借对方推流上来的连接</text>
+  <text class="s"  x="778" y="330">startSendRtpTalk</text>
+
+  <text class="s" x="20" y="376">停止发送 = 删掉 _rtp_sender 里的读取器；读取器的回调持有 RtpSender，读取器一释放，发送器随之析构。</text>
+</svg>

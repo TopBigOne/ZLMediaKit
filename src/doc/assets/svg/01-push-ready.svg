@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 480" width="960" height="480" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .rail { stroke: #8c959f; stroke-width: 1.2; fill: none; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="480" fill="#ffffff"/>
+  <rect class="lane" x="10" y="10" width="940" height="180" rx="8"/>
+  <text class="h" x="20" y="30">① ANNOUNCE：RtspSession 建源（handleReq_ANNOUNCE）</text>
+  <rect class="key" x="20" y="44" width="210" height="60" rx="6"/>
+  <text class="tm" x="30" y="64">RtspSession</text>
+  <text class="sm" x="30" y="81">handleReq_ANNOUNCE</text>
+  <text class="s" x="30" y="96">先按 rtsp schema 找同名源</text>
+  <rect class="box" x="250" y="44" width="215" height="60" rx="6"/>
+  <text class="tm" x="260" y="64">有同名源？</text>
+  <text class="s" x="260" y="81">能 getOwnership：接管，续推</text>
+  <text class="s" x="260" y="96">拿不到所有权：回 406</text>
+  <rect class="box" x="485" y="44" width="215" height="60" rx="6"/>
+  <text class="tm" x="495" y="64">RtspMediaSourceImp</text>
+  <text class="sm" x="495" y="81">make_shared + getOwnership</text>
+  <text class="s" x="495" y="96">没有同名源时新建</text>
+  <rect class="box" x="720" y="44" width="220" height="60" rx="6"/>
+  <text class="tm" x="730" y="64">setProtocolOption</text>
+  <text class="s" x="730" y="81">new MultiMediaSourceMuxer</text>
+  <text class="s" x="730" y="96">enable_rtsp = !directProxy</text>
+  <rect class="box" x="720" y="120" width="220" height="60" rx="6"/>
+  <text class="tm" x="730" y="140">setSdp → loadSdp</text>
+  <text class="sm" x="730" y="157">Factory::getTrackBySdp</text>
+  <text class="sm" x="730" y="172">getRtpDecoderByCodecId</text>
+  <rect class="box" x="485" y="120" width="215" height="60" rx="6"/>
+  <text class="tm" x="495" y="140">MediaSink::addTrack</text>
+  <text class="s" x="495" y="157">clone Track，挂缓存回调</text>
+  <text class="s" x="495" y="172">最后 addTrackCompleted()</text>
+  <rect class="box" x="250" y="120" width="215" height="60" rx="6"/>
+  <text class="tm" x="260" y="140">setListener(session)</text>
+  <text class="s" x="260" y="157">会话成为 muxer 的 delegate</text>
+  <text class="s" x="260" y="172">源 → muxer → 会话</text>
+  <rect class="box" x="20" y="120" width="210" height="60" rx="6"/>
+  <text class="tm" x="30" y="140">此时</text>
+  <text class="s" x="30" y="157">Track 已建好，但未必就绪</text>
+  <text class="s" x="30" y="172">还没有任何源注册</text>
+  <path class="ln" d="M230,74 L248,74"/>
+  <path class="ln" d="M465,74 L483,74"/>
+  <text class="s" x="470" y="66">无</text>
+  <path class="ln" d="M700,74 L718,74"/>
+  <path class="ln" d="M830,104 L830,118"/>
+  <path class="ln" d="M720,150 L702,150"/>
+  <path class="ln" d="M485,150 L467,150"/>
+  <path class="ln" d="M250,150 L232,150"/>
+  <rect class="lane" x="10" y="200" width="940" height="265" rx="8"/>
+  <text class="h" x="20" y="220">② RTP 到达之后（推流连接所在的 poller 线程）</text>
+  <rect class="key" x="20" y="234" width="210" height="60" rx="6"/>
+  <text class="tm" x="30" y="254">RtspSession</text>
+  <text class="sm" x="30" y="271">onRtpSorted</text>
+  <text class="s" x="30" y="286">排好序的 RTP</text>
+  <rect class="box" x="250" y="234" width="215" height="60" rx="6"/>
+  <text class="tm" x="260" y="254">RtspMediaSourceImp</text>
+  <text class="sm" x="260" y="271">onWrite</text>
+  <text class="s" x="260" y="286">先解复用，再写 RTSP 环</text>
+  <rect class="ring" x="485" y="234" width="215" height="60" rx="6"/>
+  <text class="tm" x="495" y="254">RtspMediaSource::onWrite</text>
+  <text class="s" x="495" y="271">第一个 RTP：建环形缓冲</text>
+  <text class="s" x="495" y="286">SDP 已有 → regist() rtsp</text>
+  <rect class="box" x="720" y="234" width="220" height="45" rx="6"/>
+  <text class="tm" x="730" y="254">rtsp 源可被找到</text>
+  <text class="s" x="730" y="271">比其他协议早：不等 Track 就绪</text>
+  <rect class="box" x="250" y="312" width="215" height="60" rx="6"/>
+  <text class="tm" x="260" y="332">RtspDemuxer::inputRtp</text>
+  <text class="s" x="260" y="349">RTP 解码器拼出 Frame</text>
+  <text class="s" x="260" y="364">→ 源 Track → muxer</text>
+  <rect class="box" x="485" y="312" width="215" height="60" rx="6"/>
+  <text class="tm" x="495" y="332">MediaSink::inputFrame</text>
+  <text class="s" x="495" y="349">交给克隆 Track：未就绪先缓存</text>
+  <text class="s" x="495" y="364">每帧都调 checkTrackIfReady</text>
+  <rect class="box" x="720" y="312" width="220" height="60" rx="6"/>
+  <text class="tm" x="730" y="332">checkTrackIfReady</text>
+  <text class="s" x="730" y="349">全部就绪，或三个超时之一</text>
+  <text class="sm" x="730" y="364">wait_track_ready_ms 等</text>
+  <rect class="key" x="720" y="392" width="220" height="60" rx="6"/>
+  <text class="tm" x="730" y="412">emitAllTrackReady</text>
+  <text class="s" x="730" y="429">丢掉仍未就绪的 Track</text>
+  <text class="s" x="730" y="444">onAllTrackReady，再重放缓存帧</text>
+  <rect class="box" x="485" y="392" width="215" height="60" rx="6"/>
+  <text class="tm" x="495" y="412">onAllTrackReady</text>
+  <text class="sm" x="495" y="429">MultiMediaSourceMuxer</text>
+  <text class="s" x="495" y="444">各子复用器 addTrackCompleted</text>
+  <rect class="ring" x="250" y="392" width="215" height="60" rx="6"/>
+  <text class="tm" x="260" y="412">RtmpMediaSource::onWrite</text>
+  <text class="s" x="260" y="429">第一个 RTMP 包：建环</text>
+  <text class="s" x="260" y="444">有 metadata → regist() rtmp</text>
+  <rect class="box" x="20" y="392" width="210" height="60" rx="6"/>
+  <text class="tm" x="30" y="412">其他协议源</text>
+  <text class="s" x="30" y="429">ts、fmp4、hls 同理</text>
+  <text class="s" x="30" y="444">各自第一个包写入时注册</text>
+  <path class="ln" d="M230,264 L248,264"/>
+  <path class="ln" d="M465,264 L483,264"/>
+  <text class="s" x="469" y="256">②</text>
+  <path class="ln" d="M700,264 L718,264"/>
+  <path class="ln" d="M357,294 L357,310"/>
+  <text class="s" x="364" y="306">①</text>
+  <path class="lnb" d="M465,342 L483,342"/>
+  <path class="lnb" d="M700,342 L718,342"/>
+  <path class="lnb" d="M830,372 L830,390"/>
+  <path class="lnb" d="M720,422 L702,422"/>
+  <path class="lnb" d="M485,422 L467,422"/>
+  <path class="ln" d="M250,422 L232,422"/>
+</svg>

@@ -1,0 +1,846 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>帧、轨道与编码插件 · zl 源码导读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+
+<h1>帧、轨道与编码插件</h1>
+<div class="page-meta">对应代码：<code>master@d6ee9d41</code> · 涉及目录：<code>src/Extension/</code>、<code>ext-codec/</code>、<code>src/Codec/</code>（另引用 <code>src/Rtsp/</code>、<code>src/Rtmp/</code> 中的调用点）</div>
+
+<p class="lead">
+ZLMediaKit（zl）能"任意协议进、任意协议出"，靠的是一个和协议无关的中间表示：<b>Frame</b>（一帧编码后的数据，H264 是一个 NALU，AAC 是一帧 ADTS）和 <b>Track</b>（一路音频或视频的编码参数，比如 SPS/PPS、采样率）。
+每种协议只要会"把自己的包解成 Frame"和"把 Frame 打成自己的包"就能接入。编码格式相关的知识——怎么判断关键帧、RTP 怎么分片、RTMP 配置包长什么样——都集中在 <code>ext-codec/</code> 的编码插件里，由 <code>Factory</code> 按编码 ID 分派。
+本页先讲 Frame / Track / Factory 这套抽象，再以 H264 为主线把一种编码从 RTP、RTMP 进出的完整路径走一遍。
+</p>
+
+<h2>这一块负责什么</h2>
+
+<table>
+<tr><th>目录</th><th>职责</th><th>编译方式</th></tr>
+<tr><td><code>src/Extension/</code></td><td>Frame 类族、Track 基类、<code>Factory</code> 与 <code>CodecPlugin</code>、通用 RTP / RTMP 编解码器</td><td>属于 zlmediakit 主库</td></tr>
+<tr><td><code>ext-codec/</code></td><td>具体编码格式的插件：H264、H265、AAC、G711、Opus、L16、MP3、MP2A、MP2V、VP8、VP9、AV1、JPEG</td><td>单独的静态库 <code>ext-codec</code>，CMake 用 glob 收集目录下所有源文件（<a class="src" data-path="ext-codec/CMakeLists.txt" data-line="27">CMakeLists.txt:27</a>）</td></tr>
+<tr><td><code>src/Codec/</code></td><td>真正的编解码（解码成 YUV/PCM、编码回 H264/AAC），基于 FFmpeg、x264、faac</td><td>默认不生效：分别要求 <code>ENABLE_FFMPEG</code>、<code>ENABLE_X264</code>、<code>ENABLE_FAAC</code>，三个选项默认都是 OFF</td></tr>
+</table>
+
+<p>注意区分两种"编解码"：<code>ext-codec</code> 里的 <code>RtpEncoder / RtpDecoder</code> 只做<b>封装格式</b>的转换（RTP 包 ↔ NALU），不碰像素；只有 <code>src/Codec</code> 才是像素级的编解码。zl 转协议的全过程默认不解码，所以 RK3588 上推 4 路 1080p 转 RTMP/HLS 的 CPU 开销很低。</p>
+
+<p>相关配置段：</p>
+<ul>
+<li><code>[rtp]</code>：<code>videoMtuSize</code> / <code>audioMtuSize</code>（RTP 打包时单包最大长度）、<code>lowLatency</code>（H264/H265 RTP 打包是否低延迟）、<code>h264_stap_a</code>（小 NALU 用 STAP-A 还是单 NALU 包）。</li>
+<li><code>[rtmp] enhanced</code>：RTMP 输出 H264/H265 等是否用 Enhanced RTMP 的 FourCC 编码 ID。</li>
+<li><code>[rtsp] directProxy</code>：虽然在 RTSP 页讲，但它决定 RTSP 播放拿到的是"原始 RTP"还是"Frame 重新打的 RTP"，和本页的 SPS/PPS 补发直接相关。</li>
+</ul>
+
+<h2>文件地图</h2>
+
+<table>
+<tr><th>文件</th><th>主要类 / 函数</th><th>职责</th></tr>
+<tr><td><code>src/Extension/Frame.h/.cpp</code></td><td><code>CODEC_MAP</code>、<code>CodecInfo</code>、<code>Frame</code>、<code>FrameImp</code>、<code>FrameFromPtr</code>、<code>FrameInternal</code>、<code>FrameCacheAble</code>、<code>FrameStamp</code>、<code>FrameMerger</code>、<code>FrameWriterInterface</code>、<code>FrameDispatcher</code></td><td>编码 ID 表；帧的接口与各种内存持有方式；多 NALU 合并；帧的一对多分发</td></tr>
+<tr><td><code>src/Extension/Track.h/.cpp</code></td><td><code>Track</code>、<code>VideoTrack</code>、<code>AudioTrack</code>、<code>VideoTrackImp</code>、<code>AudioTrackImp</code>、<code>TrackSource</code></td><td>一路媒体的编码参数、就绪判定、生成 SDP、clone</td></tr>
+<tr><td><code>src/Extension/Factory.h/.cpp</code></td><td><code>CodecPlugin</code>、<code>Factory</code>、<code>REGISTER_CODEC</code></td><td>插件登记与查找；按 SDP / codec id / AMF 创建 Track 和 RTP / RTMP 编解码器</td></tr>
+<tr><td><code>src/Extension/CommonRtp.*</code>、<code>CommonRtmp.*</code></td><td><code>CommonRtpEncoder/Decoder</code>、<code>CommonRtmpEncoder/Decoder</code></td><td>没有专用打包规则的编码（G711、Opus、L16 等）用的通用实现</td></tr>
+<tr><td><code>src/Rtsp/RtpCodec.h</code>、<code>src/Rtmp/RtmpCodec.h</code></td><td><code>RtpCodec</code>、<code>RtpInfo</code>、<code>RtmpCodec</code></td><td>RTP / RTMP 编解码器的基类，持有输出环形缓冲和 SSRC / MTU 等打包参数</td></tr>
+<tr><td><code>ext-codec/H264.*</code></td><td><code>H264FrameHelper</code>、<code>H264Track</code>、<code>getAVCInfo</code>、<code>splitH264</code>、<code>h264_plugin</code></td><td>NALU 类型判断、SPS 解析、Track 逻辑、SDP</td></tr>
+<tr><td><code>ext-codec/H264Rtp.*</code></td><td><code>H264RtpDecoder</code>、<code>H264RtpEncoder</code></td><td>RFC 6184 的单 NALU / STAP-A / FU-A</td></tr>
+<tr><td><code>ext-codec/H264Rtmp.*</code></td><td><code>H264RtmpDecoder</code>、<code>H264RtmpEncoder</code></td><td>AVCDecoderConfigurationRecord 与 AVCC 长度前缀格式</td></tr>
+<tr><td><code>ext-codec/H265*.*</code></td><td><code>H265Track</code>、<code>H265RtpDecoder/Encoder</code>、<code>H265RtmpDecoder/Encoder</code></td><td>和 H264 同构，差异见下文</td></tr>
+<tr><td><code>ext-codec/AAC*.*</code></td><td><code>AACTrack</code>、<code>AACRtpDecoder/Encoder</code>、<code>AACRtmpDecoder/Encoder</code></td><td>ADTS ↔ AudioSpecificConfig、RTP 的 AU header</td></tr>
+<tr><td><code>ext-codec/</code> 其他</td><td><code>G711</code>、<code>Opus</code>、<code>L16</code>、<code>MP3</code>、<code>MP2A</code>、<code>MP2V</code>、<code>VP8</code>、<code>VP9</code>、<code>AV1</code>、<code>JPEG</code>、<code>VpxRtmp</code>、<code>OpusRtmp</code></td><td>各自的 Track 和打包器，见"其他编码格式"</td></tr>
+<tr><td><code>src/Codec/Transcode.*</code></td><td><code>FFmpegDecoder</code>、<code>FFmpegFrame</code>、<code>FFmpegSws</code>、<code>FFmpegSwr</code>、<code>FFmpegUtils</code></td><td>基于 FFmpeg 的解码、缩放、重采样、截图存盘（<code>ENABLE_FFMPEG</code>）</td></tr>
+<tr><td><code>src/Codec/H264Encoder.*</code>、<code>AACEncoder.*</code></td><td><code>H264Encoder</code>、<code>AACEncoder</code></td><td>x264 / faac 编码，只给 <code>DevChannel::inputYUV / inputPCM</code> 用</td></tr>
+</table>
+
+<h2>核心类关系</h2>
+
+<figure class="svg-fig">
+  <img src="assets/svg/02-classes.svg" alt="Frame 类族、Track 类族和 RTP/RTMP 编解码器之间的关系：解码器输出 Frame 给 Track，Track 通过 FrameDispatcher 分发给 delegate，编码器从 Track 获取参数并把 Frame 打成包写入环形缓冲">
+  <figcaption>图 1 · 三组核心类型：Frame 是数据，Track 是参数和分发点，RtpCodec / RtmpCodec 负责协议封装</figcaption>
+</figure>
+
+<p>读图要点：</p>
+<ul>
+<li><b>Frame 只是一个接口</b>（继承 <code>toolkit::Buffer</code> 和 <code>CodecInfo</code>），各子类的区别只在"数据存在哪里、谁负责释放"。编码相关的判断（是不是关键帧）由 <code>H264FrameHelper&lt;Parent&gt;</code> 这种模板以"混入"的方式加到任意一种内存持有方式上。</li>
+<li><b>Track 同时是一个 <code>FrameDispatcher</code></b>：帧写进 Track，Track 先用它更新自己的参数（比如抓到 SPS），再分发给所有 delegate。整个系统里帧的流动基本都是"写进某个 FrameDispatcher → 分发给它的 delegate"。</li>
+<li><b>RtpCodec 也是 FrameDispatcher</b>：解码方向它产出 Frame 分发给 Track；编码方向它重写 <code>inputFrame</code>，把 Frame 打成 RTP 写进 <code>RtpRing</code>。<code>RtmpCodec</code> 结构类似，但它持有一个 Track，解出的帧直接交给这个 Track。</li>
+</ul>
+
+<h2>主流程</h2>
+
+<h3>RTSP 推 H264：RTP 包 → Frame → Track</h3>
+
+<p>用户板子上的 gst + MPP 推 RTSP 走的就是这条路。前半段（RTSP 会话、RTP 排序）在 <a href="03-rtsp.html">03</a>，后半段（Track 就绪、转协议）在 <a href="01-mediasource.html">01</a>，这里讲中间编码相关的部分。</p>
+
+<figure class="svg-fig">
+  <img src="assets/svg/02-h264-rtp-decode.svg" alt="H264RtpDecoder 按 NALU 类型字段分三种情况处理 RTP：单 NALU、STAP-A 拆包、FU-A 合包，输出 Frame 前用 DtsGenerator 生成 dts，丢包时丢弃整个 GOP，最后交给 H264Track">
+  <figcaption>图 2 · H264 RTP 解包：按 payload 第一个字节的类型分三路，丢包时丢到下一个关键帧为止</figcaption>
+</figure>
+
+<ol class="steps">
+<li>
+<p><b>从 SDP 创建 Track 和解码器。</b><code>RtspDemuxer::makeVideoTrack</code>（<a class="src" data-path="src/Rtsp/RtspDemuxer.cpp" data-line="111"></a>）调用 <code>Factory::getTrackBySdp</code>：先按 <code>a=rtpmap</code> 里的编码名（"H264"）查 codec id，查不到再按静态 payload type 查。H264 插件的 <code>getTrackBySdp</code>（<a class="src" data-path="ext-codec/H264.cpp" data-line="663"></a>）从 <code>sprop-parameter-sets</code> 里 base64 解出 SPS/PPS；SDP 里没有时也返回一个空的 <code>H264Track</code>，等 RTP 里带来。然后 <code>Factory::getRtpDecoderByCodecId</code> 创建 <code>H264RtpDecoder</code>，并 <code>addDelegate(track)</code>，解码器的输出就流进 Track。</p>
+</li>
+
+<li>
+<p><b>按 NALU 类型分派。</b>RTP payload 的第一个字节和 H264 NALU 头格式相同，低 5 位是类型。1~23 是普通 NALU（单 NALU 包），24 是 STAP-A（多个小 NALU 聚合在一个包里），28 是 FU-A（一个大 NALU 分片到多个包里）。</p>
+<div class="code-title"><a class="src" data-path="ext-codec/H264Rtp.cpp" data-line="175">H264Rtp.cpp:175</a> decodeRtp</div>
+<pre><code>bool H264RtpDecoder::decodeRtp(const RtpPacket::Ptr &amp;rtp) {
+    auto payload_size = rtp-&gt;getPayloadSize();
+    if (payload_size &lt;= 0) {
+        // 无实际负载
+        return false;
+    }
+    auto frame = rtp-&gt;getPayload();
+    auto stamp = rtp-&gt;getStampMS();
+    auto seq = rtp-&gt;getSeq();
+    int nal = H264_TYPE(frame[0]);
+
+    switch (nal) {
+        case 24:
+            // 24 STAP-A Single-time aggregation packet 5.7.1
+            return unpackStapA(rtp, frame + 1, payload_size - 1, stamp);
+
+        case 28:
+            // 28 FU-A Fragmentation unit
+            if (payload_size &lt; 2) {
+                WarnL &lt;&lt; "FU-A payload too small: " &lt;&lt; payload_size &lt;&lt; ", rtp:\r\n" &lt;&lt; rtp-&gt;dumpString();
+                _gop_dropped = true;
+                return false;
+            }
+            return mergeFu(rtp, frame, payload_size, stamp, seq);
+
+        default: {
+            if (nal &lt; 24) {
+                //Single NAL Unit Packets
+                return singleFrame(rtp, frame, payload_size, stamp);
+            }
+            _gop_dropped = true;
+            WarnL &lt;&lt; "不支持该类型的264 RTP包, nal type:" &lt;&lt; nal &lt;&lt; ", rtp:\r\n" &lt;&lt; rtp-&gt;dumpString();
+            return false;
+        }
+    }
+}</code></pre>
+<p>返回值的含义是"这个 RTP 包是不是关键帧 / 配置帧的开头"。<code>inputRtp</code>（<a class="src" data-path="ext-codec/H264Rtp.cpp" data-line="45"></a>）再把它变成"GOP 起点"：本包是、上一包不是。这个值一路返回给 <code>RtspMediaSourceImp::onWrite</code>，作为 RTSP 环形缓冲的 GOP 标记——directProxy 模式下 RTSP 播放器的秒开就靠它。</p>
+</li>
+
+<li>
+<p><b>FU-A 合包。</b>FU-A 的 payload 前两个字节是 FU indicator 和 FU header：indicator 的高 3 位（F、NRI）加上 header 低 5 位的原始类型，就能还原出 NALU 头。header 里还有 start / end 两个标志位。</p>
+<div class="code-title"><a class="src" data-path="ext-codec/H264Rtp.cpp" data-line="125">H264Rtp.cpp:125</a> mergeFu</div>
+<pre><code>bool H264RtpDecoder::mergeFu(const RtpPacket::Ptr &amp;rtp, const uint8_t *ptr, ssize_t size, uint64_t stamp, uint16_t seq){
+    // ...
+    auto nal_suffix = *ptr &amp; (~0x1F);
+    FuFlags *fu = (FuFlags *) (ptr + 1);
+    if (fu-&gt;start_bit) {
+        // 该帧的第一个rtp包
+        _frame-&gt;_buffer.assign("\x00\x00\x00\x01", 4);
+<span class="hl">        _frame-&gt;_buffer.push_back(nal_suffix | fu-&gt;nal_type);</span>
+        _frame-&gt;_pts = stamp;
+        _fu_dropped = false;
+    }
+
+    if (_fu_dropped) {
+        // 该帧不完整
+        return false;
+    }
+
+    if (!fu-&gt;start_bit &amp;&amp; seq != (uint16_t) (_last_seq + 1)) {
+        // 中间的或末尾的rtp包，其seq必须连续，否则说明rtp丢包，那么该帧不完整，必须得丢弃
+        _fu_dropped = true;
+        _frame-&gt;_buffer.clear();
+        return false;
+    }
+
+    // 后面追加数据
+    _frame-&gt;_buffer.append((char *) ptr + 2, size - 2);
+
+    if (!fu-&gt;end_bit) {
+        // 非末尾包
+        return fu-&gt;start_bit ? (_frame-&gt;keyFrame() || _frame-&gt;configFrame()) : false;
+    }
+
+    // 确保下一次fu必须收到第一个包
+    _fu_dropped = true;
+    // 该帧最后一个rtp包,输出frame
+    outputFrame(rtp, _frame);
+    return false;
+}</code></pre>
+<p>输出的 Frame 统一带 4 字节起始码 <code>00 00 00 01</code>（<code>prefixSize()</code> 为 4），这是 zl 内部 H264 帧的标准形态，RTMP 解码器也会转成这个形态。</p>
+</li>
+
+<li>
+<p><b>生成 dts、处理丢包。</b>RTP 时间戳是 pts。<code>outputFrame</code>（<a class="src" data-path="ext-codec/H264Rtp.cpp" data-line="213"></a>）用 <code>DtsGenerator</code> 由 pts 推算 dts（原理见 <a href="01-mediasource.html">01 的时间戳一节</a>）；SEI / AUD 这类可丢弃帧不参与推算，直接令 dts = pts。随后检查 <code>_gop_dropped</code>：为真时只放行配置帧（SPS/PPS），收到关键帧时清除标志；放行的帧交给 <code>RtpCodec::inputFrame</code>。</p>
+<p>只要 seq 不连续，<code>inputRtp</code> 就置 <code>_gop_dropped</code> 并打 <code>start drop h264 gop</code>，之后除了 SPS/PPS 以外的帧全部丢弃，直到下一个 IDR 打出 <code>new gop received</code>。这样做的理由：P 帧参考了丢失的数据，送下去只会花屏。代价是丢一个包会丢掉剩下的整个 GOP——板子用 Wi-Fi 推流、GOP 又设得很长时，表现为画面周期性卡住几秒。缩短 GOP 或改用 TCP 推流可以缓解。</p>
+<p><code>_frame = obtainFrame()</code> 每次都换一个新对象，因为旧对象可能已经进了环形缓冲被别的线程引用，不能复用。</p>
+</li>
+
+<li>
+<p><b>进入 H264Track。</b><code>RtpCodec::inputFrame</code> 就是 <code>FrameDispatcher::inputFrame</code>，帧被分发给 <code>H264Track</code>。Track 会过滤 AUD、记录 SPS/PPS、在 IDR 前补 SPS/PPS，然后再分发给自己的 delegate（<code>RtspMediaSourceImp::addTrack</code> 挂上的 <code>MultiMediaSourceMuxer</code>）。这一步的细节见下文"H264Track：补 SPS/PPS 与强制关键帧"。</p>
+</li>
+</ol>
+
+<h3>H264 输出：Frame → RTP / RTMP</h3>
+
+<p>反方向：<code>MultiMediaSourceMuxer</code> 把帧交给各协议的 Muxer，Muxer 在 <code>addTrack</code> 时已经通过 Factory 为每个 Track 建好了编码器。以 RTSP 为例，<code>RtspMuxer::addTrack</code>（<a class="src" data-path="src/Rtsp/RtspMuxer.cpp" data-line="62"></a>）要求 Track 已就绪，调用 <code>track-&gt;getSdp(pt)</code> 生成 SDP 片段，再用 <code>Factory::getRtpEncoderByCodecId</code> 创建编码器，并设置 SSRC（视频偶数、音频奇数）和 MTU（<code>[rtp] videoMtuSize / audioMtuSize</code>）。</p>
+
+<figure class="svg-fig">
+  <img src="assets/svg/02-h264-out.svg" alt="H264 帧进入 H264RtpEncoder 时缓存 SPS/PPS、在关键帧前插入，按长度选择 STAP-A、单 NALU 或 FU-A 打包写入 RTP 环形缓冲；进入 H264RtmpEncoder 时用 FrameMerger 把同一时间戳的多个 NALU 合并成一个 AVCC 格式的 RTMP 包">
+  <figcaption>图 3 · H264 的两条输出路径：RTP 按 NALU 打包，RTMP 按帧合并</figcaption>
+</figure>
+
+<div class="code-title"><a class="src" data-path="ext-codec/H264Rtp.cpp" data-line="335">H264Rtp.cpp:335</a> H264RtpEncoder::inputFrame</div>
+<pre><code>bool H264RtpEncoder::inputFrame(const Frame::Ptr &amp;frame) {
+    auto ptr = frame-&gt;data() + frame-&gt;prefixSize();
+    switch (H264_TYPE(ptr[0])) {
+        case H264Frame::NAL_SPS: {
+            _sps = Frame::getCacheAbleFrame(frame);
+            return true;
+        }
+        case H264Frame::NAL_PPS: {
+            _pps = Frame::getCacheAbleFrame(frame);
+            return true;
+        }
+        default: break;
+    }
+
+    GET_CONFIG(int,lowLatency,Rtp::kLowLatency);
+    if (lowLatency) { // 低延迟模式
+        if (_last_frame) {
+            flush();
+        }
+        inputFrame_l(frame, true);
+    } else {
+        if (_last_frame) {
+            // 如果时间戳发生了变化，那么markbit才置true
+<span class="hl">            inputFrame_l(_last_frame, _last_frame-&gt;pts() != frame-&gt;pts());</span>
+        }
+        _last_frame = Frame::getCacheAbleFrame(frame);
+    }
+    return true;
+}
+// ...
+bool H264RtpEncoder::inputFrame_l(const Frame::Ptr &amp;frame, bool is_mark){
+    if (frame-&gt;keyFrame()) {
+        // 保证每一个关键帧前都有SPS与PPS
+        insertConfigFrame(frame-&gt;pts());
+    }
+    packRtp(frame-&gt;data() + frame-&gt;prefixSize(), frame-&gt;size() - frame-&gt;prefixSize(), frame-&gt;pts(), is_mark, false);
+    return true;
+}</code></pre>
+
+<ul>
+<li><b>为什么默认晚一帧发：</b>RTP 的 marker 位应该打在"一帧（access unit）的最后一个包"上。一帧可能由多个 slice NALU 组成，编码器只有看到下一个 NALU 的 pts 变了，才知道上一个是本帧最后一个。<code>[rtp] lowLatency=1</code> 时每个 NALU 都打 marker、立即发出，少一个 NALU 的延迟，但多 slice 的流在部分播放器上会花屏（<code>config.ini</code> 的注释也这么写）。</li>
+<li><b>SPS/PPS 不直接发</b>，而是缓存起来，在每个关键帧前按 <code>mark=false</code> 插入，第一个 SPS 包带 GOP 起点标记（<a class="src" data-path="ext-codec/H264Rtp.cpp" data-line="236">insertConfigFrame</a>）。这样每个 GOP 都自带参数集，播放器中途进入也能解码。</li>
+<li><b>打包方式</b>（<a class="src" data-path="ext-codec/H264Rtp.cpp" data-line="246">packRtp</a>）：NALU 长度 + 3 不超过 <code>MTU − 12</code>（RTP 头）时整包发——<code>h264_stap_a=1</code>（默认）时包成只含一个 NALU 的 STAP-A，为 0 时用单 NALU 包；否则用 FU-A 分片。STAP-A 默认开启是为了兼容旧版浏览器的 WebRTC；有些老 RTSP 设备不认 STAP-A，可以把它设成 0。</li>
+</ul>
+
+<p>RTMP 方向见下文"H264 RTMP 与 AVCDecoderConfigurationRecord"。</p>
+
+<h3>应用直接喂裸流：splitH264</h3>
+
+<p>通过 <code>DevChannel::inputH264</code> / <code>mk_media_input_h264</code> 输入时，调用方给的往往是一整个 access unit，比如 MPP 编出的关键帧常常是 <code>SPS + PPS + IDR</code> 连在一个缓冲区里。路径是：</p>
+<ol>
+<li><code>Factory::getFrameFromPtr(CodecH264, ...)</code> → H264 插件的 <code>getFrameFromPtr</code>（<a class="src" data-path="ext-codec/H264.cpp" data-line="695"></a>）包成 <code>H264FrameNoCacheAble</code>，不拷贝数据，用 <code>prefixSize()</code> 识别 3 字节或 4 字节起始码。</li>
+<li><code>DevChannel::inputFrame</code> 先 <code>getCacheAbleFrame</code> 拷贝一次，投递到归属线程（见 <a href="01-mediasource.html">01</a>）。</li>
+<li><code>H264Track::inputFrame</code> 发现第一个 NALU 不是 I/P slice（是 SPS），就调用 <code>splitH264</code>（<a class="src" data-path="ext-codec/H264.cpp" data-line="312"></a>）按起始码切开，每段包成 <code>FrameInternal</code>——它持有父帧的引用，只记录偏移，不拷贝。</li>
+</ol>
+<p>反过来，如果第一个 NALU 已经是 I/P slice 且 Track 已就绪，就不再切分（快路径）。所以<b>如果一个缓冲区以 slice 开头、后面又粘着别的 NALU，后面那部分不会被识别</b>，喂数据时最好保证"一次一个 access unit，参数集在前"。</p>
+
+<h2>关键实现细节</h2>
+
+<h3>编码 ID 表：CODEC_MAP</h3>
+
+<p>所有编码格式在 <code>Frame.h</code> 里用一个 X-macro 统一登记：编码 ID、音频还是视频、SDP 里的编码名、MPEG-TS/PS 的 stream type、MP4 的 object type。<code>CodecId</code> 枚举、<code>getCodecName</code>、<code>getTrackType</code>、按名字查 ID 等函数都由它展开生成。</p>
+
+<div class="code-title"><a class="src" data-path="src/Extension/Frame.h" data-line="35">Frame.h:35</a> CODEC_MAP（节选）</div>
+<pre><code>#define CODEC_MAP(XX) \
+    XX(CodecH264,  TrackVideo, 0, "H264", PSI_STREAM_H264, MOV_OBJECT_H264)          \
+    XX(CodecH265,  TrackVideo, 1, "H265", PSI_STREAM_H265, MOV_OBJECT_HEVC)          \
+    XX(CodecAAC,   TrackAudio, 2, "mpeg4-generic", PSI_STREAM_AAC, MOV_OBJECT_AAC)   \
+    XX(CodecG711A, TrackAudio, 3, "PCMA", PSI_STREAM_AUDIO_G711A, MOV_OBJECT_G711a)  \
+    XX(CodecG711U, TrackAudio, 4, "PCMU", PSI_STREAM_AUDIO_G711U, MOV_OBJECT_G711u)  \
+    XX(CodecOpus,  TrackAudio, 5, "opus", PSI_STREAM_AUDIO_OPUS, MOV_OBJECT_OPUS)    \
+    // ...
+    XX(CodecMP2A,  TrackAudio, 23, "MPA", PSI_STREAM_AUDIO_MPEG1, MOV_OBJECT_MP3)</code></pre>
+
+<p>共 24 项（0~23）。表里有不代表有插件：H266、TS、PS、ADPCM、SVAC、G722/723/728/729 等没有对应的 <code>CodecPlugin</code>，Factory 会退回到通用实现（见"CodecPlugin 与 REGISTER_CODEC"）。</p>
+
+<p><code>CodecInfo::getIndex()</code>（<a class="src" data-path="src/Extension/Frame.h" data-line="203"></a>）在没有显式设置 index 时返回 TrackType（视频 0、音频 1）。<code>MediaSink</code> 按 index 区分 Track，所以一路流里通常最多一个视频一个音频；多音轨的场景需要调用方自己 <code>setIndex</code>。</p>
+
+<h3>Frame 类族与"可缓存"</h3>
+
+<p>Frame 的接口里除了数据和时间戳（单位都是毫秒），最重要的是这几个判断：</p>
+
+<div class="code-title"><a class="src" data-path="src/Extension/Frame.h" data-line="245">Frame.h:245</a> Frame 的帧属性接口</div>
+<pre><code>    /**
+     * 返回是否为关键帧
+     */
+    virtual bool keyFrame() const = 0;
+
+    /**
+     * 是否为配置帧，譬如sps pps vps
+     */
+    virtual bool configFrame() const = 0;
+
+    /**
+     * 是否可以缓存
+     */
+    virtual bool cacheAble() const { return true; }
+
+    /**
+     * 该帧是否可以丢弃
+     * SEI/AUD帧可以丢弃
+     * 默认都不能丢帧
+     */
+    virtual bool dropAble() const { return false; }
+
+    /**
+     * 是否为可解码帧
+     * sps pps等帧不能解码
+     */
+    virtual bool decodeAble() const {
+        if (getTrackType() != TrackVideo) {
+            // 非视频帧都可以解码
+            return true;
+        }
+        // 默认非sps pps帧都可以解码
+        return !configFrame();
+    }</code></pre>
+
+<p>各子类的区别在于内存怎么持有：</p>
+<table>
+<tr><th>类</th><th>数据存放</th><th>可缓存</th><th>典型用途</th></tr>
+<tr><td><a class="src" data-path="src/Extension/Frame.h" data-line="314">FrameImp</a></td><td>自带 <code>BufferLikeString</code>，用 <code>FrameImp::create&lt;T&gt;()</code> 从对象池取</td><td>是</td><td>RTP / RTMP 解码器拼出来的帧</td></tr>
+<tr><td><a class="src" data-path="src/Extension/Frame.h" data-line="364">FrameFromPtr</a></td><td>只存外部指针，不拷贝</td><td>否</td><td><code>Factory::getFrameFromPtr</code>，调用方的缓冲区</td></tr>
+<tr><td><a class="src" data-path="src/Extension/Frame.h" data-line="423">FrameInternalBase / FrameInternal</a></td><td>指向父帧内部的一段，持有父帧引用</td><td>随父帧</td><td><code>splitH264</code>、AAC 按 ADTS 拆帧</td></tr>
+<tr><td><a class="src" data-path="src/Extension/Frame.h" data-line="486">FrameCacheAble</a></td><td>原帧可缓存就引用原帧；否则拷贝一份（或接管调用方传入的 Buffer）</td><td>是</td><td><code>getCacheAbleFrame</code> 的实现；也能"强制标记为关键帧"</td></tr>
+<tr><td><a class="src" data-path="src/Extension/Frame.h" data-line="537">FrameStamp</a></td><td>包住另一帧，只改 dts/pts</td><td>随原帧</td><td><code>modify_stamp</code> 修正时间戳</td></tr>
+<tr><td><a class="src" data-path="src/Extension/Frame.h" data-line="461">FrameAutoDelete</a>、<a class="src" data-path="src/Extension/Frame.h" data-line="473">FrameToCache</a></td><td>析构时 <code>delete[]</code> 数据；把指针帧声明为可缓存（数据是静态的）</td><td>是</td><td>C API；静音 AAC 帧</td></tr>
+</table>
+
+<p><b>"可缓存"是线程安全的关键。</b>不可缓存的帧指向调用方的内存，只在 <code>inputFrame</code> 这次同步调用期间有效。凡是要把帧留到以后用——放进 GOP 缓存、投递到别的线程、缓存在 <code>_frame_unread</code>——都必须先 <code>Frame::getCacheAbleFrame(frame)</code>（<a class="src" data-path="src/Extension/Frame.cpp" data-line="34"></a>），代码里能看到大量这样的调用。自己写插件或 delegate 时如果漏掉这一步，就会出现偶发花屏或崩溃，而且很难复现。</p>
+
+<p><b>FrameDispatcher</b>（<a class="src" data-path="src/Extension/Frame.h" data-line="703"></a>）用 <code>map&lt;void*, FrameWriterInterface::Ptr&gt;</code> 存 delegate，<code>inputFrame</code> 在递归锁内逐个调用。它顺便统计帧数、关键帧数、GOP 大小和间隔（<a class="src" data-path="src/Extension/Frame.h" data-line="798">doStatistics</a>），<code>getMediaList</code> 返回的 <code>gop_size</code>、<code>gop_interval_ms</code>、<code>key_frames</code> 就来自这里。</p>
+
+<h3>关键帧、配置帧、可丢弃帧</h3>
+
+<p>这三个属性决定了 GOP 缓存从哪里开始、哪些帧能丢、什么时候补参数集。H264 的定义：</p>
+
+<div class="code-title"><a class="src" data-path="ext-codec/H264.h" data-line="45">H264.h:45</a> H264FrameHelper 的判断</div>
+<pre><code>    bool keyFrame() const override {
+        auto nal_ptr = (uint8_t *) this-&gt;data() + this-&gt;prefixSize();
+        return H264_TYPE(*nal_ptr) == NAL_IDR &amp;&amp; decodeAble();
+    }
+
+    bool configFrame() const override {
+        auto nal_ptr = (uint8_t *) this-&gt;data() + this-&gt;prefixSize();
+        switch (H264_TYPE(*nal_ptr)) {
+            case NAL_SPS:
+            case NAL_PPS: return true;
+            default: return false;
+        }
+    }
+
+    bool dropAble() const override {
+        auto nal_ptr = (uint8_t *) this-&gt;data() + this-&gt;prefixSize();
+        switch (H264_TYPE(*nal_ptr)) {
+            case NAL_SEI:
+            case NAL_AUD: return true;
+            default: return false;
+        }
+    }
+
+    bool decodeAble() const override {
+        auto nal_ptr = (uint8_t *) this-&gt;data() + this-&gt;prefixSize();
+        auto type = H264_TYPE(*nal_ptr);
+        // 多slice情况下, first_mb_in_slice 表示其为一帧的开始
+<span class="hl">        return type &gt;= NAL_B_P &amp;&amp; type &lt;= NAL_IDR &amp;&amp; (nal_ptr[1] &amp; 0x80);</span>
+    }</code></pre>
+
+<table>
+<tr><th>属性</th><th>H264 的含义</th><th>谁在用</th></tr>
+<tr><td>关键帧 <code>keyFrame</code></td><td>IDR（类型 5）且是一帧的第一个 slice</td><td>GOP 缓存起点、RTMP 包的 frame type、丢包后恢复、RTP 编码器补 SPS/PPS</td></tr>
+<tr><td>配置帧 <code>configFrame</code></td><td>SPS（7）、PPS（8）</td><td>GOP 起点（参数集在 IDR 前）、丢 GOP 期间仍然放行</td></tr>
+<tr><td>可丢弃 <code>dropAble</code></td><td>SEI（6）、AUD（9）</td><td>不参与 dts 推算、不改变"上一帧是不是配置帧"的状态</td></tr>
+<tr><td>可解码 <code>decodeAble</code></td><td>slice（1~5）且 <code>first_mb_in_slice == 0</code></td><td>"一帧的开始"；<code>FrameMerger</code> 据此切分帧</td></tr>
+</table>
+
+<p><code>nal_ptr[1] &amp; 0x80</code> 是个巧妙的写法：slice header 的第一个字段 <code>first_mb_in_slice</code> 用指数哥伦布编码，值为 0 时编码成单个 bit 1，所以只要看最高位。多 slice 的帧里只有第一个 slice 满足，后续 slice 既不是"关键帧"也不是"可解码"，不会被误当成新的一帧。</p>
+
+<h3>Track：ready 与 clone</h3>
+
+<div class="code-title"><a class="src" data-path="src/Extension/Track.h" data-line="27">Track.h:27</a> Track 基类（节选）</div>
+<pre><code>class Track : public FrameDispatcher, public CodecInfo {
+public:
+    // ...
+    Track(const Track &amp;that) {
+        _bit_rate = that._bit_rate;
+        setIndex(that.getIndex());
+    }
+    // ...
+    virtual bool ready() const = 0;
+    // ...
+    virtual Track::Ptr clone() const = 0;
+    // ...
+    virtual bool update() { return false; }
+    // ...
+    virtual Sdp::Ptr getSdp(uint8_t payload_type) const = 0;
+    // ...
+    virtual toolkit::Buffer::Ptr getExtraData() const { return nullptr; }
+    // ...
+    virtual void setExtraData(const uint8_t *data, size_t size) {}</code></pre>
+
+<ul>
+<li><b><code>ready()</code></b>：打包需要的参数是否齐全。H264 要 SPS 和 PPS 都有（<a class="src" data-path="ext-codec/H264.cpp" data-line="399"></a>），H265 还要 VPS（<a class="src" data-path="ext-codec/H265.cpp" data-line="453"></a>），AAC 要 AudioSpecificConfig；没有插件时用的 <code>VideoTrackImp</code> 以宽高大于 0 为准，<code>AudioTrackImp</code> 总是就绪。<a href="01-mediasource.html">01</a> 里 MediaSink 的等待逻辑就是在等它变 true。</li>
+<li><b><code>clone()</code></b>：拷贝构造只复制码率和 index，<b>不复制 delegate</b>（基类 <code>FrameDispatcher</code> 部分是默认构造）。派生类如 <code>H264Track</code> 的拷贝会带上 SPS/PPS 和宽高（<a class="src" data-path="ext-codec/H264.cpp" data-line="537"></a>）。这样 MediaSink 拿到的克隆体有参数、没有转发关系，可以安全地挂自己的回调。</li>
+<li><b><code>getExtraData / setExtraData</code></b>：编码参数和"容器格式的配置记录"互转，RTMP 和 MP4 用。H264 对应 AVCDecoderConfigurationRecord，AAC 对应 2 字节的 AudioSpecificConfig。</li>
+<li><b><code>getSdp(pt)</code></b>：生成 SDP 的 <code>m=</code> 段。H264 的 <code>H264Sdp</code>（<a class="src" data-path="ext-codec/H264.cpp" data-line="606"></a>）写入 <code>packetization-mode</code>（取 <code>h264_stap_a</code> 的值）、<code>profile-level-id</code>（SPS 第 1~3 字节）和 <code>sprop-parameter-sets</code>（SPS、PPS 的 base64）。</li>
+<li><b><code>VideoTrack::getConfigFrames</code></b>（<a class="src" data-path="src/Extension/Track.h" data-line="170"></a>）返回当前的参数集帧，MP4 录制等需要把参数集单独写出的地方用。</li>
+</ul>
+
+<h3>CodecPlugin 与 REGISTER_CODEC</h3>
+
+<p>每种编码格式对外只暴露一个 <code>CodecPlugin</code> 结构体：8 个函数指针，分别负责"我是谁"和"给我造一个 Track / RTP 编码器 / RTP 解码器 / RTMP 编码器 / RTMP 解码器 / 指针帧"。</p>
+
+<div class="code-title"><a class="src" data-path="src/Extension/Factory.h" data-line="24">Factory.h:24</a> CodecPlugin</div>
+<pre><code>struct CodecPlugin {
+    CodecId (*getCodec)();
+    Track::Ptr (*getTrackByCodecId)(int sample_rate, int channels, int sample_bit);
+    Track::Ptr (*getTrackBySdp)(const SdpTrack::Ptr &amp;track);
+    RtpCodec::Ptr (*getRtpEncoderByCodecId)(uint8_t pt);
+    RtpCodec::Ptr (*getRtpDecoderByCodecId)();
+    RtmpCodec::Ptr (*getRtmpEncoderByTrack)(const Track::Ptr &amp;track);
+    RtmpCodec::Ptr (*getRtmpDecoderByTrack)(const Track::Ptr &amp;track);
+    Frame::Ptr (*getFrameFromPtr)(const char *data, size_t bytes, uint64_t dts, uint64_t pts);
+};</code></pre>
+
+<figure class="svg-fig">
+  <img src="assets/svg/02-codec-plugin.svg" alt="静态初始化阶段 REGISTER_CODEC 把 14 个插件地址放入待注册列表；第一次调用 getCodecPlugin 时逐个 registerPlugin 写入 codec id 到插件的表；Factory 的各个函数按 codec id 查表，找到就调用插件函数，找不到就退回通用实现">
+  <figcaption>图 4 · 插件的登记与查找：静态初始化只登记地址，第一次查找时才真正注册</figcaption>
+</figure>
+
+<div class="code-title"><a class="src" data-path="src/Extension/Factory.cpp" data-line="28">Factory.cpp:28</a> REGISTER_CODEC 与懒注册</div>
+<pre><code>#define REGISTER_CODEC(plugin) \
+extern CodecPlugin plugin;     \
+static toolkit::onceToken REGISTER_STATIC_VAR(s_token, __LINE__) ([]() { \
+<span class="hl">    getPendingCodecPlugins().push_back(&amp;plugin); \</span>
+});
+// ...
+REGISTER_CODEC(vp8_plugin);
+REGISTER_CODEC(vp9_plugin);
+REGISTER_CODEC(h264_plugin);
+REGISTER_CODEC(h265_plugin);
+// ...
+static const CodecPlugin *getCodecPlugin(CodecId codec) {
+    static const std::unordered_map&lt;int, const CodecPlugin *&gt; &amp;plugins = []() -&gt; const std::unordered_map&lt;int, const CodecPlugin *&gt; &amp; {
+        for (auto plugin : getPendingCodecPlugins()) {
+            Factory::registerPlugin(*plugin);
+        }
+        return getCodecPlugins();
+    }();
+    auto it = plugins.find((int)codec);
+    return it == plugins.end() ? nullptr : it-&gt;second;
+}
+
+void Factory::registerPlugin(const CodecPlugin &amp;plugin) {
+    InfoL &lt;&lt; "Load codec: " &lt;&lt; getCodecName(plugin.getCodec());
+    getCodecPlugins()[(int)(plugin.getCodec())] = &amp;plugin;
+}</code></pre>
+
+<p>为什么要绕这一圈：</p>
+<ul>
+<li><b>静态初始化顺序。</b>插件对象定义在 <code>ext-codec</code> 的各个 .cpp 里，表定义在 <code>Factory.cpp</code>，跨编译单元的静态初始化顺序不确定。所以表用函数内 static（<a class="src" data-path="src/Extension/Factory.cpp" data-line="38"></a>），静态初始化阶段只把插件<b>地址</b>压进待注册列表（取地址不依赖对象是否已初始化），第一次查找时才真正读插件里的函数指针。</li>
+<li><b>静态库链接。</b><code>ext-codec</code> 是静态库，链接器只拉入被引用的 .o。<code>REGISTER_CODEC</code> 在主库里对插件符号取地址（odr-use），保证插件所在的 .o 一定被链接进来（源码注释特别提到 MSVC 的 LNK2019）。</li>
+<li>源码 <a class="src" data-path="src/Extension/Factory.cpp" data-line="50"></a> 的注释说"Factory.h 中的 REGISTER_CODEC 宏"，实际宏定义在 <code>Factory.cpp:28</code>，注释与代码不符，不影响行为。</li>
+</ul>
+
+<p>Factory 的各个函数都是"查插件、找不到就兜底"：</p>
+<table>
+<tr><th>Factory 函数</th><th>有插件</th><th>没有插件时的兜底</th></tr>
+<tr><td><a class="src" data-path="src/Extension/Factory.cpp" data-line="88">getTrackBySdp</a></td><td><code>plugin-&gt;getTrackBySdp</code></td><td>先按编码名、再按静态 PT（<a class="src" data-path="src/Rtsp/Rtsp.h" data-line="34">RTP_PT_MAP</a>）得到 codec id，再走 <code>getTrackByCodecId</code></td></tr>
+<tr><td><a class="src" data-path="src/Extension/Factory.cpp" data-line="164">getTrackByCodecId</a></td><td><code>plugin-&gt;getTrackByCodecId</code></td><td>音频 <code>AudioTrackImp</code>、视频 <code>VideoTrackImp</code>（宽高为 0，永远不就绪）</td></tr>
+<tr><td><a class="src" data-path="src/Extension/Factory.cpp" data-line="111">getRtpEncoderByCodecId</a> / <a class="src" data-path="src/Extension/Factory.cpp" data-line="120">getRtpDecoderByCodecId</a></td><td>插件的编解码器</td><td><code>CommonRtpEncoder</code>：按 MTU 切片；<code>CommonRtpDecoder</code>：同一时间戳的包拼成一帧，丢包则丢整帧</td></tr>
+<tr><td><a class="src" data-path="src/Extension/Factory.cpp" data-line="225">getRtmpDecoderByTrack</a> / <a class="src" data-path="src/Extension/Factory.cpp" data-line="234">getRtmpEncoderByTrack</a></td><td>插件的编解码器（可能返回 nullptr 表示不支持 RTMP）</td><td><code>CommonRtmpDecoder</code>；编码器只在该编码有 RTMP codec id 时用 <code>CommonRtmpEncoder</code>，否则 nullptr</td></tr>
+<tr><td><a class="src" data-path="src/Extension/Factory.cpp" data-line="244">getAmfByCodecId</a></td><td colspan="2">codec id → RTMP metadata 里的 codec id。<code>[rtmp] enhanced=1</code>（默认）时 H264/H265/Opus/AV1/VP8/VP9 用 FourCC（如 <code>avc1</code>、<code>hvc1</code>），否则用传统数字 ID</td></tr>
+<tr><td><a class="src" data-path="src/Extension/Factory.cpp" data-line="262">getFrameFromPtr</a> / <a class="src" data-path="src/Extension/Factory.cpp" data-line="272">getFrameFromBuffer</a></td><td><code>plugin-&gt;getFrameFromPtr</code></td><td>普通 <code>FrameFromPtr</code>；<code>getFrameFromBuffer</code> 再包一层 <code>FrameCacheAble</code> 并接管 Buffer，零拷贝得到可缓存帧</td></tr>
+</table>
+
+<p>视频的 <code>VideoTrackImp</code> 兜底宽高为 0、永远不会就绪，所以<b>没有插件的视频编码（例如 H266）推进来，会在 <code>wait_track_ready_ms</code> 后被丢弃</b>；没有插件的音频编码（例如 G722）则能直接透传。</p>
+
+<h3>H264：SPS 解析</h3>
+
+<p><code>getAVCInfo</code>（<a class="src" data-path="ext-codec/H264.cpp" data-line="118"></a>）是 zl 自己写的 SPS 解析器，只提取宽、高、帧率，不依赖第三方库：</p>
+<ol>
+<li><code>rbsp_from_nalu</code>（<a class="src" data-path="ext-codec/H264.cpp" data-line="42"></a>）去掉防竞争字节 <code>00 00 03</code> 中的 <code>03</code>。</li>
+<li>用一个带越界检查的 <code>BitStream</code>（<a class="src" data-path="ext-codec/H264.cpp" data-line="57"></a>）按 H.264 7.3.2.1 依次读字段：high profile 的 chroma_format_idc 与 scaling matrix、log2_max_frame_num、POC 类型、参考帧数、宏块宽高、帧/场编码标志、裁剪参数。</li>
+<li>宽高 = 宏块数 × 16 − 裁剪量 × 裁剪单位（<a class="src" data-path="ext-codec/H264.cpp" data-line="246"></a>）。1080p 实际编码高度是 1088，靠 <code>frame_crop_bottom_offset</code> 裁掉 8 行，这里会算出 1080。</li>
+<li>如果 VUI 里有 timing_info，帧率 = <code>time_scale / (2 × num_units_in_tick)</code>（<a class="src" data-path="ext-codec/H264.cpp" data-line="274"></a>）。<b>SPS 里不带 timing_info 时帧率是 0</b>，这时 <code>codec info</code> 日志里帧率显示为 0，但不影响转发。</li>
+</ol>
+<p>解析失败不会抛异常，只返回 false，宽高保持 0。<code>H264Track::inputFrame_l</code> 只在"SPS 变化"或"参数集第一次凑齐"时重新解析，避免对同一份坏 SPS 反复解析。</p>
+
+<h3>H264Track：补 SPS/PPS 与强制关键帧</h3>
+
+<figure class="svg-fig">
+  <img src="assets/svg/02-h264-track.svg" alt="H264Track::inputFrame 先判断是否需要按起始码拆分，每个 NALU 进入 inputFrame_l：AUD 丢弃；SPS、PPS 记录下来并标记；普通帧在刚收到参数集后被强制标为关键帧，IDR 前若没有参数集则插入缓存的 SPS/PPS，最后分发给 delegate">
+  <figcaption>图 5 · H264Track 处理一个 NALU 的流程</figcaption>
+</figure>
+
+<div class="code-title"><a class="src" data-path="ext-codec/H264.cpp" data-line="403">H264.cpp:403</a> H264Track::inputFrame</div>
+<pre><code>bool H264Track::inputFrame(const Frame::Ptr &amp;frame) {
+    using H264FrameInternal = FrameInternal&lt;H264FrameNoCacheAble&gt;;
+    int type = H264_TYPE(frame-&gt;data()[frame-&gt;prefixSize()]);
+    if ((type == H264Frame::NAL_B_P || type == H264Frame::NAL_IDR) &amp;&amp; ready()) {
+        return inputFrame_l(frame);
+    }
+
+    // 非I/B/P帧情况下，split一下，防止多个帧粘合在一起
+    bool ret = false;
+    splitH264(frame-&gt;data(), frame-&gt;size(), frame-&gt;prefixSize(), [&amp;](const char *ptr, size_t len, size_t prefix) {
+        H264FrameInternal::Ptr sub_frame = std::make_shared&lt;H264FrameInternal&gt;(frame, (char *)ptr, len, prefix);
+        if (inputFrame_l(sub_frame)) {
+            ret = true;
+        }
+    });
+    return ret;
+}</code></pre>
+
+<div class="code-title"><a class="src" data-path="ext-codec/H264.cpp" data-line="541">H264.cpp:541</a> H264Track::inputFrame_l</div>
+<pre><code>bool H264Track::inputFrame_l(const Frame::Ptr &amp;frame) {
+    int type = H264_TYPE(frame-&gt;data()[frame-&gt;prefixSize()]);
+    if (type == H264Frame::NAL_AUD) {
+        // AUD帧丢弃
+        return false;
+    }
+    bool was_ready = ready();
+    bool ret = true;
+    switch (type) {
+        case H264Frame::NAL_SPS: {
+            _sps = string(frame-&gt;data() + frame-&gt;prefixSize(), frame-&gt;size() - frame-&gt;prefixSize());
+            _latest_is_sps = true;
+            ret = VideoTrack::inputFrame(frame);
+            break;
+        }
+        // ...
+        default:
+            // 避免识别不出关键帧
+            if (latestIsConfigFrame() &amp;&amp; !frame-&gt;dropAble()) {
+                if (!frame-&gt;keyFrame()) {
+<span class="hl">                    const_cast&lt;Frame::Ptr &amp;&gt;(frame) = std::make_shared&lt;FrameCacheAble&gt;(frame, true);</span>
+                }
+            }
+            // 判断是否是I帧, 并且如果是,那判断前面是否插入过config帧, 如果插入过就不插入了
+            if (frame-&gt;keyFrame() &amp;&amp; !latestIsConfigFrame()) {
+<span class="hl">                insertConfigFrame(frame);</span>
+            }
+            if(!frame-&gt;dropAble()){
+                _latest_is_pps = false;
+                _latest_is_sps = false;
+            }
+            ret = VideoTrack::inputFrame(frame);
+            break;
+    }
+    // ...
+    bool configuration_became_ready = !was_ready &amp;&amp; ready();
+    if (_width == 0 &amp;&amp; ready() &amp;&amp; (type == H264Frame::NAL_SPS || configuration_became_ready)) {
+        update();
+    }
+    return ret;
+}</code></pre>
+
+<p>两个"修正"值得细看：</p>
+<ul>
+<li><b>IDR 前补 SPS/PPS</b>：如果 IDR 前面紧挨着的不是 SPS+PPS，就用缓存的参数集生成两个配置帧插在它前面（时间戳与 IDR 相同，<a class="src" data-path="ext-codec/H264.cpp" data-line="592"></a>）。典型场景是 RTSP 推流端只在 SDP 里给了参数集、RTP 里不带：Track 从 SDP 构造时已经有 SPS/PPS，IDR 来了就补上。这样下游每个 GOP 都以 SPS 开头，GOP 缓存、HLS 切片、新播放器都能直接解码。注意 directProxy 模式下 RTSP / WebRTC 播放拿的是<b>原始 RTP</b>，不经过这一步，所以那种推流端用 WebRTC 播放会黑屏——这就是 <code>RtspMediaSourceImp.cpp</code> 注释里建议"RTSP 推流 RTC 播放时关闭直接代理"的原因。</li>
+<li><b>强制关键帧</b>：刚收到 SPS+PPS 后的第一个非 SEI/AUD 帧，即使类型不是 IDR，也被包成 <code>FrameCacheAble(frame, true)</code> 标为关键帧。有些编码器（包括一些硬件编码器的"intra refresh"模式）用非 IDR 的 I 帧作为随机接入点，没有这一步的话整路流可能永远等不到"关键帧"，GOP 缓存失效、HLS 无法切片。</li>
+</ul>
+
+<h3>H264 RTP 打包细节</h3>
+
+<p>FU-A 分片（<a class="src" data-path="ext-codec/H264Rtp.cpp" data-line="258">packRtpFu</a>）：</p>
+<ul>
+<li>每片 payload 最多 <code>MTU − 12 − 2</code> 字节（RTP 头 12 字节、FU indicator + FU header 2 字节）。默认 <code>videoMtuSize=1400</code>，即每片 1386 字节。</li>
+<li>FU indicator = 原 NALU 头的 F/NRI 位 | 28；FU header = 原类型，首片置 start 位，末片置 end 位。原 NALU 头本身不发（偏移从 1 开始）。</li>
+<li>只有最后一片可能带 marker 位（且要 <code>is_mark</code> 为真）。</li>
+<li><code>makeRtp</code> 先分配 RTP 包再 <code>memcpy</code> payload，所以打包有一次拷贝。</li>
+</ul>
+<p>RTP 的时间戳用的是帧的 <b>pts</b>（RTSP 规定 RTP 时间戳是显示时间），所以有 B 帧的流 RTP 时间戳不单调，<code>RtspMuxer</code> 对视频的 <code>Stamp</code> 打开了 <code>enableRollback</code>（<a class="src" data-path="src/Rtsp/RtspMuxer.cpp" data-line="136"></a>）。</p>
+
+<h3>H264 RTMP 与 AVCDecoderConfigurationRecord</h3>
+
+<p>RTMP（以及 FLV、MP4）不用起始码，而用 AVCC 格式：每个 NALU 前面是 4 字节大端长度。参数集不放在数据里，而是单独发一个"配置包"，内容是 AVCDecoderConfigurationRecord。</p>
+
+<div class="code-title"><a class="src" data-path="ext-codec/H264Rtmp.cpp" data-line="19">H264Rtmp.cpp:19</a> 解码与编码</div>
+<pre><code>void H264RtmpDecoder::inputRtmp(const RtmpPacket::Ptr &amp;pkt) {
+    if (pkt-&gt;isConfigFrame()) {
+        CHECK_RET(pkt-&gt;size() &gt; 5);
+<span class="hl">        getTrack()-&gt;setExtraData((uint8_t *)pkt-&gt;data() + 5, pkt-&gt;size() - 5);</span>
+        return;
+    }
+
+    CHECK_RET(pkt-&gt;size() &gt; 9);
+    uint8_t *cts_ptr = (uint8_t *)(pkt-&gt;buffer.data() + 2);
+    int32_t cts = (((cts_ptr[0] &lt;&lt; 16) | (cts_ptr[1] &lt;&lt; 8) | (cts_ptr[2])) + 0xff800000) ^ 0xff800000;
+    auto pts = pkt-&gt;time_stamp + cts;
+    splitFrame((uint8_t *)pkt-&gt;data() + 5, pkt-&gt;size() - 5, pkt-&gt;time_stamp, pts);
+}
+// ...
+bool H264RtmpEncoder::inputFrame(const Frame::Ptr &amp;frame) {
+    if (!_rtmp_packet) {
+        _rtmp_packet = RtmpPacket::create();
+        // flags/not config/cts预占位
+        _rtmp_packet-&gt;buffer.resize(5);
+    }
+
+    return _merger.inputFrame(frame, [this](uint64_t dts, uint64_t pts, const Buffer::Ptr &amp;, bool have_key_frame) {
+            // flags
+            _rtmp_packet-&gt;buffer[0] = (uint8_t)RtmpVideoCodec::h264 | ((uint8_t)(have_key_frame ? RtmpFrameType::key_frame : RtmpFrameType::inter_frame) &lt;&lt; 4);
+            _rtmp_packet-&gt;buffer[1] = (uint8_t)RtmpH264PacketType::h264_nalu;
+            int32_t cts = pts - dts;
+            // cts
+            set_be24(&amp;_rtmp_packet-&gt;buffer[2], cts);
+            // ...
+            RtmpCodec::inputRtmp(_rtmp_packet);
+            _rtmp_packet = nullptr;
+        }, &amp;_rtmp_packet-&gt;buffer);
+}</code></pre>
+
+<ul>
+<li>RTMP 视频 tag 的前 5 字节：1 字节 <code>frame_type(4bit) | codec_id(4bit)</code>、1 字节 packet type（0 配置、1 NALU）、3 字节有符号 cts（pts − dts）。解码时 cts 用 <code>(x + 0xff800000) ^ 0xff800000</code> 做 24 位符号扩展。</li>
+<li>编码时 <code>FrameMerger</code> 以 <code>mp4_nal_size</code> 模式把同一帧的多个 NALU 直接追加到 RTMP 包的 buffer 里（第三个参数传的就是这个 buffer），省掉一次拷贝；预留的 5 字节头在回调里填。合并规则见下文 FrameMerger。</li>
+<li>配置包由 <code>makeConfigPacket</code>（<a class="src" data-path="ext-codec/H264Rtmp.cpp" data-line="89"></a>）用 <code>track-&gt;getExtraData()</code> 生成，在 <code>RtmpMuxer</code> 的 <code>addTrackCompleted</code> 阶段发出。</li>
+</ul>
+
+<p><code>getExtraData</code> 在启用 <code>ENABLE_MP4</code>（默认 ON）时调用 media-server 库的 <code>mpeg4_avc_*</code> 函数生成；关闭时用手写的版本，结构一目了然：</p>
+
+<div class="code-title"><a class="src" data-path="ext-codec/H264.cpp" data-line="469">H264.cpp:469</a> 手写的 AVCDecoderConfigurationRecord（ENABLE_MP4 关闭时）</div>
+<pre><code>    std::string extra_data;
+    // AVCDecoderConfigurationRecord start
+    extra_data.push_back(1); // version
+    extra_data.push_back(_sps[1]); // profile
+    extra_data.push_back(_sps[2]); // compat
+    extra_data.push_back(_sps[3]); // level
+    extra_data.push_back((char)0xff); // 6 bits reserved + 2 bits nal size length - 1 (11)
+    extra_data.push_back((char)0xe1); // 3 bits reserved + 5 bits number of sps (00001)
+    // sps
+    uint16_t size = (uint16_t)_sps.size();
+    size = htons(size);
+    extra_data.append((char *)&amp;size, 2);
+    extra_data.append(_sps);
+    // pps
+<span class="hl">    extra_data.push_back(1); // version</span>
+    size = (uint16_t)_pps.size();
+    size = htons(size);
+    extra_data.append((char *)&amp;size, 2);
+    extra_data.append(_pps);
+    return std::make_shared&lt;BufferString&gt;(std::move(extra_data));</code></pre>
+<p>高亮这一行的注释写的是 "version"，按 ISO/IEC 14496-15 这个字节实际是 <code>numOfPictureParameterSets</code>（PPS 个数，值为 1），注释有误，值是对的。</p>
+
+<h3>FrameMerger：多 NALU 合成一帧</h3>
+
+<p>H264/H265 在 zl 内部按 NALU 流动，但 RTMP、MP4、FFmpeg 解码都需要"一帧一个包"。<code>FrameMerger</code>（<a class="src" data-path="src/Extension/Frame.h" data-line="634"></a>）负责合并，有三种输出格式：</p>
+<table>
+<tr><th>类型</th><th>每个 NALU 前加</th><th>用在哪</th></tr>
+<tr><td><code>none</code></td><td>原样拼接</td><td>PS 流解析出的数据（可能半帧或多帧，后续还会再拆）</td></tr>
+<tr><td><code>h264_prefix</code></td><td>没有起始码就补 <code>00 00 00 01</code></td><td>FFmpeg 解码（<code>FFmpegDecoder</code>）</td></tr>
+<tr><td><code>mp4_nal_size</code></td><td>4 字节大端长度</td><td>RTMP、MP4</td></tr>
+</table>
+<p>何时输出一帧（<a class="src" data-path="src/Extension/Frame.cpp" data-line="177">willFlush</a>）：后两种模式下，缓存里已有可解码帧，且新来的帧时间戳变了、或是新一帧的第一个 slice（<code>decodeAble</code>）、或是配置帧，就把缓存输出；缓存超过 100 个 NALU 也强制输出。非 H264/H265 的帧不合并，直接透传。所以 SPS、PPS 会被放进紧随其后的 IDR 所在的那个包里（它们出现时缓存里还没有可解码帧，不会触发输出）。</p>
+
+<h3>H265 与 H264 的差异</h3>
+
+<p><code>ext-codec/H265*.cpp</code> 的结构和 H264 一一对应，只列差异：</p>
+<table>
+<tr><th>方面</th><th>H264</th><th>H265</th></tr>
+<tr><td>NALU 头</td><td>1 字节，类型 = <code>v &amp; 0x1F</code></td><td>2 字节，类型 = <code>(v &gt;&gt; 1) &amp; 0x3F</code>（<a class="src" data-path="ext-codec/H265.h" data-line="18"></a>）</td></tr>
+<tr><td>参数集</td><td>SPS 7、PPS 8</td><td>VPS 32、SPS 33、PPS 34，<code>ready()</code> 要求三者都有</td></tr>
+<tr><td>关键帧</td><td>IDR（5）</td><td>IRAP：16~23（BLA、IDR、CRA 及保留类型，<a class="src" data-path="ext-codec/H265.h" data-line="65"></a>）</td></tr>
+<tr><td>可解码 / 一帧开始</td><td><code>nal_ptr[1] &amp; 0x80</code></td><td><code>nal_ptr[2] &amp; 0x80</code>（<code>first_slice_segment_in_pic_flag</code>）</td></tr>
+<tr><td>可丢弃</td><td>SEI、AUD</td><td>AUD、SEI 前缀、SEI 后缀</td></tr>
+<tr><td>RTP 聚合 / 分片</td><td>STAP-A 24、FU-A 28</td><td>AP 48、FU 49（payload 至少 4 字节），<a class="src" data-path="ext-codec/H265Rtp.cpp" data-line="201">decodeRtp</a></td></tr>
+<tr><td>RTMP</td><td>codec id 7 或 FourCC <code>avc1</code></td><td>Enhanced RTMP 的 <code>hvc1</code>，也兼容国内扩展的 codec id 12（<a class="src" data-path="src/Rtmp/Rtmp.h" data-line="301"></a>）</td></tr>
+<tr><td>extra data</td><td>有手写的兜底实现</td><td>依赖 <code>ENABLE_MP4</code>，关闭时 <code>getExtraData</code> 返回空并告警（<a class="src" data-path="ext-codec/H265.cpp" data-line="517"></a>），RTMP/FLV 输出 H265 会失败</td></tr>
+</table>
+<p>用户在 RK3588 上用 MPP 推 H265 时，播放端如果要用 RTMP / HTTP-FLV，需要播放器支持 Enhanced RTMP 或国内的 codec id 12 扩展；ffplay 新版本支持前者。</p>
+
+<h3>AAC：ADTS 与 AudioSpecificConfig</h3>
+
+<p>AAC 有两种常见形态：带 7 字节 <b>ADTS 头</b>的流（TS、裸 AAC 文件、很多编码器的输出），和不带头、参数单独放在 2 字节 <b>AudioSpecificConfig</b>（ASC）里的形态（RTMP、MP4、RTP 的 SDP <code>config=</code>）。zl 内部的 AAC 帧统一<b>带 ADTS 头</b>（<code>prefixSize()</code> 为 7）。</p>
+
+<div class="code-title"><a class="src" data-path="ext-codec/AAC.cpp" data-line="302">AAC.cpp:302</a> AACTrack::inputFrame</div>
+<pre><code>bool AACTrack::inputFrame(const Frame::Ptr &amp;frame) {
+    if (!frame-&gt;prefixSize()) {
+        CHECK(ready());
+<span class="hl">        return inputFrame_l(addADTSHeader(frame, _cfg));</span>
+    }
+
+    bool ret = false;
+    // 有adts头，尝试分帧
+    int64_t dts = frame-&gt;dts();
+    int64_t pts = frame-&gt;pts();
+
+    auto ptr = frame-&gt;data();
+    auto end = frame-&gt;data() + frame-&gt;size();
+    while (ptr &lt; end) {
+        auto frame_len = getAacFrameLength((uint8_t *)ptr, end - ptr);
+        if (frame_len &lt; ADTS_HEADER_LEN) {
+            break;
+        }
+        if (frame_len == (int)frame-&gt;size()) {
+            return inputFrame_l(frame);
+        }
+        auto sub_frame = std::make_shared&lt;FrameInternalBase&lt;FrameFromPtr&gt;&gt;(frame, (char *)ptr, frame_len, dts, pts, ADTS_HEADER_LEN);
+        ptr += frame_len;
+        // ...
+        if (inputFrame_l(sub_frame)) {
+            ret = true;
+        }
+        dts += 1024 * 1000 / getAudioSampleRate();
+        pts += 1024 * 1000 / getAudioSampleRate();
+    }
+    return ret;
+}</code></pre>
+
+<ul>
+<li>没有 ADTS 头的帧（来自 RTMP、RTP）由 Track 用 ASC 补上头（<a class="src" data-path="ext-codec/AAC.cpp" data-line="286">addADTSHeader</a>），所以 Track 必须已就绪。</li>
+<li>一个缓冲区里粘了多个 ADTS 帧时按 <code>aac_frame_length</code> 拆开，每帧时间戳递增 1024 个采样对应的毫秒数（AAC-LC 一帧 1024 个采样）。</li>
+<li>Track 还没有 ASC 时，从第一个 ADTS 头生成（<a class="src" data-path="ext-codec/AAC.cpp" data-line="122">makeAacConfig</a>）；反向的 ASC → ADTS 头是 <a class="src" data-path="ext-codec/AAC.cpp" data-line="161">dumpAacConfig</a>。<code>ENABLE_MP4</code> 打开时这两个函数用 media-server 的 <code>mpeg4_aac_*</code>，关闭时用手写的位操作。</li>
+<li>SDP 用 RFC 3640 的 <code>mpeg4-generic</code>：<code>streamtype=5;profile-level-id=1;mode=AAC-hbr;sizelength=13;indexlength=3;indexdeltalength=3;config=ASC 的十六进制</code>（<a class="src" data-path="ext-codec/AAC.cpp" data-line="214">AACSdp</a>）。</li>
+</ul>
+
+<p><b>RTP 的 AU header。</b>AAC-hbr 模式下，RTP payload 前面是 2 字节 AU-headers-length（单位 bit），后面每个 AU 一个 2 字节 AU header：高 13 位是这个 AU 的字节数，低 3 位是 index。</p>
+
+<div class="code-title"><a class="src" data-path="ext-codec/AACRtp.cpp" data-line="32">AACRtp.cpp:32</a> AACRtpEncoder::outputRtp</div>
+<pre><code>void AACRtpEncoder::outputRtp(const char *data, size_t len, size_t total_len, bool mark, uint64_t stamp) {
+    auto rtp = getRtpInfo().makeRtp(TrackAudio, nullptr, len + 4, mark, stamp);
+    auto payload = rtp-&gt;data() + RtpPacket::kRtpTcpHeaderSize + RtpPacket::kRtpHeaderSize;
+<span class="hl">    payload[0] = 0;</span>
+<span class="hl">    payload[1] = 16;</span>
+    payload[2] = ((total_len) &gt;&gt; 5) &amp; 0xFF;
+    payload[3] = ((total_len &amp; 0x1F) &lt;&lt; 3) &amp; 0xFF;
+    memcpy(payload + 4, data, len);
+    RtpCodec::inputRtp(std::move(rtp), false);
+}</code></pre>
+<ul>
+<li>编码：每个 RTP 包只放一个 AU，AU-headers-length 固定为 16 bit（<code>00 10</code>）；AU 大小写的是<b>去掉 ADTS 头后</b>的整帧长度（<code>inputFrame</code> 先跳过 <code>prefixSize()</code>），帧超过 <code>MTU − 12 − 4</code> 时拆成多个包，每个包的 AU header 都写整帧长度。</li>
+<li>解码（<a class="src" data-path="ext-codec/AACRtp.cpp" data-line="56">AACRtpDecoder::inputRtp</a>）：AU 个数 = AU-headers-length / 16；一个包里有多个 AU 时，把本包与上一包的时间戳差均分给各 AU，单个增量超过 100 ms 视为异常并置 0。还兼容 EasyPusher 把 ADTS 头也塞进 RTP 的非标准做法（<a class="src" data-path="ext-codec/AACRtp.cpp" data-line="131"></a>）。</li>
+</ul>
+
+<p><b>RTMP</b>：AAC 的 RTMP 音频 tag 有 2 字节头（sound format 字节 + AACPacketType）。配置包里跟的就是 ASC，解码时 <code>setExtraData(data + 2)</code>；普通包去掉 2 字节头交给 Track，由 Track 补 ADTS 头（<a class="src" data-path="ext-codec/AACRtmp.cpp" data-line="19"></a>）。</p>
+
+<h3>其他编码格式</h3>
+
+<table>
+<tr><th>编码</th><th>RTP</th><th>RTMP</th><th>说明</th></tr>
+<tr><td>G711A / G711U</td><td>PT 为 8 / 0 时用 <code>G711RtpEncoder</code>（按固定时长重新分包，默认 20 ms；国标发送时由 <code>RawEncoder</code> 用 <code>[rtp_proxy]</code> 的 G711 包时长配置覆盖），否则 <code>CommonRtpEncoder</code>；解码 <code>CommonRtpDecoder</code></td><td>只支持 8000 Hz / 单声道 / 16 bit，否则返回 nullptr 并告警（<a class="src" data-path="ext-codec/G711.cpp" data-line="108"></a>）</td><td>国标设备常见</td></tr>
+<tr><td>Opus</td><td><code>CommonRtp</code></td><td><code>OpusRtmp</code>（Enhanced RTMP）</td><td>WebRTC 默认音频</td></tr>
+<tr><td>L16</td><td><code>CommonRtp</code></td><td>不支持</td><td>PCM 裸流</td></tr>
+<tr><td>MP3、MP2A</td><td><code>MP3Rtp</code>、<code>MP2ARtp</code></td><td><code>CommonRtmp</code></td><td></td></tr>
+<tr><td>MP2V</td><td><code>MP2VRtp</code></td><td>不支持</td><td>MPEG-2 视频</td></tr>
+<tr><td>VP8、VP9、AV1</td><td>各自的 <code>*Rtp</code></td><td><code>VpxRtmp</code>（Enhanced RTMP FourCC）</td><td>WebRTC 常见</td></tr>
+<tr><td>JPEG</td><td><code>JPEGRtp</code>（RFC 2435）</td><td>不支持</td><td>MJPEG 摄像头</td></tr>
+</table>
+<p>"不支持 RTMP"指插件的 <code>getRtmpEncoderByTrack</code> 返回 nullptr，这路 Track 不会出现在 RTMP / FLV 输出里，其他协议不受影响。G711 的 RTP 编码器选择见 <a class="src" data-path="ext-codec/G711.cpp" data-line="81">G711.cpp:81</a>，分包实现见 <a class="src" data-path="ext-codec/G711Rtp.cpp" data-line="26">G711Rtp.cpp:26</a>。</p>
+
+<h3>src/Codec 与编译开关</h3>
+
+<table>
+<tr><th>文件</th><th>编译条件</th><th>内容</th><th>使用者</th></tr>
+<tr><td><code>Transcode.h/.cpp</code></td><td><code>ENABLE_FFMPEG</code>（默认 OFF，且要找到 avcodec / avutil / swscale / swresample / avfilter）</td><td><code>FFmpegDecoder</code>（<a class="src" data-path="src/Codec/Transcode.h" data-line="119"></a>，构造参数可指定解码线程数，内部用 <code>FrameMerger(h264_prefix)</code> 合帧）、<code>FFmpegSws</code> 缩放 / 转像素格式、<code>FFmpegSwr</code> 重采样、<code>FFmpegUtils::saveFrame</code> 存图</td><td>快速截图（<a class="src" data-path="server/FFmpegSource.cpp" data-line="412"></a>）、多画面拼接 VideoStack（<a class="src" data-path="server/VideoStack.cpp" data-line="239"></a>）、C API <code>mk_transcode</code>、<code>player/</code> 测试播放器</td></tr>
+<tr><td><code>H264Encoder.h/.cpp</code></td><td><code>ENABLE_X264</code>（默认 OFF）</td><td>x264 编码 YUV</td><td><code>DevChannel::inputYUV</code></td></tr>
+<tr><td><code>AACEncoder.h/.cpp</code></td><td><code>ENABLE_FAAC</code>（默认 OFF）</td><td>faac 编码 PCM</td><td><code>DevChannel::inputPCM</code></td></tr>
+</table>
+<p>根 <code>CMakeLists.txt</code> 里这三个选项分别在 <a class="src" data-path="CMakeLists.txt" data-line="43"></a>、<a class="src" data-path="CMakeLists.txt" data-line="61"></a>、<a class="src" data-path="CMakeLists.txt" data-line="42"></a>。<code>ENABLE_VIDEOSTACK</code> 同时要求 FFmpeg 和 x264。在 RK3588 上一般用 MPP 硬件编解码，不必打开这些软件编解码选项。</p>
+
+<h2>如何新增一种编码格式</h2>
+
+<p>以"给 zl 加一种新视频编码 XXX"为例，需要改动的地方：</p>
+<ol class="steps">
+<li><p><b>登记编码 ID。</b>在 <a class="src" data-path="src/Extension/Frame.h" data-line="35">CODEC_MAP</a> 末尾加一行：<code>XX(CodecXXX, TrackVideo, 24, "XXX", PSI_STREAM_..., MOV_OBJECT_...)</code>。第四列是 SDP <code>a=rtpmap</code> 里的编码名，<code>getTrackBySdp</code> 靠它识别；没有 TS/MP4 映射就用 <code>PSI_STREAM_RESERVED</code> / <code>MOV_OBJECT_NONE</code>。</p></li>
+<li><p><b>写帧和 Track。</b>在 <code>ext-codec/</code> 新建 <code>XXX.h/.cpp</code>：仿照 <code>H264FrameHelper</code> 实现 <code>keyFrame / configFrame / dropAble / decodeAble</code>；Track 继承 <code>VideoTrack</code>，实现 <code>ready()</code>（参数齐了才返回 true）、<code>clone()</code>、<code>getSdp()</code>，需要 RTMP/MP4 的再实现 <code>getExtraData / setExtraData</code>。</p></li>
+<li><p><b>写 RTP / RTMP 编解码器。</b>有标准 RTP 打包规范就继承 <code>RtpCodec</code> 实现（参考 <code>VP8Rtp.cpp</code>，比 H264 简单）；没有就直接返回 <code>CommonRtpEncoder / CommonRtpDecoder</code>。RTMP 不支持就返回 nullptr。</p></li>
+<li><p><b>定义插件。</b>在 .cpp 末尾定义 <code>CodecPlugin xxx_plugin = { getCodec, getTrackByCodecId, getTrackBySdp, getRtpEncoderByCodecId, getRtpDecoderByCodecId, getRtmpEncoderByTrack, getRtmpDecoderByTrack, getFrameFromPtr };</code>，顺序和 <a class="src" data-path="src/Extension/Factory.h" data-line="24">CodecPlugin</a> 一致。</p></li>
+<li><p><b>注册。</b>在 <a class="src" data-path="src/Extension/Factory.cpp" data-line="55">Factory.cpp</a> 的列表里加 <code>REGISTER_CODEC(xxx_plugin);</code>。<code>ext-codec</code> 的 CMake 用 glob 收集源文件，新文件不用改 CMakeLists，但要重新执行一次 cmake 才会被收集到。</p></li>
+<li><p><b>可选的映射。</b>有静态 payload type 的，在 <a class="src" data-path="src/Rtsp/Rtsp.h" data-line="34">RTP_PT_MAP</a> 里登记；要支持 RTMP 的，在 <code>Factory::getAmfByCodecId</code> 和 <code>getVideoCodecIdByAmf</code> / <code>getAudioCodecIdByAmf</code>（<a class="src" data-path="src/Extension/Factory.cpp" data-line="132"></a>）里加 codec id 映射；要进 TS/PS/MP4 的，确认 media-server 库支持对应的 stream type / object type。</p></li>
+</ol>
+<p>验证：启动日志出现 <code>Load codec: XXX</code>；推一路流，<code>getMediaList</code> 的 tracks 里 <code>ready</code> 为 true，<code>codec info</code> 日志显示正确的宽高。</p>
+
+<h2>和其他模块的关系</h2>
+
+<div class="cards">
+<a class="card" href="01-mediasource.html"><div class="card-title">01 MediaSource 与 Muxer</div><div class="card-sub">MediaSink / MultiMediaSourceMuxer</div><p>Track 的 <code>ready()</code>、<code>clone()</code> 在那里被调用；FrameStamp、DtsGenerator 的时间戳逻辑也在那里。</p></a>
+<a class="card" href="03-rtsp.html"><div class="card-title">03 RTSP</div><div class="card-sub">RtspDemuxer / RtspMuxer</div><p>用 <code>getTrackBySdp</code>、<code>getRtpDecoderByCodecId</code>、<code>getRtpEncoderByCodecId</code> 建立 RTP 与 Frame 的转换。</p></a>
+<a class="card" href="04-rtmp-flv.html"><div class="card-title">04 RTMP 与 FLV</div><div class="card-sub">RtmpDemuxer / RtmpMuxer</div><p>用 AMF 的 codec id 建 Track，用 <code>getExtraData</code> 生成配置包；Enhanced RTMP 的 FourCC。</p></a>
+<a class="card" href="05-http.html"><div class="card-title">05 HTTP / HLS</div><div class="card-sub">TS / fMP4 输出</div><p>TS、fMP4 打包用 <code>CODEC_MAP</code> 里的 stream type / object type。</p></a>
+<a class="card" href="06-record.html"><div class="card-title">06 录制</div><div class="card-sub">MP4Muxer / MP4Demuxer</div><p>MP4 用 AVCC 格式和 <code>getExtraData</code>；<code>ENABLE_MP4</code> 同时影响本页的 extra data 生成方式。</p></a>
+<a class="card" href="07-rtp-gb28181.html"><div class="card-title">07 RTP 代理与 GB28181</div><div class="card-sub">PS / TS 解复用</div><p>PS 流解出的数据用 <code>FrameMerger(none)</code> 合并后再按起始码拆分；G711 是国标常见音频。</p></a>
+<a class="card" href="08-player-pusher.html"><div class="card-title">08 拉流、推流与代理</div><div class="card-sub">PlayerProxy</div><p>拉流代理得到的 Track 同样经 Factory 创建，推流器用编码器把 Frame 打包发出。</p></a>
+<a class="card" href="09-webrtc.html"><div class="card-title">09 WebRTC</div><div class="card-sub">RTP 透传</div><p>WebRTC 播放读 RTSP 源的 RTP；STAP-A、参数集是否随 IDR 发送直接决定能否出画。</p></a>
+<a class="card" href="10-srt.html"><div class="card-title">10 SRT</div><div class="card-sub">TS over SRT</div><p>TS 解复用得到带起始码的 H264 和带 ADTS 的 AAC，正好是本页的标准帧形态。</p></a>
+<a class="card" href="11-c-api.html"><div class="card-title">11 C API</div><div class="card-sub">mk_frame / mk_track</div><p><code>mk_frame_create</code>、<code>mk_track_*</code> 是 Frame / Track / Factory 的 C 封装。</p></a>
+<a class="card" href="12-mediaserver.html"><div class="card-title">12 MediaServer 主程序</div><div class="card-sub">截图、VideoStack</div><p>需要 <code>src/Codec</code> 的功能（截图、拼接）都在主程序里，编译开关决定是否可用。</p></a>
+</div>
+
+<h2>相关配置项</h2>
+
+<table>
+<tr><th>配置项</th><th>默认值</th><th>作用</th><th>代码中读取的位置</th></tr>
+<tr><td><code>rtp.videoMtuSize</code></td><td>1400</td><td>视频 RTP 包最大长度（含 RTP 头），决定 FU-A 分片大小</td><td><a class="src" data-path="src/Rtsp/RtspMuxer.cpp" data-line="114"></a></td></tr>
+<tr><td><code>rtp.audioMtuSize</code></td><td>600</td><td>音频 RTP 包最大长度</td><td><a class="src" data-path="src/Rtsp/RtspMuxer.cpp" data-line="113"></a></td></tr>
+<tr><td><code>rtp.lowLatency</code></td><td>0</td><td>H264/H265 RTP 打包是否每个 NALU 立即发送并打 marker</td><td><a class="src" data-path="ext-codec/H264Rtp.cpp" data-line="349"></a>、<a class="src" data-path="ext-codec/H265Rtp.cpp" data-line="374"></a></td></tr>
+<tr><td><code>rtp.h264_stap_a</code></td><td>1</td><td>小 NALU 用 STAP-A（1）还是单 NALU 包（0）；同时写进 SDP 的 <code>packetization-mode</code></td><td><a class="src" data-path="ext-codec/H264Rtp.cpp" data-line="307"></a>、<a class="src" data-path="ext-codec/H264.cpp" data-line="625"></a></td></tr>
+<tr><td><code>rtmp.enhanced</code></td><td>1</td><td>RTMP 输出用 Enhanced RTMP 的 FourCC codec id</td><td><a class="src" data-path="src/Extension/Factory.cpp" data-line="245"></a>、<a class="src" data-path="ext-codec/H265Rtmp.cpp" data-line="113"></a></td></tr>
+<tr><td><code>rtsp.directProxy</code></td><td>1</td><td>RTSP 播放直接转发原始 RTP；为 1 时不经过 Track 的 SPS/PPS 补发</td><td><a class="src" data-path="src/Rtsp/RtspMediaSourceImp.cpp" data-line="78"></a></td></tr>
+</table>
+<p>注意 <code>[rtp] lowLatency</code> 和 <code>[rtsp] lowLatency</code> 是两个不同的配置：前者影响 H264/H265 RTP <b>打包</b>，后者影响 RTSP 源写环形缓冲时的<b>合并写</b>（见 <a href="01-mediasource.html">01</a>）。</p>
+
+<h2>动手验证</h2>
+
+<p>以下按你的环境写：板子 IP <code>192.168.1.63</code>，HTTP 端口 8080；<code>live/test</code> 换成实际的 app/stream。</p>
+
+<h3>看 Track 参数和 GOP 统计</h3>
+<pre><code>curl "http://192.168.1.63:8080/index/api/getMediaList?secret=你的secret&amp;schema=rtsp"</code></pre>
+<p>每条流的 <code>tracks</code> 里有 <code>codec_id_name</code>、<code>ready</code>、<code>width</code>/<code>height</code>/<code>fps</code>（来自 SPS 解析），以及 <code>gop_size</code>、<code>gop_interval_ms</code>、<code>key_frames</code>（来自 FrameDispatcher 的统计）。把 <code>gop_interval_ms</code> 和 MPP 编码参数里的 GOP 对一下；<code>fps</code> 为 0 通常是 SPS 里没有 VUI timing 信息。</p>
+
+<h3>逐帧看关键帧和参数集</h3>
+<pre><code>curl "http://192.168.1.63:8080/index/api/addProbe?secret=你的secret&amp;vhost=__defaultVhost__&amp;app=live&amp;stream=test&amp;probe_ms=3000"</code></pre>
+<p>结果里每一项是一个 NALU 级别的帧，带 <code>key_frame</code>、<code>config_frame</code>、<code>dts</code>、<code>pts</code>。探针挂在 <code>MultiMediaSourceMuxer::onTrackFrame</code> 入口，已经过 H264Track 处理，所以：</p>
+<ul>
+<li>每个 <code>key_frame=true</code> 前面应该紧挨着两个 <code>config_frame=true</code>（SPS、PPS），即使推流端没在 RTP 里发参数集——那是 Track 补的。</li>
+<li>看不到 AUD（被 Track 丢了），能看到 SEI。</li>
+<li>pts 不单调说明 MPP 开了 B 帧；RK 的 MPP 硬编默认通常没有 B 帧（未核实，以你的编码参数为准）。</li>
+</ul>
+
+<h3>看 SDP 和 RTP 打包</h3>
+<pre><code>ffprobe -v debug rtsp://192.168.1.63/live/test 2&gt;&amp;1 | grep -E "a=rtpmap|a=fmtp|Stream"</code></pre>
+<p>能看到 zl 生成的 <code>packetization-mode</code>、<code>profile-level-id</code>、<code>sprop-parameter-sets</code>。注意默认 directProxy=1 时 RTSP 播放拿到的 SDP 和 RTP 基本是推流端原样的；把 <code>[rtsp] directProxy</code> 设为 0 并重新推流，才会看到由 <code>H264Sdp</code> 和 <code>H264RtpEncoder</code> 生成的版本。用 Wireshark 抓包时可以对照：首包类型 24（STAP-A）、大包类型 28（FU-A）。</p>
+
+<h3>日志关键字</h3>
+<table>
+<tr><th>关键字</th><th>级别</th><th>含义</th></tr>
+<tr><td><code>Load codec:</code></td><td>Info</td><td>第一次用到 Factory 时打印 14 行，确认插件都被链接进来</td></tr>
+<tr><td><code>start drop h264 gop</code> / <code>new gop received</code></td><td>Warn / Info</td><td>RTP 丢包，丢弃到下一个 IDR；频繁出现说明推流网络不稳</td></tr>
+<tr><td><code>不支持该类型的264 RTP包</code></td><td>Warn</td><td>收到 STAP-B / MTAP / FU-B 等 zl 不支持的打包方式</td></tr>
+<tr><td><code>FU-A payload too small</code> / <code>invalid rtp data size</code></td><td>Warn</td><td>RTP 包格式异常</td></tr>
+<tr><td><code>Unsupported codec: ... use ...</code></td><td>Warn</td><td>没有插件，走了通用实现</td></tr>
+<tr><td><code>H264参数集长度无效</code></td><td>Warn</td><td>生成 extra data 时 SPS/PPS 长度异常（ENABLE_MP4 关闭时的分支）</td></tr>
+<tr><td><code>RTMP only support G711 with 8000/1/16</code></td><td>Warn</td><td>G711 规格不符，RTMP 输出忽略该音轨</td></tr>
+</table>
+
+<h2>读源码建议顺序</h2>
+
+<ol>
+<li><a class="src" data-path="src/Extension/Frame.h" data-line="35">CODEC_MAP</a> 和 <a class="src" data-path="src/Extension/Frame.h" data-line="215">Frame</a> 接口，再扫一遍各子类的构造函数，搞清楚"可缓存"。</li>
+<li><a class="src" data-path="src/Extension/Frame.h" data-line="703">FrameDispatcher</a> 和 <a class="src" data-path="src/Extension/Track.h" data-line="27">Track</a>：帧怎么在对象之间流动。</li>
+<li><a class="src" data-path="src/Extension/Factory.h" data-line="24">CodecPlugin</a> 和 <a class="src" data-path="src/Extension/Factory.cpp" data-line="72">getCodecPlugin</a>。</li>
+<li><a class="src" data-path="ext-codec/H264.h" data-line="25">H264FrameHelper</a> → <a class="src" data-path="ext-codec/H264.cpp" data-line="403">H264Track::inputFrame</a> → <a class="src" data-path="ext-codec/H264.cpp" data-line="701">h264_plugin</a>。</li>
+<li><a class="src" data-path="ext-codec/H264Rtp.cpp" data-line="45">H264RtpDecoder</a> 与 <a class="src" data-path="ext-codec/H264Rtp.cpp" data-line="335">H264RtpEncoder</a>，对照 RFC 6184 第 5 节。</li>
+<li><a class="src" data-path="ext-codec/H264Rtmp.cpp" data-line="19">H264Rtmp</a> 和 <a class="src" data-path="src/Extension/Frame.cpp" data-line="262">FrameMerger::inputFrame</a>。</li>
+<li>最后挑一个简单的插件（如 <code>VP8.cpp</code> + <code>VP8Rtp.cpp</code>）整体读一遍，验证自己能否独立写出一个插件。</li>
+</ol>
+
+</main>
+</body>
+</html>

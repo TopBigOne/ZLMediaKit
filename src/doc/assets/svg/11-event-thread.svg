@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 420" width="940" height="420" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .t    { font-size: 13px; fill: #1f2328; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .life { stroke: #c4ccd4; stroke-width: 1; stroke-dasharray: 4 4; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="940" height="420" fill="#ffffff"/>
+  <rect class="lane" x="10" y="10" width="920" height="120" rx="8"/>
+  <text class="h" x="20" y="28">连接所在的 EventPoller 线程（例：RTSP 推流的 ANNOUNCE）</text>
+  <rect class="box" x="20" y="45" width="170" height="62" rx="6"/>
+  <text class="tm" x="30" y="72.0">RtspSession</text>
+  <text class="s" x="30" y="88.0">收到 ANNOUNCE</text>
+  <rect class="box" x="210" y="45" width="185" height="62" rx="6"/>
+  <text class="tm" x="220" y="64.0">NOTICE_EMIT</text>
+  <text class="sm" x="220" y="80.0">kBroadcastMediaPublish</text>
+  <text class="s" x="220" y="96.0">同步调用所有监听器</text>
+  <rect class="box" x="415" y="45" width="170" height="62" rx="6"/>
+  <text class="tm" x="425" y="64.0">mk_events 监听器</text>
+  <text class="s" x="425" y="80.0">s_events 里有回调？</text>
+  <text class="s" x="425" y="96.0">没有：直接放行</text>
+  <rect class="key" x="605" y="45" width="150" height="62" rx="6"/>
+  <text class="tm" x="615" y="72.0">你的回调</text>
+  <text class="sm" x="615" y="88.0">on_mk_media_publish</text>
+  <rect class="box" x="775" y="45" width="145" height="62" rx="6"/>
+  <text class="tm" x="785" y="72.0">*_invoker_do</text>
+  <text class="s" x="785" y="88.0">能马上判断就当场回复</text>
+  <path class="ln" d="M190,76 L208,76"/>
+  <path class="ln" d="M395,76 L413,76"/>
+  <path class="ln" d="M585,76 L603,76"/>
+  <path class="ln" d="M755,76 L773,76"/>
+  <rect class="lane" x="10" y="150" width="920" height="115" rx="8"/>
+  <text class="h" x="20" y="168">你自己的线程（耗时鉴权：查库、发 HTTP 请求）</text>
+  <rect class="box" x="605" y="185" width="150" height="58" rx="6"/>
+  <text class="tm" x="615" y="210.0">耗时鉴权</text>
+  <text class="s" x="615" y="226.0">用克隆出来的 invoker</text>
+  <rect class="box" x="775" y="185" width="145" height="58" rx="6"/>
+  <text class="tm" x="785" y="210.0">*_invoker_do</text>
+  <text class="s" x="785" y="226.0">再 *_clone_release</text>
+  <path class="lnb" d="M680,107 L680,183"/>
+  <text class="sm" x="686" y="143">*_invoker_clone</text>
+  <path class="lnb" d="M755,214 L773,214"/>
+  <text class="s" x="25" y="205">invoker 内部用 strong_self-&gt;async 切回连接所在线程，</text>
+  <text class="s" x="25" y="222">所以在任何线程调用 *_invoker_do 都安全；但每个 invoker 只能调一次。</text>
+  <rect class="lane" x="10" y="285" width="920" height="115" rx="8"/>
+  <text class="h" x="20" y="303">async log 线程（mk_env_init 设置了 AsyncLogWriter）</text>
+  <rect class="box" x="20" y="318" width="170" height="62" rx="6"/>
+  <text class="tm" x="30" y="345.0">InfoL / WarnL ...</text>
+  <text class="s" x="30" y="361.0">任意线程打日志</text>
+  <rect class="ring" x="210" y="318" width="185" height="62" rx="6"/>
+  <text class="tm" x="220" y="345.0">AsyncLogWriter</text>
+  <text class="s" x="220" y="361.0">日志先进队列</text>
+  <rect class="box" x="415" y="318" width="170" height="62" rx="6"/>
+  <text class="tm" x="425" y="345.0">EventChannel::write</text>
+  <text class="s" x="425" y="361.0">需要 LOG_CALLBACK</text>
+  <rect class="key" x="605" y="318" width="150" height="62" rx="6"/>
+  <text class="tm" x="615" y="345.0">你的回调</text>
+  <text class="sm" x="615" y="361.0">on_mk_log</text>
+  <rect class="box" x="775" y="318" width="145" height="62" rx="6"/>
+  <text class="s" x="785" y="345.0">回调里再打日志</text>
+  <text class="s" x="785" y="361.0">会再次触发，注意递归</text>
+  <path class="ln" d="M190,349 L208,349"/>
+  <path class="ln" d="M395,349 L413,349"/>
+  <path class="ln" d="M585,349 L603,349"/>
+  <path class="ln" d="M755,349 L773,349"/>
+</svg>

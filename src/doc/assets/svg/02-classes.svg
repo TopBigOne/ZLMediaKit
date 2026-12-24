@@ -1,0 +1,131 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 600" width="960" height="600" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .rail { stroke: #8c959f; stroke-width: 1.2; fill: none; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="600" fill="#ffffff"/>
+  <rect class="lane" x="10" y="10" width="330" height="445" rx="8"/>
+  <text class="h" x="20" y="30">Frame：一帧数据（谁持有内存）</text>
+  <rect class="key" x="20" y="44" width="310" height="60" rx="6"/>
+  <text class="tm" x="30" y="64">Frame</text>
+  <text class="sm" x="30" y="81">: toolkit::Buffer, CodecInfo</text>
+  <text class="s" x="30" y="96">pts / dts / keyFrame / configFrame …</text>
+  <rect class="box" x="40" y="124" width="290" height="45" rx="6"/>
+  <text class="tm" x="50" y="144">FrameImp</text>
+  <text class="s" x="50" y="161">数据放在自有的 _buffer 里</text>
+  <rect class="box" x="60" y="179" width="270" height="45" rx="6"/>
+  <text class="tm" x="70" y="199">H264Frame</text>
+  <text class="sm" x="70" y="216">= H264FrameHelper&lt;FrameImp&gt;</text>
+  <rect class="box" x="40" y="234" width="290" height="45" rx="6"/>
+  <text class="tm" x="50" y="254">FrameFromPtr</text>
+  <text class="s" x="50" y="271">只引用外部指针，不拷贝</text>
+  <rect class="box" x="60" y="289" width="270" height="45" rx="6"/>
+  <text class="tm" x="70" y="309">FrameCacheAble</text>
+  <text class="s" x="70" y="326">拷贝一份，可以放进环形缓冲</text>
+  <rect class="box" x="60" y="344" width="270" height="45" rx="6"/>
+  <text class="tm" x="70" y="364">H264FrameNoCacheAble</text>
+  <text class="sm" x="70" y="381">= H264FrameHelper&lt;FrameFromPtr&gt;</text>
+  <rect class="box" x="20" y="400" width="310" height="45" rx="6"/>
+  <text class="tm" x="30" y="420">FrameInternal&lt;P&gt;</text>
+  <text class="s" x="30" y="437">继承模板参数 P，引用父帧的一段（splitH264）</text>
+  <path class="ln" d="M40,146 H30 V106"/>
+  <path class="rail" d="M40,256 H30 V146"/>
+  <path class="ln" d="M60,201 H50 V171"/>
+  <path class="ln" d="M60,311 H50 V281"/>
+  <path class="rail" d="M60,366 H50 V311"/>
+  <rect class="lane" x="350" y="10" width="290" height="445" rx="8"/>
+  <text class="h" x="360" y="30">Track：编码参数 + 分发点</text>
+  <rect class="box" x="360" y="44" width="270" height="60" rx="6"/>
+  <text class="tm" x="370" y="64">FrameDispatcher</text>
+  <text class="sm" x="370" y="81">inputFrame → 每个 delegate</text>
+  <text class="s" x="370" y="96">addDelegate / delDelegate</text>
+  <rect class="key" x="380" y="124" width="250" height="60" rx="6"/>
+  <text class="tm" x="390" y="144">Track</text>
+  <text class="sm" x="390" y="161">: FrameDispatcher, CodecInfo</text>
+  <text class="s" x="390" y="176">ready / clone / getSdp / update</text>
+  <rect class="box" x="400" y="204" width="230" height="45" rx="6"/>
+  <text class="tm" x="410" y="224">VideoTrack</text>
+  <text class="s" x="410" y="241">宽、高、fps</text>
+  <rect class="box" x="420" y="259" width="210" height="45" rx="6"/>
+  <text class="tm" x="430" y="279">H264Track</text>
+  <text class="s" x="430" y="296">保存 SPS/PPS，IDR 前补参数集</text>
+  <rect class="box" x="400" y="314" width="230" height="45" rx="6"/>
+  <text class="tm" x="410" y="334">AudioTrack</text>
+  <text class="s" x="410" y="351">采样率、声道数、位深</text>
+  <rect class="box" x="420" y="369" width="210" height="45" rx="6"/>
+  <text class="tm" x="430" y="389">AACTrack</text>
+  <text class="s" x="430" y="406">保存 AudioSpecificConfig</text>
+  <path class="ln" d="M380,154 H370 V106"/>
+  <path class="ln" d="M400,226 H390 V186"/>
+  <path class="rail" d="M400,336 H390 V226"/>
+  <path class="ln" d="M420,281 H410 V251"/>
+  <path class="ln" d="M420,391 H410 V361"/>
+  <rect class="lane" x="650" y="10" width="300" height="445" rx="8"/>
+  <text class="h" x="660" y="30">RtpCodec / RtmpCodec：协议封装</text>
+  <rect class="key" x="660" y="44" width="280" height="60" rx="6"/>
+  <text class="tm" x="670" y="64">RtpCodec</text>
+  <text class="sm" x="670" y="81">: RtpRing, FrameDispatcher</text>
+  <text class="s" x="670" y="96">解码：分发 Frame；编码：写 RtpRing</text>
+  <rect class="box" x="680" y="124" width="260" height="45" rx="6"/>
+  <text class="tm" x="690" y="144">H264RtpDecoder</text>
+  <text class="s" x="690" y="161">inputRtp：RTP → Frame</text>
+  <rect class="box" x="680" y="179" width="260" height="45" rx="6"/>
+  <text class="tm" x="690" y="199">H264RtpEncoder</text>
+  <text class="s" x="690" y="216">inputFrame：Frame → RTP</text>
+  <rect class="key" x="660" y="244" width="280" height="60" rx="6"/>
+  <text class="tm" x="670" y="264">RtmpCodec</text>
+  <text class="sm" x="670" y="281">: RtmpRing, FrameWriterInterface</text>
+  <text class="s" x="670" y="296">持有 _track，inputFrame 默认转给它</text>
+  <rect class="box" x="680" y="324" width="260" height="45" rx="6"/>
+  <text class="tm" x="690" y="344">H264RtmpDecoder</text>
+  <text class="s" x="690" y="361">inputRtmp：RTMP → Frame → _track</text>
+  <rect class="box" x="680" y="379" width="260" height="45" rx="6"/>
+  <text class="tm" x="690" y="399">H264RtmpEncoder</text>
+  <text class="s" x="690" y="416">inputFrame：Frame → RTMP 包</text>
+  <path class="ln" d="M680,146 H670 V106"/>
+  <path class="rail" d="M680,201 H670 V146"/>
+  <path class="ln" d="M680,346 H670 V306"/>
+  <path class="rail" d="M680,401 H670 V346"/>
+  <rect class="lane" x="10" y="470" width="940" height="95" rx="8"/>
+  <text class="h" x="20" y="490">运行时一帧怎么走（RTSP 推流、RTMP 播放为例）</text>
+  <rect class="box" x="20" y="502" width="160" height="45" rx="6"/>
+  <text class="tm" x="30" y="522">H264RtpDecoder</text>
+  <text class="s" x="30" y="539">RTP 拼成 Frame</text>
+  <rect class="box" x="205" y="502" width="150" height="45" rx="6"/>
+  <text class="tm" x="215" y="522">H264Track</text>
+  <text class="s" x="215" y="539">源 Track，更新参数</text>
+  <rect class="box" x="400" y="502" width="185" height="45" rx="6"/>
+  <text class="tm" x="410" y="522">MultiMediaSourceMuxer</text>
+  <text class="s" x="410" y="539">delegate，扇出给各协议</text>
+  <rect class="box" x="630" y="502" width="125" height="45" rx="6"/>
+  <text class="tm" x="640" y="522">RtmpMuxer</text>
+  <text class="s" x="640" y="539">按 index 找编码器</text>
+  <rect class="box" x="800" y="502" width="140" height="45" rx="6"/>
+  <text class="tm" x="810" y="522">H264RtmpEncoder</text>
+  <text class="s" x="810" y="539">写进 RtmpRing</text>
+  <path class="lnb" d="M180,524 L203,524"/>
+  <path class="lnb" d="M355,524 L398,524"/>
+  <path class="lnb" d="M585,524 L628,524"/>
+  <path class="lnb" d="M755,524 L798,524"/>
+  <path class="ln" d="M560,580 L590,580"/>
+  <text class="s" x="598" y="584">指向基类（继承）</text>
+  <path class="lnb" d="M740,580 L770,580"/>
+  <text class="s" x="778" y="584">帧的流向</text>
+</svg>

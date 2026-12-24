@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 530" width="940" height="530" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .t    { font-size: 13px; fill: #1f2328; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .life { stroke: #c4ccd4; stroke-width: 1; stroke-dasharray: 4 4; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="940" height="530" fill="#ffffff"/>
+  <rect class="lane" x="10" y="10" width="450" height="510" rx="8"/>
+  <text class="h" x="20" y="28">进程、日志、配置</text>
+  <rect class="lane" x="480" y="10" width="450" height="510" rx="8"/>
+  <text class="h" x="490" y="28">服务、信号、退出</text>
+  <rect class="box" x="25" y="40" width="420" height="54" rx="6"/>
+  <text class="tm" x="35" y="63.0">CMD_main 解析命令行</text>
+  <text class="s" x="35" y="79.0">-d -l -c -s -t --affinity --log-dir ...</text>
+  <rect class="box" x="25" y="108" width="420" height="54" rx="6"/>
+  <text class="tm" x="35" y="131.0">Logger: ConsoleChannel + FileChannel</text>
+  <text class="s" x="35" y="147.0">这时还没有 AsyncLogWriter，日志同步写</text>
+  <path class="ln" d="M235,94 L235,106"/>
+  <rect class="key" x="25" y="176" width="420" height="54" rx="6"/>
+  <text class="tm" x="35" y="199.0">System::startDaemon（仅 -d）</text>
+  <text class="s" x="35" y="215.0">fork：父进程留在里面守护，子进程继续往下走（图 2）</text>
+  <path class="ln" d="M235,162 L235,174"/>
+  <rect class="box" x="25" y="244" width="420" height="54" rx="6"/>
+  <text class="tm" x="35" y="267.0">EventPollerPool::setPoolSize(-t)</text>
+  <text class="s" x="35" y="283.0">线程数和 CPU 亲和性，必须在用网络对象之前设置</text>
+  <path class="ln" d="M235,230 L235,242"/>
+  <rect class="box" x="25" y="312" width="420" height="54" rx="6"/>
+  <text class="tm" x="35" y="335.0">System::systemSetup</text>
+  <text class="s" x="35" y="351.0">放开 core / nofile 上限；SIGSEGV、SIGABRT → sig_crash</text>
+  <path class="ln" d="M235,298 L235,310"/>
+  <rect class="box" x="25" y="380" width="420" height="54" rx="6"/>
+  <text class="tm" x="35" y="403.0">setWriter(AsyncLogWriter)</text>
+  <text class="s" x="35" y="419.0">之后日志由后台线程写</text>
+  <path class="ln" d="M235,366 L235,378"/>
+  <rect class="key" x="25" y="448" width="420" height="54" rx="6"/>
+  <text class="tm" x="35" y="471.0">loadIniConfig(-c)</text>
+  <text class="s" x="35" y="487.0">合并进全局配置并广播 reload；secret 是默认值就随机生成并写回</text>
+  <path class="ln" d="M235,434 L235,446"/>
+  <rect class="box" x="495" y="40" width="420" height="54" rx="6"/>
+  <text class="tm" x="505" y="63.0">g_reload_certificates()</text>
+  <text class="s" x="505" y="79.0">-s 是文件就加载它，是目录就加载目录下全部证书</text>
+  <rect class="box" x="495" y="108" width="420" height="54" rx="6"/>
+  <text class="tm" x="505" y="131.0">读端口，创建 TcpServer / UdpServer</text>
+  <text class="s" x="505" y="147.0">端口只在这里读一次，改端口要重启</text>
+  <path class="ln" d="M705,94 L705,106"/>
+  <rect class="key" x="495" y="176" width="420" height="54" rx="6"/>
+  <text class="tm" x="505" y="199.0">installWebApi / installWebHook</text>
+  <text class="s" x="505" y="215.0">注册 HTTP API 和 hook 监听；on_server_started 在这里发出</text>
+  <path class="ln" d="M705,162 L705,174"/>
+  <rect class="key" x="495" y="244" width="420" height="54" rx="6"/>
+  <text class="tm" x="505" y="259.0">xxxSrv-&gt;start(port, listen_ip)</text>
+  <text class="s" x="505" y="275.0">端口为 0 跳过；任一失败：打印错误，return -1</text>
+  <text class="s" x="505" y="291.0">-d 模式首次启动失败还会 kill 父进程</text>
+  <path class="ln" d="M705,230 L705,242"/>
+  <rect class="box" x="495" y="312" width="420" height="54" rx="6"/>
+  <text class="tm" x="505" y="335.0">signal(SIGINT / SIGTERM / SIGHUP)</text>
+  <text class="s" x="505" y="351.0">前两个 sem.post 准备退出；SIGHUP 重载配置和证书</text>
+  <path class="ln" d="M705,298 L705,310"/>
+  <rect class="key" x="495" y="380" width="420" height="54" rx="6"/>
+  <text class="tm" x="505" y="403.0">sem.wait()</text>
+  <text class="s" x="505" y="419.0">主线程阻塞在这里，业务都在 poller 线程里跑</text>
+  <path class="ln" d="M705,366 L705,378"/>
+  <rect class="box" x="495" y="448" width="420" height="54" rx="6"/>
+  <text class="tm" x="505" y="471.0">unInstallWebApi / unInstallWebHook</text>
+  <text class="s" x="505" y="487.0">发 on_server_exited，sleep(1) 后 return 0</text>
+  <path class="ln" d="M705,434 L705,446"/>
+  <path class="ln" d="M445,475 L470,475 L470,67 L493,67"/>
+</svg>

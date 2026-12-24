@@ -1,0 +1,80 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 438" width="960" height="438" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .note { fill: #ffffff; stroke: #d0d7de; stroke-width: 1; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .life { stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 4 4; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .dash { stroke-dasharray: 5 3; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="438" fill="#ffffff"/>
+  <rect class="lane" x="10" y="10" width="940" height="162" rx="8"/>
+  <text class="h" x="20" y="30">UdpServer 收到新对端地址的第一个包（server/main.cpp 的 setOnCreateSocket）</text>
+  <rect class="box" x="20" y="40" width="110" height="60" rx="6"/>
+  <text class="tm" x="30" y="58">UDP 包</text>
+  <text class="s" x="30" y="74">端口 8000</text>
+  <text class="s" x="30" y="90">来自新地址</text>
+  <rect class="box" x="150" y="40" width="200" height="60" rx="6"/>
+  <text class="tm" x="160" y="58">WebRtcSession</text>
+  <text class="sm" x="160" y="74">queryPoller</text>
+  <text class="s" x="160" y="90">解析 STUN，取 USERNAME 冒号前</text>
+  <rect class="box" x="370" y="40" width="230" height="60" rx="6"/>
+  <text class="tm" x="380" y="58">WebRtcTransportManager</text>
+  <text class="sm" x="380" y="74">getItem(ufrag)</text>
+  <text class="s" x="380" y="90">map 里存的是 weak_ptr</text>
+  <rect class="key" x="620" y="40" width="320" height="60" rx="6"/>
+  <text class="tm" x="630" y="58">Socket::createSocket</text>
+  <text class="s" x="630" y="74">找到：socket 建在 transport 所在的 poller 上</text>
+  <text class="s" x="630" y="90">之后这个地址的包都由该线程收</text>
+  <rect class="box" x="370" y="118" width="230" height="40" rx="6"/>
+  <text class="s" x="380" y="142">找不到：返回空 Socket，包被丢弃</text>
+  <path class="ln" d="M130,70 L148,70"/>
+  <path class="ln" d="M350,70 L368,70"/>
+  <path class="ln" d="M600,70 L618,70"/>
+  <path class="ln" d="M485,100 L485,116"/>
+  <path class="lnb" d="M780,100 L780,184 L110,184 L110,238"/>
+  <rect class="lane" x="10" y="192" width="940" height="236" rx="8"/>
+  <text class="h" x="940" y="212" text-anchor="end">transport 所在的 poller 线程</text>
+  <rect class="box" x="20" y="240" width="190" height="64" rx="6"/>
+  <text class="tm" x="30" y="260">WebRtcSession</text>
+  <text class="sm" x="30" y="276">onRecv_l</text>
+  <text class="s" x="30" y="292">首包按 ufrag 绑定 transport</text>
+  <rect class="key" x="230" y="240" width="200" height="64" rx="6"/>
+  <text class="tm" x="240" y="260">WebRtcTransport</text>
+  <text class="sm" x="240" y="276">inputSockData</text>
+  <text class="s" x="240" y="292">按包的特征依次分流</text>
+  <text class="s" x="230" y="330">判断顺序：STUN → DTLS → RTP → RTCP</text>
+  <text class="s" x="230" y="348">TCP 端口先去掉 2 字节长度头</text>
+  <rect class="box" x="520" y="222" width="330" height="40" rx="6"/>
+  <text class="tm" x="530" y="238">IceAgent::processSocketData</text>
+  <text class="s" x="530" y="254">STUN：连通性检查、选路、连接迁移</text>
+  <rect class="box" x="520" y="270" width="330" height="40" rx="6"/>
+  <text class="tm" x="530" y="286">DtlsTransport::ProcessDtlsData</text>
+  <text class="s" x="530" y="302">首字节 20~63：DTLS 记录</text>
+  <rect class="key" x="520" y="318" width="330" height="40" rx="6"/>
+  <text class="tm" x="530" y="334">DecryptSrtp → onRtp</text>
+  <text class="s" x="530" y="350">RTP：解密后交给 WebRtcTransportImp</text>
+  <rect class="box" x="520" y="366" width="330" height="40" rx="6"/>
+  <text class="tm" x="530" y="382">DecryptSrtcp → onRtcp</text>
+  <text class="s" x="530" y="398">RTCP：SR / RR / NACK / XR</text>
+  <path class="ln" d="M210,272 L228,272"/>
+  <path class="ln" d="M430,272 L470,272 L470,242 L518,242"/>
+  <path class="ln" d="M430,272 L470,272 L470,290 L518,290"/>
+  <path class="lnb" d="M430,272 L470,272 L470,338 L518,338"/>
+  <path class="ln" d="M430,272 L470,272 L470,386 L518,386"/>
+</svg>

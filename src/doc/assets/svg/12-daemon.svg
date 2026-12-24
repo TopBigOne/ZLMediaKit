@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 420" width="940" height="420" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .t    { font-size: 13px; fill: #1f2328; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .life { stroke: #c4ccd4; stroke-width: 1; stroke-dasharray: 4 4; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="940" height="420" fill="#ffffff"/>
+  <rect class="lane" x="10" y="10" width="920" height="120" rx="8"/>
+  <text class="h" x="20" y="28">父进程（守护）：pid = P</text>
+  <rect class="box" x="20" y="50" width="150" height="60" rx="6"/>
+  <text class="tm" x="30" y="76.0">./MediaServer -d</text>
+  <text class="s" x="30" y="92.0">解析参数、加日志通道</text>
+  <rect class="key" x="190" y="50" width="150" height="60" rx="6"/>
+  <text class="tm" x="200" y="76.0">startDaemon</text>
+  <text class="sm" x="200" y="92.0">pid = fork()</text>
+  <rect class="box" x="360" y="50" width="190" height="60" rx="6"/>
+  <text class="tm" x="370" y="68.0">signal 处理函数</text>
+  <text class="s" x="370" y="84.0">SIGINT / SIGTERM：</text>
+  <text class="sm" x="370" y="100.0">kill(子, SIGINT); exit(0)</text>
+  <rect class="key" x="570" y="50" width="170" height="60" rx="6"/>
+  <text class="tm" x="580" y="76.0">waitpid(子)</text>
+  <text class="s" x="580" y="92.0">阻塞，等子进程退出</text>
+  <rect class="box" x="760" y="50" width="165" height="60" rx="6"/>
+  <text class="tm" x="770" y="68.0">sleep(3)</text>
+  <text class="s" x="770" y="84.0">kill_parent_if_failed</text>
+  <text class="s" x="770" y="100.0">置 false，回到 fork</text>
+  <path class="ln" d="M170,80 L188,80"/>
+  <path class="ln" d="M340,80 L358,80"/>
+  <path class="ln" d="M550,80 L568,80"/>
+  <path class="ln" d="M740,80 L758,80"/>
+  <path class="ln" d="M840,50 L840,38 L265,38 L265,48"/>
+  <text class="s" x="500" y="33" text-anchor="middle">循环</text>
+  <rect class="lane" x="10" y="160" width="920" height="230" rx="8"/>
+  <text class="h" x="20" y="178">子进程（干活）：pid = C</text>
+  <rect class="box" x="190" y="195" width="150" height="60" rx="6"/>
+  <text class="tm" x="200" y="221.0">fork 返回 0</text>
+  <text class="s" x="200" y="237.0">从 startDaemon 返回</text>
+  <rect class="box" x="360" y="195" width="190" height="60" rx="6"/>
+  <text class="tm" x="370" y="213.0">start_main 后半段</text>
+  <text class="s" x="370" y="229.0">systemSetup、加载配置</text>
+  <text class="s" x="370" y="245.0">启动各端口</text>
+  <rect class="key" x="570" y="195" width="170" height="60" rx="6"/>
+  <text class="tm" x="580" y="221.0">sem.wait()</text>
+  <text class="s" x="580" y="237.0">正常提供服务</text>
+  <rect class="box" x="760" y="195" width="160" height="60" rx="6"/>
+  <text class="tm" x="770" y="213.0">进程退出</text>
+  <text class="s" x="770" y="229.0">崩溃：写 crash.&lt;pid&gt;</text>
+  <text class="s" x="770" y="245.0">restartServer 也走这里</text>
+  <path class="lnb" d="M265,110 L265,193"/>
+  <text class="sm" x="271" y="148">fork</text>
+  <path class="ln" d="M340,225 L358,225"/>
+  <path class="ln" d="M550,225 L568,225"/>
+  <path class="ln" d="M740,225 L758,225"/>
+  <path class="ln" d="M840,195 L840,145 L655,145 L655,112"/>
+  <text class="s" x="680" y="140">waitpid 返回</text>
+  <rect class="ring" x="360" y="300" width="190" height="62" rx="6"/>
+  <text class="tm" x="370" y="319.0">端口启动失败</text>
+  <text class="s" x="370" y="335.0">首次启动：kill(P, SIGINT)</text>
+  <text class="s" x="370" y="351.0">父进程收到后连子进程一起退出</text>
+  <path class="ln" d="M455,255 L455,298"/>
+  <text class="s" x="570" y="325">父进程重启出来的子进程再失败时不会 kill 父进程，</text>
+  <text class="s" x="570" y="342">父进程每隔 3 秒重试一次。</text>
+  <text class="s" x="20" y="410">pkill -f "MediaServer -d" 同时匹配父子两个进程，都收到 SIGTERM：父进程转发 SIGINT 后 exit(0)，子进程 sem.post 后正常退出。</text>
+</svg>

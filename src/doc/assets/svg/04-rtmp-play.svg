@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 470" width="960" height="470" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .t    { font-size: 13px; fill: #1f2328; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .life { stroke: #c4ccd4; stroke-width: 1; stroke-dasharray: 4 4; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="470" fill="#ffffff"/>
+  <rect class="box" x="25.0" y="40" width="190" height="46" rx="6"/>
+  <text class="tm" x="120.0" y="59.0" text-anchor="middle">ffplay / VLC</text>
+  <text class="s" x="120.0" y="75.0" text-anchor="middle">播放端</text>
+  <rect class="key" x="355.0" y="40" width="170" height="46" rx="6"/>
+  <text class="tm" x="440.0" y="59.0" text-anchor="middle">RtmpSession</text>
+  <text class="s" x="440.0" y="75.0" text-anchor="middle">zl 服务端</text>
+  <path class="life" d="M440,86 L440,420"/>
+  <path class="life" d="M120,86 L120,420"/>
+  <rect class="lane" x="60" y="102" width="440" height="22" rx="4"/>
+  <text class="s" x="280.0" y="117" text-anchor="middle">握手 + connect + createStream（同推流）</text>
+  <path class="ln" d="M123,146 L437,146"/>
+  <text class="sm" x="280.0" y="140" text-anchor="middle">play "test?k=v"</text>
+  <text class="s" x="454" y="144">onCmd_play → doPlay：广播 kBroadcastMediaPlayed（on_play）</text>
+  <text class="s" x="454" y="159">doPlayResponse：findAsync(rtmp)，流不在时最多等 maxStreamWaitMS</text>
+  <path class="ln" d="M437,186 L123,186"/>
+  <text class="sm" x="280.0" y="180" text-anchor="middle">UserControl StreamBegin(1)</text>
+  <text class="s" x="454" y="190">sendPlayResponse</text>
+  <path class="ln" d="M437,220 L123,220"/>
+  <text class="sm" x="280.0" y="214" text-anchor="middle">onStatus Play.Reset / Play.Start</text>
+  <text class="s" x="454" y="224">找不到源：StreamNotFound；鉴权失败：BadAuth，然后断开</text>
+  <path class="ln" d="M437,254 L123,254"/>
+  <text class="sm" x="280.0" y="248" text-anchor="middle">onStatus Play.PublishNotify</text>
+  <path class="ln" d="M437,288 L123,288"/>
+  <text class="sm" x="280.0" y="282" text-anchor="middle">onMetaData {...}</text>
+  <text class="s" x="454" y="292">src-&gt;getMetaData：最新的 metadata</text>
+  <path class="ln" d="M437,322 L123,322"/>
+  <text class="sm" x="280.0" y="316" text-anchor="middle">AVC / AAC sequence header</text>
+  <text class="s" x="454" y="326">src-&gt;getConfigFrame：每种类型最新的配置帧 → onSendMedia</text>
+  <path class="lnb" d="M437,356 L123,356"/>
+  <text class="sm" x="280.0" y="350" text-anchor="middle">GOP 缓存，然后实时音视频</text>
+  <text class="s" x="454" y="354">getRing()-&gt;attach(poller)：先回放 GOP 缓存（秒开）</text>
+  <text class="s" x="454" y="369">onSendMedia：音频 csid 6、视频 csid 7，stream id 1</text>
+  <path class="ln" d="M123,396 L437,396"/>
+  <text class="sm" x="280.0" y="390" text-anchor="middle">pause / seek</text>
+  <text class="s" x="454" y="400">转给媒体源，只对 MP4 点播等可控源有效</text>
+  <text class="s" x="20" y="440">源被注销时，读取器的 detach 回调发 StreamEOF 并关闭连接。</text>
+</svg>

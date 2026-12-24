@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 320" width="960" height="320" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .t    { font-size: 13px; fill: #1f2328; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .life { stroke: #c4ccd4; stroke-width: 1; stroke-dasharray: 4 4; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="320" fill="#ffffff"/>
+  <rect class="box" x="20" y="130" width="150" height="56" rx="6"/>
+  <text class="tm" x="30" y="154.0">handleReq_Describe</text>
+  <text class="s" x="30" y="170.0">DESCRIBE 请求</text>
+  <rect class="box" x="196" y="130" width="196" height="56" rx="6"/>
+  <text class="tm" x="206" y="154.0">kBroadcastOnGetRtspRealm</text>
+  <text class="s" x="206" y="170.0">hook：on_rtsp_realm</text>
+  <path class="ln" d="M170,158 L194,158"/>
+  <rect class="box" x="440" y="40" width="190" height="60" rx="6"/>
+  <text class="tm" x="450" y="58.0">emitOnPlay</text>
+  <text class="sm" x="450" y="74.0">kBroadcastMediaPlayed</text>
+  <text class="s" x="450" y="90.0">hook：on_play</text>
+  <rect class="box" x="440" y="210" width="190" height="56" rx="6"/>
+  <text class="tm" x="450" y="234.0">onAuthUser</text>
+  <text class="s" x="450" y="250.0">看 Authorization 头</text>
+  <path class="ln" d="M392,150 L414,150 L414,70 L438,70"/>
+  <path class="ln" d="M392,166 L414,166 L414,238 L438,238"/>
+  <text class="s" x="330" y="106">realm 为空</text>
+  <text class="s" x="330" y="212">realm 非空</text>
+  <rect class="key" x="700" y="40" width="240" height="60" rx="6"/>
+  <text class="tm" x="710" y="58.0">onAuthSuccess</text>
+  <text class="s" x="710" y="74.0">findAsync 找源</text>
+  <text class="s" x="710" y="90.0">回 200 OK + SDP</text>
+  <path class="lnb" d="M630,70 L698,70"/>
+  <text class="s" x="664" y="62" text-anchor="middle">通过</text>
+  <rect class="box" x="670" y="136" width="250" height="56" rx="6"/>
+  <text class="tm" x="680" y="160.0">onAuthFailed(close=false)</text>
+  <text class="s" x="680" y="176.0">没带 Authorization：回 401，不断开</text>
+  <rect class="box" x="670" y="222" width="250" height="76" rx="6"/>
+  <text class="tm" x="680" y="248.0">onAuthBasic / onAuthDigest</text>
+  <text class="s" x="680" y="264.0">kBroadcastOnRtspAuth · on_rtsp_auth</text>
+  <text class="s" x="680" y="280.0">不匹配：回 401 并断开</text>
+  <path class="ln" d="M630,230 L650,230 L650,164 L668,164"/>
+  <path class="ln" d="M630,248 L650,248 L650,260 L668,260"/>
+  <path class="lnb" d="M920,250 L944,250 L944,118 L900,118 L900,102"/>
+  <text class="s" x="936" y="112" text-anchor="end">匹配</text>
+  <text class="s" x="20" y="40">MediaServer 里 WebHook 总在监听这两个事件：</text>
+  <text class="s" x="20" y="56">hook 关闭或 on_rtsp_realm 为空 → realm 为空；</text>
+  <text class="s" x="20" y="72">on_play 为空 → 直接放行。</text>
+  <text class="s" x="20" y="300">401 时 authBasic=0 要求 Digest（随机 nonce），=1 要求 Basic。</text>
+</svg>

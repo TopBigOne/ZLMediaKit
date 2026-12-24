@@ -1,0 +1,95 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 390" width="960" height="390" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .rail { stroke: #8c959f; stroke-width: 1.2; fill: none; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="390" fill="#ffffff"/>
+  <rect class="box" x="20" y="30" width="150" height="60" rx="6"/>
+  <text class="tm" x="30" y="50">H264RtpDecoder</text>
+  <text class="s" x="30" y="67">RTP → Frame</text>
+  <rect class="box" x="190" y="30" width="150" height="60" rx="6"/>
+  <text class="tm" x="200" y="50">源 Track</text>
+  <text class="s" x="200" y="67">RtspDemuxer 持有</text>
+  <text class="s" x="200" y="82">delegate = muxer</text>
+  <rect class="box" x="360" y="30" width="190" height="60" rx="6"/>
+  <text class="tm" x="370" y="50">MediaSink::inputFrame</text>
+  <text class="s" x="370" y="67">按 index 找克隆 Track</text>
+  <rect class="box" x="570" y="30" width="170" height="60" rx="6"/>
+  <text class="tm" x="580" y="50">克隆 Track</text>
+  <text class="s" x="580" y="67">H264 补 SPS/PPS 等</text>
+  <text class="s" x="580" y="82">就绪前帧进 _frame_unread</text>
+  <path class="lnb" d="M170,60 L188,60"/>
+  <path class="lnb" d="M340,60 L358,60"/>
+  <path class="lnb" d="M550,60 L568,60"/>
+  <rect class="key" x="760" y="30" width="180" height="60" rx="6"/>
+  <text class="tm" x="770" y="50">onTrackFrame</text>
+  <text class="s" x="770" y="67">_on_frame 探针看原始时间戳</text>
+  <text class="s" x="770" y="82">FrameStamp 改时间戳</text>
+  <path class="lnb" d="M740,60 L758,60"/>
+  <rect class="box" x="620" y="120" width="180" height="60" rx="6"/>
+  <text class="tm" x="630" y="140">FramePacedSender</text>
+  <text class="s" x="630" y="157">paced_sender_ms &gt; 0 时</text>
+  <text class="s" x="630" y="172">按时间戳平滑发出</text>
+  <path class="ln" d="M790,90 C790,105 710,104 710,118"/>
+  <path class="ln" d="M710,180 V222 H602"/>
+  <path class="lnb" d="M900,90 V255 H602"/>
+  <text class="s" x="640" y="249">默认 paced_sender_ms=0：直接调用</text>
+  <rect class="key" x="360" y="210" width="240" height="60" rx="6"/>
+  <text class="tm" x="370" y="230">onTrackFrame_l</text>
+  <text class="s" x="370" y="247">同一帧依次交给下面每一个</text>
+  <text class="s" x="370" y="262">成员为空就跳过</text>
+  <rect class="box" x="20" y="310" width="96" height="45" rx="6"/>
+  <text class="tm" x="30" y="330">_rtmp</text>
+  <text class="s" x="30" y="347">RTMP 打包</text>
+  <path class="lnb" d="M480,270 C480,290 68,290 68,308"/>
+  <rect class="box" x="124" y="310" width="96" height="45" rx="6"/>
+  <text class="tm" x="134" y="330">_rtsp</text>
+  <text class="s" x="134" y="347">RTSP 打包</text>
+  <path class="ln" d="M480,270 C480,290 172,290 172,308"/>
+  <rect class="box" x="228" y="310" width="96" height="45" rx="6"/>
+  <text class="tm" x="238" y="330">_ts</text>
+  <text class="s" x="238" y="347">TS 打包</text>
+  <path class="lnb" d="M480,270 C480,290 276,290 276,308"/>
+  <rect class="box" x="332" y="310" width="96" height="45" rx="6"/>
+  <text class="tm" x="342" y="330">_hls</text>
+  <text class="s" x="342" y="347">HLS 切片</text>
+  <path class="lnb" d="M480,270 C480,290 380,290 380,308"/>
+  <rect class="box" x="436" y="310" width="96" height="45" rx="6"/>
+  <text class="tm" x="446" y="330">_hls_fmp4</text>
+  <text class="s" x="446" y="347">HLS fMP4</text>
+  <path class="ln" d="M480,270 C480,290 484,290 484,308"/>
+  <rect class="box" x="540" y="310" width="96" height="45" rx="6"/>
+  <text class="tm" x="550" y="330">_mp4</text>
+  <text class="s" x="550" y="347">MP4 录制</text>
+  <path class="ln" d="M480,270 C480,290 588,290 588,308"/>
+  <rect class="box" x="644" y="310" width="96" height="45" rx="6"/>
+  <text class="tm" x="654" y="330">_fmp4</text>
+  <text class="s" x="654" y="347">fMP4 打包</text>
+  <path class="lnb" d="M480,270 C480,290 692,290 692,308"/>
+  <rect class="box" x="748" y="310" width="96" height="45" rx="6"/>
+  <text class="tm" x="758" y="330">_delegate</text>
+  <text class="s" x="758" y="347">自定义接收</text>
+  <path class="ln" d="M480,270 C480,290 796,290 796,308"/>
+  <rect class="ring" x="852" y="310" width="96" height="45" rx="6"/>
+  <text class="tm" x="862" y="330">_ring</text>
+  <text class="s" x="862" y="347">GOP 缓存</text>
+  <path class="lnb" d="M480,270 C480,290 900,290 900,308"/>
+  <text class="s" x="20" y="378">默认配置下蓝线这几路有效：_rtsp 在 directProxy=1 时为空，_hls_fmp4、_mp4 默认关闭，_delegate 默认没有。_ring 写入前转成可缓存帧。</text>
+</svg>

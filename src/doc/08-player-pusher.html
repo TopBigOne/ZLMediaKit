@@ -1,0 +1,777 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>拉流、推流与代理 · zl 源码导读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+
+<h1>拉流、推流与代理</h1>
+<div class="page-meta">对应代码：<code>master@d6ee9d41</code> · 涉及目录：<code>src/Player/</code>、<code>src/Pusher/</code>（另引用 <code>server/WebApi.cpp</code>、<code>server/WebHook.cpp</code>、<code>src/Common/MediaSource.cpp</code> 和各协议的 <code>*PlayerImp</code> / <code>*Pusher</code>）</div>
+
+<p class="lead">
+ZLMediaKit（zl）除了当服务器，还能当客户端：去别的服务器<b>拉</b>一路流进来（拉流代理），或者把自己的一路流<b>推</b>到别的服务器（推流代理）。
+<code>src/Player/</code> 和 <code>src/Pusher/</code> 的代码量不大，只做三件事：定义统一的播放器 / 推流器接口，按 URL 前缀挑出具体协议的实现，
+再用 <code>PlayerProxy</code> / <code>PusherProxy</code> 把"客户端"接到 zl 的媒体源体系上，并负责断线重试。
+RTSP、RTMP、HLS、SRT、WebRTC 各自的握手细节在对应协议篇里，本篇只讲它们是怎么挂进来的。
+</p>
+
+<h2>这一块负责什么</h2>
+
+<p>先解释几个本篇反复出现的词：</p>
+<ul>
+  <li><b>拉流代理</b>：zl 作为客户端播放一个外部 URL，把收到的音视频重新注册成 zl 自己的一路流（<code>vhost/app/stream</code>），之后任何协议都能从 zl 播放。对应类 <code>PlayerProxy</code>，HTTP API 是 <code>addStreamProxy</code>。</li>
+  <li><b>推流代理</b>：zl 作为客户端，把自己已有的一路流推给外部服务器。对应类 <code>PusherProxy</code>，HTTP API 是 <code>addStreamPusherProxy</code>。</li>
+  <li><b>_delegate</b>：<code>MediaPlayer</code> / <code>MediaPusher</code> 本身不懂任何协议，它们按 URL 创建一个真正的协议客户端，存在成员 <code>_delegate</code> 里，所有调用都转给它。</li>
+  <li><b>直接代理</b>（direct proxy）：拉 RTSP / RTMP 时，把收到的 RTP 包或 RTMP 包原样写进一个同协议的 <code>MediaSource</code>，不经过"解包成帧再打包"。由配置 <code>[rtsp] directProxy</code>、<code>[rtmp] directProxy</code> 控制，默认都开。</li>
+</ul>
+
+<p>谁会用到这一块：</p>
+<table>
+<tr><th>使用方</th><th>入口</th><th>用到的类</th></tr>
+<tr><td>HTTP API 拉流代理</td><td><code>/index/api/addStreamProxy</code>（<a class="src" data-path="server/WebApi.cpp" data-line="1338"></a>）</td><td><code>PlayerProxy</code></td></tr>
+<tr><td>HTTP API 推流代理</td><td><code>/index/api/addStreamPusherProxy</code>（<a class="src" data-path="server/WebApi.cpp" data-line="1275"></a>）</td><td><code>PusherProxy</code></td></tr>
+<tr><td>集群边沿站回源</td><td><code>pullStreamFromOrigin</code>（<a class="src" data-path="server/WebHook.cpp" data-line="312"></a>），内部也调 <code>addStreamProxy</code></td><td><code>PlayerProxy</code></td></tr>
+<tr><td>C API</td><td><code>mk_proxy_player_*</code>（<a class="src" data-path="api/source/mk_proxyplayer.cpp" data-line="32"></a>）、<code>mk_player_*</code>（<a class="src" data-path="api/source/mk_player.cpp" data-line="24"></a>）、<code>mk_pusher_*</code>（<a class="src" data-path="api/source/mk_pusher.cpp" data-line="20"></a>）</td><td><code>PlayerProxy</code>、<code>MediaPlayer</code>、<code>MediaPusher</code>，见 <a href="11-c-api.html">11</a></td></tr>
+</table>
+
+<p>在整体架构里的位置：<code>PlayerProxy</code> 和 RTSP 推流会话 <code>RtspSession</code>、RTP 收流的 <code>RtpProcess</code> 是同一层，都是<b>生产者</b>——把协议数据变成 <code>Track</code> + <code>Frame</code> 交给 <code>MultiMediaSourceMuxer</code>，并实现 <code>MediaSourceEvent</code>，回答"这路流从哪来、能不能关、有几个人在看"。
+推流器则是<b>消费者</b>，和一个 RTSP / RTMP 播放连接一样，在某个 <code>MediaSource</code> 的 <code>RingBuffer</code> 上挂一个读取器取包。一进多出的框架见 <a href="index.html">总览</a> 和 <a href="01-mediasource.html">01</a>。</p>
+
+<p>这一块没有自己的配置段。相关配置散在几个地方：<code>[general]</code> 的 <code>streamNoneReaderDelayMS</code>、<code>resetWhenRePlay</code>，<code>[protocol]</code> 的 <code>auto_close</code>，<code>[rtsp]</code> / <code>[rtmp]</code> 的 <code>directProxy</code>，<code>[cluster]</code> 段，<code>[hook]</code> 的 <code>on_stream_none_reader</code>。
+每路代理自己的参数（超时、RTP 传输方式等）不在 config.ini 里，而是 API 参数原样拷进播放器 / 推流器的参数表，见文末两张表。
+SRT 和 WebRTC 的播放器 / 推流器分别受编译开关 <span class="tag">ENABLE_SRT</span>、<span class="tag">ENABLE_WEBRTC</span> 控制。</p>
+
+<h2>文件地图</h2>
+<table>
+<tr><th>文件</th><th>主要类</th><th>职责</th></tr>
+<tr><td><a class="src" data-path="src/Player/PlayerBase.h" data-line="40">Player/PlayerBase.h/.cpp</a></td><td><code>PlayerBase</code>、<code>PlayerImp&lt;Parent, Delegate&gt;</code></td><td>播放器接口；转发模板；<code>createPlayer</code> 工厂和默认参数</td></tr>
+<tr><td><a class="src" data-path="src/Player/MediaPlayer.h" data-line="20">Player/MediaPlayer.h/.cpp</a></td><td><code>MediaPlayer</code></td><td>"万能播放器"：<code>play(url)</code> 时才按 URL 创建协议播放器</td></tr>
+<tr><td><a class="src" data-path="src/Player/PlayerProxy.h" data-line="56">Player/PlayerProxy.h/.cpp</a></td><td><code>PlayerProxy</code></td><td>拉流代理：重试、直接代理、创建 <code>MultiMediaSourceMuxer</code>、实现 <code>MediaSourceEvent</code>、统计</td></tr>
+<tr><td><a class="src" data-path="src/Pusher/PusherBase.h" data-line="24">Pusher/PusherBase.h/.cpp</a></td><td><code>PusherBase</code>、<code>PusherImp&lt;Parent, Delegate&gt;</code></td><td>推流器接口；<code>createPusher</code> 工厂；源与 URL 的协议匹配检查</td></tr>
+<tr><td><a class="src" data-path="src/Pusher/MediaPusher.h" data-line="20">Pusher/MediaPusher.h/.cpp</a></td><td><code>MediaPusher</code></td><td>"万能推流器"：<code>publish(url)</code> 时按 URL 创建协议推流器，弱引用源</td></tr>
+<tr><td><a class="src" data-path="src/Pusher/PusherProxy.h" data-line="19">Pusher/PusherProxy.h/.cpp</a></td><td><code>PusherProxy</code></td><td>推流代理：重试、统计</td></tr>
+<tr><td><a class="src" data-path="src/Rtsp/RtspPlayerImp.h" data-line="23">Rtsp/RtspPlayerImp.h</a> + <code>RtspPlayer.cpp</code></td><td><code>RtspPlayerImp</code></td><td>RTSP 播放器接入点：SDP → <code>RtspDemuxer</code>，RTP 同时写直接代理源，见 <a href="03-rtsp.html">03</a></td></tr>
+<tr><td><a class="src" data-path="src/Rtmp/RtmpPlayerImp.h" data-line="26">Rtmp/RtmpPlayerImp.h</a>、<a class="src" data-path="src/Rtmp/FlvPlayer.h" data-line="47">FlvPlayer.h</a></td><td><code>FlvPlayerBase&lt;T&gt;</code>、<code>RtmpPlayerImp</code>、<code>FlvPlayerImp</code></td><td>RTMP 和 HTTP-FLV 播放器共用一个接入模板，见 <a href="04-rtmp-flv.html">04</a></td></tr>
+<tr><td><a class="src" data-path="src/Http/HlsPlayer.h" data-line="149">Http/HlsPlayer.h</a>、<a class="src" data-path="src/Http/TsPlayerImp.h" data-line="22">TsPlayerImp.h</a></td><td><code>HlsPlayerImp</code>、<code>TsPlayerImp</code></td><td>HLS 和 HTTP-TS 拉流，用 TS 解复用器出帧，见 <a href="05-http.html">05</a>。注意实现文件名是 <code>src/Http/TsplayerImp.cpp</code>（小写 p）</td></tr>
+<tr><td><a class="src" data-path="srt/SrtPlayerImp.h" data-line="18">srt/SrtPlayerImp.h</a>、<a class="src" data-path="srt/SrtPusher.h" data-line="59">SrtPusher.h</a></td><td><code>SrtPlayerImp</code>、<code>SrtPusherImp</code></td><td>SRT 客户端，见 <a href="10-srt.html">10</a></td></tr>
+<tr><td><a class="src" data-path="webrtc/WebRtcProxyPlayerImp.h" data-line="18">webrtc/WebRtcProxyPlayerImp.h</a>、<a class="src" data-path="webrtc/WebRtcProxyPusher.h" data-line="51">WebRtcProxyPusher.h</a></td><td><code>WebRtcProxyPlayerImp</code>、<code>WebRtcProxyPusherImp</code></td><td>WebRTC 客户端（WHIP / WHEP 等信令），见 <a href="09-webrtc.html">09</a></td></tr>
+<tr><td><a class="src" data-path="src/Rtsp/RtspPusher.h" data-line="109">Rtsp/RtspPusher.h</a>、<a class="src" data-path="src/Rtmp/RtmpPusher.h" data-line="81">Rtmp/RtmpPusher.h</a></td><td><code>RtspPusherImp</code>、<code>RtmpPusherImp</code></td><td>RTSP / RTMP 推流器，见 <a href="03-rtsp.html">03</a>、<a href="04-rtmp-flv.html">04</a></td></tr>
+</table>
+
+<h2>核心类关系</h2>
+
+<figure class="svg-fig">
+  <img src="assets/svg/08-classes.svg" alt="左边是拉流：PlayerBase 被 PlayerImp 模板继承，MediaPlayer 继承 PlayerImp，PlayerProxy 继承 MediaPlayer；MediaPlayer 的 _delegate 指向七种协议播放器之一。右边是推流：PusherBase、PusherImp、MediaPusher、PusherProxy 同样的结构，_delegate 指向四种协议推流器之一，推流器从 MediaSource 的 RingBuffer 读包">
+  <figcaption>图 1 · 类关系：拉流和推流是同一套"接口 + 转发模板 + 万能入口 + 代理"的结构</figcaption>
+</figure>
+
+<p>这套结构的关键是 <code>PlayerImp&lt;Parent, Delegate&gt;</code> 模板被用了两次，含义不同：</p>
+<ul>
+  <li><b>协议播放器</b>：例如 <code>RtspPlayerImp</code> 继承 <code>PlayerImp&lt;RtspPlayer, PlayerBase&gt;</code>。这里 <code>_delegate</code> 一直是空的，所以 <code>play()</code> 等调用都落到 <code>Parent</code>（<code>RtspPlayer</code>）上。模板在这里只是提供"回调只触发一次"等公共实现。</li>
+  <li><b>万能播放器</b>：<code>MediaPlayer</code> 继承 <code>PlayerImp&lt;PlayerBase, PlayerBase&gt;</code>，<code>play(url)</code> 时把协议播放器赋给 <code>_delegate</code>，之后的 <code>pause</code>、<code>seekTo</code>、<code>getTracks</code>、<code>teardown</code> 都转过去。</li>
+</ul>
+
+<div class="code-title"><a class="src" data-path="src/Player/PlayerBase.h" data-line="200">PlayerBase.h:200</a> PlayerImp：有 _delegate 就转发，没有就调父类</div>
+<pre><code>    void play(const std::string &amp;url) override {
+        return _delegate ? _delegate-&gt;play(url) : Parent::play(url);
+    }
+    <span class="c">// ... pause / speed / teardown / seekTo / getTracks 都是同样的写法</span>
+    void setMediaSource(const MediaSource::Ptr &amp;src) override {
+        if (_delegate) {
+            _delegate-&gt;setMediaSource(src);
+        }
+        _media_src = src;
+    }</code></pre>
+
+<p><code>PlayerBase</code>（<a class="src" data-path="src/Player/PlayerBase.h" data-line="40"></a>）本身继承 <code>TrackSource</code>（能 <code>getTracks</code>）和 <code>mINI</code>（一个字符串键值表，存放 <code>Client::k*</code> 参数）。它的接口分三组：</p>
+<table>
+<tr><th>分组</th><th>接口</th><th>说明</th></tr>
+<tr><td>控制</td><td><code>play</code>、<code>pause</code>、<code>speed</code>、<code>seekTo</code>、<code>teardown</code></td><td>默认都是空实现；直播拉流一般只用 <code>play</code> 和 <code>teardown</code>，<code>pause</code> / <code>speed</code> / <code>seekTo</code> 主要对 RTSP / RTMP 点播有意义</td></tr>
+<tr><td>查询</td><td><code>getTracks</code>、<code>getDuration</code>、<code>getProgress</code>、<code>getPacketLossRate</code>、<code>getRecvSpeed</code>、<code>getSockInfo</code></td><td>丢包率只有 RTSP 实现，其余返回 -1</td></tr>
+<tr><td>回调</td><td><code>setOnPlayResult</code>、<code>setOnShutdown</code>、<code>setOnResume</code>，以及接口 <code>setMediaSource</code></td><td>"播放结果"只在第一次握手结束时回调一次；"中断"是播放成功之后断开；<code>setMediaSource</code> 用来做直接代理</td></tr>
+</table>
+
+<p>协议播放器各自在哪里"接"进来，差别主要在三点：<code>Track</code> 从哪解出来、什么时候算播放成功、支不支持直接代理。</p>
+<table>
+<tr><th>类</th><th>父类</th><th>Track / Frame 从哪来</th><th>何时回调成功</th><th>直接代理</th><th>详见</th></tr>
+<tr><td><code>RtspPlayerImp</code></td><td><code>PlayerImp&lt;RtspPlayer, PlayerBase&gt;</code></td><td><code>onCheckSDP</code> 建 <code>RtspDemuxer</code>，<code>onRecvRTP</code> 喂 RTP</td><td><code>wait_track_ready</code> 为 false 时收到 PLAY 回复即成功，否则等 <code>addTrackCompleted</code></td><td><code>RtspMediaSource</code></td><td><a href="03-rtsp.html">03</a></td></tr>
+<tr><td><code>RtmpPlayerImp</code></td><td><code>FlvPlayerBase&lt;RtmpPlayer&gt;</code></td><td><code>onMetadata</code> / <code>onRtmpPacket</code> 喂 <code>RtmpDemuxer</code></td><td>同上，但 metadata 里没有音视频信息时强制等 Track 就绪</td><td><code>RtmpMediaSource</code></td><td><a href="04-rtmp-flv.html">04</a></td></tr>
+<tr><td><code>FlvPlayerImp</code></td><td><code>FlvPlayerBase&lt;FlvPlayer&gt;</code></td><td>HTTP body 经 <code>FlvSplitter</code> 拆成 RtmpPacket，同上</td><td>同上</td><td>无（只认 <code>RtmpPlayer</code>）</td><td><a href="04-rtmp-flv.html">04</a></td></tr>
+<tr><td><code>HlsPlayerImp</code></td><td><code>PlayerImp&lt;HlsPlayer, PlayerBase&gt;</code></td><td>TS 切片 → <code>DecoderImp</code>（TS）→ <code>HlsDemuxer</code></td><td>总是等 <code>addTrackCompleted</code></td><td>无</td><td><a href="05-http.html">05</a></td></tr>
+<tr><td><code>TsPlayerImp</code></td><td><code>PlayerImp&lt;TsPlayer, PlayerBase&gt;</code></td><td>HTTP body → <code>DecoderImp</code>（TS）→ <code>HlsDemuxer</code></td><td>总是等 <code>addTrackCompleted</code></td><td>无</td><td><a href="05-http.html">05</a></td></tr>
+<tr><td><code>SrtPlayerImp</code></td><td><code>PlayerImp&lt;SrtPlayer, PlayerBase&gt;</code></td><td>SRT 负载 → <code>DecoderImp</code>（TS）→ <code>HlsDemuxer</code></td><td>只在 <code>addTrackCompleted</code> 时（<a class="src" data-path="srt/SrtPlayer.cpp" data-line="142"></a>）</td><td>无</td><td><a href="10-srt.html">10</a></td></tr>
+<tr><td><code>WebRtcProxyPlayerImp</code></td><td><code>PlayerImp&lt;WebRtcProxyPlayer, PlayerBase&gt;</code></td><td><code>WebRtcPlayerClient</code> 收到的 RTP</td><td>协商完成、<code>onStartWebRTC</code> 之后（<a class="src" data-path="webrtc/WebRtcProxyPlayer.cpp" data-line="87"></a>）</td><td><code>RtspMediaSource</code></td><td><a href="09-webrtc.html">09</a></td></tr>
+</table>
+<p>HLS、HTTP-TS、SRT 三种拉流共用 <a href="07-rtp-gb28181.html">07</a> 里讲过的 <code>DecoderImp</code> + <code>TSDecoder</code>，只是数据来源不同。</p>
+
+<h2>主流程一：addStreamProxy 拉一路 RTSP 流</h2>
+
+<p>场景：板子上的 zl 去拉一个 IPC 或另一台服务器的 RTSP 流，重新注册成 <code>proxy/cam1</code>，Mac 上用 ffplay 以 HTTP-FLV 播放。</p>
+
+<ol class="steps">
+  <li><b>API 入口</b>：<a class="src" data-path="server/WebApi.cpp" data-line="1338">/index/api/addStreamProxy</a> 必填 <code>vhost</code>、<code>app</code>、<code>stream</code>、<code>url</code>。
+  它做三件准备：① <code>ProtocolOption option(allArgs)</code> 从参数里读 <code>enable_hls</code>、<code>enable_mp4</code>、<code>auto_close</code> 等转协议开关（没传的用 <code>[protocol]</code> 段的默认值）；② <code>retry_count</code> 没传时为 -1（无限重试）；③ <b>所有请求参数原样拷进一个 <code>mINI args</code></b>，后面会整体拷给播放器。然后切到一个 poller 线程调用同文件的 <a class="src" data-path="server/WebApi.cpp" data-line="661">addStreamProxy()</a>：
+<div class="code-title"><a class="src" data-path="server/WebApi.cpp" data-line="661">WebApi.cpp:661</a> 一个 vhost/app/stream 只能有一个拉流代理</div>
+<pre><code>void addStreamProxy(const MediaTuple &amp;tuple, const string &amp;url, int retry_count, bool force,
+                    const ProtocolOption &amp;option, float timeout_sec, const mINI &amp;args,
+                    const function&lt;void(const SockException &amp;ex, const string &amp;key)&gt; &amp;cb) {
+    auto key = tuple.shortUrl();
+    if (s_player_proxy.find(key)) {
+        <span class="c">// 已经在拉流了</span>
+        cb(SockException(Err_other, "This stream already exists"), key);
+        return;
+    }
+    <span class="c">// 添加拉流代理</span>
+    auto player = s_player_proxy.make(key, tuple, option, retry_count);
+
+    <span class="c">// 先透传拷贝参数</span>
+    for (auto &amp;pr : args) {
+        (*player)[pr.first] = pr.second;
+    }
+
+    if (timeout_sec &gt; 0.1f) {
+        <span class="c">// 播放握手超时时间</span>
+<span class="hl">        (*player)[Client::kTimeoutMS] = timeout_sec * 1000;</span>
+    }
+
+    <span class="c">// 开始播放，如果播放失败或者播放中止，将会自动重试若干次，默认一直重试</span>
+    player-&gt;setPlayCallbackOnce([cb, key, force](const SockException &amp;ex) {
+        if (force) {
+            <span class="c">// 强制添加成功</span>
+            cb(SockException(), key);
+        } else {
+            <span class="c">// 非强制添加</span>
+            if (ex) {
+                <span class="c">// 失败则移除记录</span>
+<span class="hl">                s_player_proxy.erase(key);</span>
+            }
+            cb(ex, key);
+        }
+    });
+
+    <span class="c">// 被主动关闭拉流</span>
+    player-&gt;setOnClose([key](const SockException &amp;ex) {
+        s_player_proxy.erase(key);
+    });
+    player-&gt;play(url);
+};</code></pre>
+  key 就是 <code>vhost/app/stream</code>（例如 <code>__defaultVhost__/proxy/cam1</code>），<code>delStreamProxy</code>、<code>getProxyInfo</code> 都用它。<code>s_player_proxy</code> 是一个 <code>ServiceController&lt;PlayerProxy&gt;</code>（<a class="src" data-path="server/WebApi.cpp" data-line="384"></a>），持有代理的唯一强引用：<b>从表里删掉就等于销毁这个代理</b>。
+  "先拷参数"意味着 <code>rtp_type</code>、<code>protocol_timeout_ms</code>、<code>wait_track_ready</code>、<code>schema</code> 这些 <code>Client::k*</code> 键都可以直接作为 API 参数传，见文末参数表。</li>
+
+  <li><b>构造 PlayerProxy</b>：<a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="86">构造函数</a>记下 <code>tuple</code> 和 <code>option</code>，重连延时取默认 min/max/step = 2/60/3 秒，并且<b>把 <code>wait_track_ready</code> 改成 false</b>（<a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="102"></a>）。原因见<a href="#wait_track_ready什么时候算播放成功">后文</a>。</li>
+
+  <li><b>PlayerProxy::play</b>：<a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="172"></a> 先按 URL 决定最多接几路 Track：URL 里含 <code>.m3u8</code> 或 <code>.ts</code> 时上限为 16 路，否则为 2 路（<a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="163">getMaxTrackSize</a>）。
+  然后设置 <code>onPlayResult</code>、<code>onShutdown</code> 两个回调（主流程二细讲），再调 <code>MediaPlayer::play</code>。<code>MediaPlayer::play</code> 抛异常（比如不支持的 URL）时，直接用这个异常回调 <code>onPlayResult</code>，API 立刻返回错误。</li>
+
+  <li><b>按 URL 选播放器</b>：<a class="src" data-path="src/Player/MediaPlayer.cpp" data-line="39">MediaPlayer::play</a> 调工厂 <code>createPlayer</code>，把自己身上的回调、参数表全部交给新建的协议播放器，再让它开始播放：
+<div class="code-title"><a class="src" data-path="src/Player/MediaPlayer.cpp" data-line="39">MediaPlayer.cpp:39</a> 每次 play 都新建一个协议播放器</div>
+<pre><code>void MediaPlayer::play(const string &amp;url) {
+<span class="hl">    _delegate = PlayerBase::createPlayer(_poller, url, (*this)[Client::kSchema]);</span>
+    assert(_delegate);
+    setOnCreateSocket_l(_delegate, _on_create_socket);
+    _delegate-&gt;setOnShutdown(_on_shutdown);
+    _delegate-&gt;setOnPlayResult(_on_play_result);
+    _delegate-&gt;setOnResume(_on_resume);
+    _delegate-&gt;setMediaSource(_media_src);
+    for (auto &amp;pr : *this) {
+        (*_delegate)[pr.first] = pr.second;
+    }
+    _delegate-&gt;play(url);
+}</code></pre>
+  注意"每次"：重试时会再走一遍这里，旧的 <code>_delegate</code> 被替换，引用计数归零后由 <code>release_func</code> 在它自己的线程里析构（<a href="#release_func在自己的线程里析构">后文</a>）。工厂的判断顺序见图 2：
+
+<figure class="svg-fig">
+  <img src="assets/svg/08-create-player.svg" alt="createPlayer 先取 URL 中 :// 之前的前缀并去掉问号后的参数，然后依次判断 rtsps、rtsp、rtmps、rtmp、http(s) 加 .m3u8/.ts/.flv 后缀或 schema 参数、srt、webrtc，分别创建对应的协议播放器，都不满足时抛 invalid_argument；返回的智能指针带 release_func 删除器">
+  <figcaption>图 2 · createPlayer：按 URL 前缀和后缀选择协议播放器</figcaption>
+</figure>
+
+<div class="code-title"><a class="src" data-path="src/Player/PlayerBase.cpp" data-line="29">PlayerBase.cpp:29</a> createPlayer（节选）</div>
+<pre><code>PlayerBase::Ptr PlayerBase::createPlayer(const EventPoller::Ptr &amp;in_poller, const string &amp;url_in, const std::string &amp;schema) {
+    auto poller = in_poller ? in_poller : EventPollerPool::Instance().getPoller();
+    std::weak_ptr&lt;EventPoller&gt; weak_poller = poller;
+    auto release_func = [weak_poller](PlayerBase *ptr) {
+        if (auto poller = weak_poller.lock()) {
+            poller-&gt;async([ptr]() {
+                onceToken token(nullptr, [&amp;]() { delete ptr; });
+                ptr-&gt;teardown();
+            });
+        } else {
+            delete ptr;
+        }
+    };
+    <span class="c">// ...</span>
+    string prefix = findSubString(url.data(), NULL, "://");
+    <span class="c">// ...</span>
+    if (strcasecmp("rtsp", prefix.data()) == 0) {
+        return PlayerBase::Ptr(new RtspPlayerImp(poller), release_func);
+    }
+    <span class="c">// ...</span>
+    if ((strcasecmp("http", prefix.data()) == 0 || strcasecmp("https", prefix.data()) == 0)) {
+        if (end_with(url, ".m3u8") || end_with(url_in, ".m3u8") || schema == "hls") {
+            return PlayerBase::Ptr(new HlsPlayerImp(poller), release_func);
+        }
+        if (end_with(url, ".ts") || end_with(url_in, ".ts") || schema == "ts") {
+            return PlayerBase::Ptr(new TsPlayerImp(poller), release_func);
+        }
+        if (end_with(url, ".flv") || end_with(url_in, ".flv") || schema == "flv") {
+            return PlayerBase::Ptr(new FlvPlayerImp(poller), release_func);
+        }
+    }
+    <span class="c">// ... srt / webrtc 分别受 ENABLE_SRT / ENABLE_WEBRTC 控制</span>
+<span class="hl">    throw std::invalid_argument("not supported play schema:" + url_in);</span>
+}</code></pre>
+  http(s) 地址只看后缀，像 <code>http://.../live/test.live.mp4</code>（HTTP-fMP4）这种没有匹配项的地址会直接抛异常，API 返回 <code>not supported play schema:...</code>（本地实测）。后缀不标准时（例如带鉴权参数的 m3u8 网关地址）可以传 <code>schema=hls</code> 指定。</li>
+
+  <li><b>挂直接代理源</b>：<code>MediaPlayer::play</code> 返回后，<code>PlayerProxy::play</code> 最后调用 <a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="283">setDirectProxy</a>：
+<div class="code-title"><a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="283">PlayerProxy.cpp:283</a> 只有 RTSP / WebRTC / RTMP 拉流能直接代理</div>
+<pre><code>void PlayerProxy::setDirectProxy() {
+    MediaSource::Ptr mediaSource;
+    if (dynamic_pointer_cast&lt;RtspPlayer&gt;(_delegate)
+#if defined(ENABLE_WEBRTC)
+        || dynamic_pointer_cast&lt;WebRtcProxyPlayer&gt;(_delegate)
+#endif
+    ) {
+        <span class="c">// rtsp拉流</span>
+        GET_CONFIG(bool, directProxy, Rtsp::kDirectProxy);
+        if (directProxy &amp;&amp; _option.enable_rtsp) {
+            mediaSource = std::make_shared&lt;RtspMediaSource&gt;(_tuple);
+        }
+    } else if (dynamic_pointer_cast&lt;RtmpPlayer&gt;(_delegate)) {
+        <span class="c">// rtmp拉流</span>
+        GET_CONFIG(bool, directProxy, Rtmp::kDirectProxy);
+        if (directProxy &amp;&amp; _option.enable_rtmp) {
+            mediaSource = std::make_shared&lt;RtmpMediaSource&gt;(_tuple);
+        }
+    }
+    if (mediaSource) {
+<span class="hl">        setMediaSource(mediaSource);</span>
+    }
+}</code></pre>
+  <code>setMediaSource</code> 经 <code>PlayerImp</code> 转给协议播放器，存在它的 <code>_media_src</code> 里。这时握手还没开始，源也还没注册。</li>
+
+  <li><b>协议播放器握手、出 Track</b>：以 RTSP 为例，OPTIONS → DESCRIBE → SETUP → PLAY 的细节见 <a href="03-rtsp.html">03</a>。和本篇有关的是 <code>RtspPlayerImp</code> 的四个钩子：
+<div class="code-title"><a class="src" data-path="src/Rtsp/RtspPlayer.cpp" data-line="979">RtspPlayer.cpp:979</a> RtspPlayerImp 的接入点</div>
+<pre><code>void RtspPlayerImp::onPlayResult(const toolkit::SockException &amp;ex) {
+<span class="hl">    if (!(*this)[Client::kWaitTrackReady].as&lt;bool&gt;() || ex) {</span>
+        Super::onPlayResult(ex);
+        return;
+    }
+}
+
+void RtspPlayerImp::addTrackCompleted() {
+    if ((*this)[Client::kWaitTrackReady].as&lt;bool&gt;()) {
+        Super::onPlayResult(toolkit::SockException(toolkit::Err_success, "play success"));
+    }
+}
+<span class="c">// ...</span>
+bool RtspPlayerImp::onCheckSDP(const std::string &amp;sdp) {
+    _rtsp_media_src = std::dynamic_pointer_cast&lt;RtspMediaSource&gt;(_media_src);
+    if (_rtsp_media_src) {
+<span class="hl">        _rtsp_media_src-&gt;setSdp(sdp);</span>
+    }
+    _demuxer = std::make_shared&lt;RtspDemuxer&gt;();
+    _demuxer-&gt;setTrackListener(this, (*this)[Client::kWaitTrackReady].as&lt;bool&gt;());
+    _demuxer-&gt;loadSdp(sdp);
+    return true;
+}
+
+void RtspPlayerImp::onRecvRTP(RtpPacket::Ptr rtp, const SdpTrack::Ptr &amp;track) {
+    <span class="c">// rtp解复用时可以判断是否为关键帧起始位置</span>
+    auto key_pos = _demuxer-&gt;inputRtp(rtp);
+    if (_rtsp_media_src) {
+<span class="hl">        _rtsp_media_src-&gt;onWrite(std::move(rtp), key_pos);</span>
+    }
+}</code></pre>
+  每个 RTP 包走两条路：① 进 <code>RtspDemuxer</code> 解成 <code>Frame</code>，交给 Track（再由 Track 的委托转给 Muxer，见下一步）；② 开了直接代理时原样写进 <code>RtspMediaSource</code>。直接代理源在既有 SDP 又收到第一个 RTP 包时注册（<a class="src" data-path="src/Rtsp/RtspMediaSourceImp.cpp" data-line="5"></a>）。</li>
+
+  <li><b>播放成功，接入 Muxer</b>：PLAY 回复到达后 <code>onPlayResult</code> 回调成功，<code>PlayerProxy</code> 的回调里调用 <a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="388">onPlaySuccess</a>：
+<div class="code-title"><a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="388">PlayerProxy.cpp:388</a> onPlaySuccess（节选）</div>
+<pre><code>void PlayerProxy::onPlaySuccess() {
+    GET_CONFIG(bool, reset_when_replay, General::kResetWhenRePlay);
+    bool muxer_created = false;
+    if (dynamic_pointer_cast&lt;RtspMediaSource&gt;(_media_src)) {
+        <span class="c">// rtsp拉流代理</span>
+        if (reset_when_replay || !_muxer) {
+            auto old = _option.enable_rtsp;
+<span class="hl">            _option.enable_rtsp = false;</span>
+            _muxer = std::make_shared&lt;MultiMediaSourceMuxer&gt;(_tuple, getDuration(), _option);
+            _option.enable_rtsp = old;
+            muxer_created = true;
+        }
+    }
+    <span class="c">// ... rtmp 直接代理时同理关掉 enable_rtmp；其他协议直接建</span>
+<span class="hl">    _muxer-&gt;setMediaListener(shared_from_this());</span>
+
+    auto videoTrack = getTrack(TrackVideo, false);
+    auto audioTrack = getTrack(TrackAudio, false);
+
+    bool add_to_muxer = muxer_created;
+    <span class="c">// ... muxer 是复用的旧对象时，Track 不兼容才 resetTracks</span>
+    attachPlayerTracks(videoTrack, audioTrack, add_to_muxer);
+
+    if (_media_src) {
+        <span class="c">// 让_muxer对象拦截一部分事件(比如说录像相关事件)</span>
+        _media_src-&gt;setListener(_muxer);
+    }
+}</code></pre>
+  三个要点：
+  <ul>
+    <li>有直接代理源时，新建的 <code>MultiMediaSourceMuxer</code> 关掉了同协议的输出，否则会出现两个同名的 RTSP 源。</li>
+    <li><code>setMediaListener(shared_from_this())</code>：Muxer 注册出的各个 <code>MediaSource</code> 的事件（关闭、观看人数、来源类型）最终都问到 <code>PlayerProxy</code>。例如 <code>getOriginType</code> 返回 <code>MediaOriginType::pull</code>（<a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="364"></a>），<code>getMediaList</code> 里显示为 <code>pull</code>。</li>
+    <li><a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="483">attachPlayerTracks</a> 对每个 Track 调 <code>track-&gt;addDelegate(_muxer)</code>：之后播放器解出的每一帧，经 <code>Track::inputFrame</code> 直接送进 Muxer。<code>PlayerProxy</code> 自己不搬运数据。</li>
+  </ul>
+  之后的就绪等待、注册各协议 <code>MediaSource</code> 就是 <a href="01-mediasource.html">01</a> 讲的通用流程。<code>setPlayCallbackOnce</code> 的回调这时被调用，API 返回 <code>{"code":0,"data":{"key":"__defaultVhost__/proxy/cam1"}}</code>，日志出现 <code>play rtsp://... success</code>。</li>
+</ol>
+
+<h2>主流程二：断线重连与关闭</h2>
+
+<p>代理的价值在于"断了自动再拉"。<code>PlayerProxy</code> 的整个生命周期都在它的 poller 线程里，状态靠两个回调推进：</p>
+
+<figure class="svg-fig">
+  <img src="assets/svg/08-proxy-lifecycle.svg" alt="addStreamProxy 创建 PlayerProxy，PlayerProxy::play 设置回调后调用 MediaPlayer::play 和 setDirectProxy，协议播放器握手；成功则 onPlaySuccess 建 Muxer 进入拉流中；失败先回调 API，非 force 时删除记录结束，可重试则进入 rePlay；拉流中断流进入 onShutdown，可重试时 rePlay 定时器到期后重新 MediaPlayer::play，不能再重试则 _on_close 从表中删除；无人观看时 PlayerProxy::close；delStreamProxy 直接删除">
+  <figcaption>图 3 · PlayerProxy 的生命周期：播放结果、中断、重试和三种结束方式</figcaption>
+</figure>
+
+<ol class="steps">
+  <li><b>握手失败</b>：<code>onPlayResult</code> 带错误回调。<a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="177">回调</a>先广播 <code>kBroadcastPlayerProxyFailed</code>、记录 <code>status_str</code>，再回调 API（<code>_on_play</code> 只用一次），然后看还能不能重试：
+<div class="code-title"><a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="177">PlayerProxy.cpp:177</a> 播放结果回调（节选）</div>
+<pre><code>    setOnPlayResult([weakSelf, piFailedCnt](const SockException &amp;err) {
+        auto strongSelf = weakSelf.lock();
+        if (!strongSelf) {
+            return;
+        }
+        if (err) {
+            NOTICE_EMIT(BroadcastPlayerProxyFailedArgs, Broadcast::kBroadcastPlayerProxyFailed, *strongSelf, err);
+            strongSelf-&gt;_status = std::make_shared&lt;std::string&gt;(std::string("play failed: ") + err.what());
+        }
+        if (strongSelf-&gt;_on_play) {
+            strongSelf-&gt;_on_play(err);
+            strongSelf-&gt;_on_play = nullptr;
+        }
+
+        if (!err) {
+            <span class="c">// ...</span>
+            strongSelf-&gt;_timer.reset();
+            strongSelf-&gt;_live_ticker.resetTime();
+            strongSelf-&gt;_live_status = 0;
+            <span class="c">// ...</span>
+<span class="hl">            *piFailedCnt = 0; // 连续播放失败次数清0</span>
+            strongSelf-&gt;onPlaySuccess();
+            <span class="c">// ...</span>
+        } else if (*piFailedCnt &lt; strongSelf-&gt;_retry_count || strongSelf-&gt;_retry_count &lt; 0) {
+            <span class="c">// 播放失败，延时重试播放</span>
+            strongSelf-&gt;_on_disconnect();
+<span class="hl">            strongSelf-&gt;rePlay((*piFailedCnt)++);</span>
+        } else {
+            <span class="c">// 达到了最大重试次数，回调关闭</span>
+            strongSelf-&gt;_muxer.reset();
+            strongSelf-&gt;_on_close(err);
+        }
+    });</code></pre>
+  注意顺序：先回调 API，再决定重试。而 API 层的回调在非 <code>force</code> 模式下会把代理从 <code>s_player_proxy</code> 删掉——代理随之析构，安排好的重试定时器也跟着没了。所以<b>第一次就拉不到的地址，不加 <code>force=1</code> 是不会重试的</b>，见<a href="#首次失败与-force">后文</a>。</li>
+
+  <li><b>拉流中断</b>：播放成功后，协议播放器发现断开（例如 RTSP 在 <code>media_timeout_ms</code> 内没收到 RTP，日志 <code>receive rtp timeout</code>），回调 <code>onShutdown</code>：
+<div class="code-title"><a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="219">PlayerProxy.cpp:219</a> 中断回调（节选）</div>
+<pre><code>    setOnShutdown([weakSelf, piFailedCnt](const SockException &amp;err) {
+        <span class="c">// ...</span>
+        strongSelf-&gt;_status = std::make_shared&lt;std::string&gt;(std::string("play shutdown: ") + err.what());
+
+        <span class="c">// 注销直接拉流代理产生的流：#532</span>
+<span class="hl">        strongSelf-&gt;setMediaSource(nullptr);</span>
+
+        const bool can_retry = *piFailedCnt &lt; strongSelf-&gt;_retry_count || strongSelf-&gt;_retry_count &lt; 0;
+        if (strongSelf-&gt;_muxer) {
+            auto tracks = strongSelf-&gt;MediaPlayer::getTracks(false);
+            for (auto &amp;track : tracks) {
+                track-&gt;delDelegate(strongSelf-&gt;_muxer.get());
+            }
+
+            GET_CONFIG(bool, reset_when_replay, General::kResetWhenRePlay);
+            <span class="c">// 临时断线且允许保留时，只解除旧播放器输入，避免重置输出媒体源和观看连接。</span>
+<span class="hl">            if (reset_when_replay || !can_retry) {</span>
+                strongSelf-&gt;_muxer.reset();
+            }
+        }
+        <span class="c">// ... 第一次重拉时累计 liveSecs</span>
+        if (can_retry) {
+            strongSelf-&gt;_repull_count++;
+            strongSelf-&gt;rePlay((*piFailedCnt)++);
+        } else {
+            <span class="c">// 达到了最大重试次数，回调关闭</span>
+            strongSelf-&gt;_on_close(err);
+        }
+    });</code></pre>
+  直接代理源一定会注销（它和旧连接的 SDP 绑定在一起）；Muxer 留不留取决于 <code>resetWhenRePlay</code>，见<a href="#重连时-muxer-留不留">后文</a>。<code>rePullCount</code> 只在这条路径上加一，握手失败的重试不算。</li>
+
+  <li><b>延时重试</b>：<a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="323">rePlay</a> 开一个一次性定时器，到期后重新 <code>MediaPlayer::play</code>（新建协议播放器）并重新挂直接代理源：
+<div class="code-title"><a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="323">PlayerProxy.cpp:323</a> 失败越多等得越久，封顶 60 秒</div>
+<pre><code>void PlayerProxy::rePlay(int iFailedCnt) {
+<span class="hl">    auto iDelay = MAX(_reconnect_delay_min * 1000, MIN(iFailedCnt * _reconnect_delay_step * 1000, _reconnect_delay_max * 1000));</span>
+    weak_ptr&lt;PlayerProxy&gt; weakSelf = shared_from_this();
+    _timer = std::make_shared&lt;Timer&gt;(iDelay / 1000.0f, [weakSelf, iFailedCnt]() {
+        <span class="c">// 播放失败次数越多，则延时越长</span>
+        auto strongPlayer = weakSelf.lock();
+        if (!strongPlayer) {
+            return false;
+        }
+        WarnL &lt;&lt; "重试播放[" &lt;&lt; iFailedCnt &lt;&lt; "]:" &lt;&lt; strongPlayer-&gt;_pull_url;
+        strongPlayer-&gt;MediaPlayer::play(strongPlayer-&gt;_pull_url);
+        strongPlayer-&gt;setDirectProxy();
+        return false;
+    }, getPoller());
+}</code></pre>
+  默认参数下，第 n 次重试（n 从 0 开始）前的等待时间：</li>
+</ol>
+<table>
+<tr><th>n</th><th>0</th><th>1</th><th>2</th><th>3</th><th>5</th><th>10</th><th>≥ 20</th></tr>
+<tr><td>等待（秒）</td><td>2</td><td>3</td><td>6</td><td>9</td><td>15</td><td>30</td><td>60</td></tr>
+</table>
+<p>n 是"连续失败次数"，播放成功一次就清零（上面代码里的 <code>*piFailedCnt = 0</code>）。本地实测：拉一个不存在的地址（<code>force=1</code>、<code>timeout_sec=3</code>），第一次失败后 2 秒打出 <code>重试播放[0]</code>，再失败后 3 秒打出 <code>重试播放[1]</code>，和公式一致。HTTP API 不能改 min/max/step，只有直接构造 <code>PlayerProxy</code>（例如 C API 或自己写的程序）时能传。</p>
+
+<p>三种结束方式：</p>
+<table>
+<tr><th>方式</th><th>触发</th><th>做了什么</th></tr>
+<tr><td>重试次数用完</td><td><code>retry_count</code> ≥ 0 且连续失败次数达到它</td><td><code>_on_close</code> → API 层把代理从 <code>s_player_proxy</code> 删除</td></tr>
+<tr><td>无人观看被关</td><td><code>auto_close=1</code>，或 <code>on_stream_none_reader</code> hook 返回 <code>close:true</code></td><td><code>MediaSource::close</code> 经 Muxer 转到 <a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="340">PlayerProxy::close</a>：取消定时器、清空两个回调（防止 teardown 又触发重试）、<code>teardown</code>，再 <code>_on_close</code></td></tr>
+<tr><td>主动删除</td><td><code>delStreamProxy?key=...</code></td><td>直接从表里 <code>erase</code>，<code>PlayerProxy</code> 析构；协议播放器由 <code>release_func</code> 在它的线程里 teardown</td></tr>
+</table>
+
+<h2>主流程三：addStreamPusherProxy 把流推出去</h2>
+
+<p>场景：把板子上 gst 推进来的 <code>live/test</code> 再推一份到另一台 RTMP 服务器（这里用 zl 自己的 <code>live/copy</code> 模拟）。</p>
+
+<figure class="svg-fig">
+  <img src="assets/svg/08-pusher-flow.svg" alt="控制面：addStreamPusherProxy 用 MediaSource::find 找源，PusherProxy::publish 设回调，MediaPusher::publish 经 createPusher 校验源与 URL 后创建 RtmpPusherImp 并握手；数据面：生产者经 Muxer 写入 RtmpMediaSource 的 RingBuffer，握手成功后 RtmpPusher 在环上 attach 读取器，读到的包经 sendRtmp 发给目标服务器；失败或断开时，源还在且次数没用完则 rePublish 延时重推，否则 _on_close 删除">
+  <figcaption>图 4 · 推流代理：控制面建连接，握手成功后推流器在源的环形缓冲上挂读取器</figcaption>
+</figure>
+
+<ol class="steps">
+  <li><b>API 入口</b>：<a class="src" data-path="server/WebApi.cpp" data-line="1275">/index/api/addStreamPusherProxy</a> 必填 <code>schema</code>、<code>vhost</code>、<code>app</code>、<code>stream</code>、<code>dst_url</code>，可选 <code>retry_count</code>（默认 -1）、<code>rtp_type</code>、<code>timeout_sec</code>。
+  <code>schema</code> 指定<b>从哪个协议的源</b>读：推 RTMP 要用 <code>rtmp</code>，推 RTSP / WebRTC 要用 <code>rtsp</code>，推 SRT 要用 <code>ts</code>。</li>
+
+  <li><b>找源、建代理</b>：<a class="src" data-path="server/WebApi.cpp" data-line="712">addStreamPusherProxy()</a> 用 <code>MediaSource::find</code> 同步查找（不等待），找不到直接返回 <code>can not find the source stream</code>，所以<b>源必须已经在线</b>。
+  key 是 <code>schema/vhost/app/stream/MD5(dst_url)</code>（<a class="src" data-path="server/WebApi.cpp" data-line="401"></a>），同一个源可以推往多个目标；同一个目标已经在推时直接返回成功。参数同样原样拷进推流器，再单独设 <code>rtp_type</code> 和 <code>protocol_timeout_ms</code>。</li>
+
+  <li><b>PusherProxy::publish</b>：和拉流代理同一个套路，设好"推流结果"和"中断"两个回调再调 <code>MediaPusher::publish</code>：
+<div class="code-title"><a class="src" data-path="src/Pusher/PusherProxy.cpp" data-line="43">PusherProxy.cpp:43</a> 推流结果回调：源没了就不再重试</div>
+<pre><code>    setOnPublished([weak_self, dst_url, failed_cnt](const SockException &amp;err) {
+        <span class="c">// ...</span>
+        if (strong_self-&gt;_on_publish) {
+            strong_self-&gt;_on_publish(err);
+            strong_self-&gt;_on_publish = nullptr;
+        }
+
+        auto src = strong_self-&gt;getSrc();
+        if (!err) {
+            <span class="c">// 推流成功</span>
+            strong_self-&gt;_live_ticker.resetTime();
+            strong_self-&gt;_live_status = 0;
+            *failed_cnt = 0;
+            InfoL &lt;&lt; "Publish " &lt;&lt; dst_url &lt;&lt; " success";
+<span class="hl">        } else if (src &amp;&amp; (*failed_cnt &lt; strong_self-&gt;_retry_count || strong_self-&gt;_retry_count &lt; 0)) {</span>
+            <span class="c">// 推流失败，延时重试推送</span>
+            strong_self-&gt;_republish_count++;
+            strong_self-&gt;_live_status = 1;
+            strong_self-&gt;rePublish(dst_url, (*failed_cnt)++);
+        } else {
+            <span class="c">// 如果媒体源已经注销, 或达到了最大重试次数，回调关闭</span>
+            strong_self-&gt;_on_close(err);
+        }
+    });</code></pre>
+  <code>getSrc()</code> 来自 <code>MediaPusher</code> 持有的 <code>weak_ptr&lt;MediaSource&gt;</code>：推流代理<b>不延长源的生命</b>，源注销了推流就停。重推延时 <code>MAX(2 * 1000, MIN(failed_cnt * 3000, 60 * 1000))</code>（<a class="src" data-path="src/Pusher/PusherProxy.cpp" data-line="106"></a>），和拉流代理的默认值相同但写死在代码里，日志 <code>推流重试[n]:...</code>。</li>
+
+  <li><b>按 URL 选推流器，并检查协议配对</b>：<a class="src" data-path="src/Pusher/MediaPusher.cpp" data-line="41">MediaPusher::publish</a> 调 <a class="src" data-path="src/Pusher/PusherBase.cpp" data-line="55">createPusher</a>。推流器要直接读某个协议的环形缓冲，所以先检查源的类型和目标 URL 是否匹配：
+<div class="code-title"><a class="src" data-path="src/Pusher/PusherBase.cpp" data-line="26">PusherBase.cpp:26</a> 源和 URL 必须是同一种协议（节选）</div>
+<pre><code>static bool checkMediaSourceAndUrlMatch(const MediaSource::Ptr &amp;src, const std::string &amp;url) {
+    std::string prefix = findSubString(url.data(), NULL, "://");
+
+    if (strcasecmp("rtsps", prefix.data()) == 0 || strcasecmp("rtsp", prefix.data()) == 0 ||
+        strcasecmp("webrtcs", prefix.data()) == 0 || strcasecmp("webrtc", prefix.data()) == 0 ) {
+        auto rtsp_src = std::dynamic_pointer_cast&lt;RtspMediaSource&gt;(src);
+        if (!rtsp_src) {
+            return false;
+        }
+    }
+
+    if (strcasecmp("rtmp", prefix.data()) == 0 || strcasecmp("rtmps", prefix.data()) == 0) {
+        auto rtmp_src = std::dynamic_pointer_cast&lt;RtmpMediaSource&gt;(src);
+        if (!rtmp_src) {
+            return false;
+        }
+    }
+    <span class="c">// ... srt 要求 TSMediaSource</span>
+    return true;
+}</code></pre>
+  不匹配时 <code>createPusher</code> 抛 <code>invalid_argument</code>，这个坑见<a href="#推流时源和-url-要配对">后文</a>。匹配后按前缀 new 出 <code>RtspPusherImp</code> / <code>RtmpPusherImp</code> / <code>SrtPusherImp</code> / <code>WebRtcProxyPusherImp</code>，同样带 <code>release_func</code>；<code>PusherBase</code> 的默认参数只有 <code>protocol_timeout_ms=10000</code> 和 <code>beat_interval_ms=5000</code>（<a class="src" data-path="src/Pusher/PusherBase.cpp" data-line="107"></a>）。</li>
+
+  <li><b>握手成功后挂读取器</b>：协议握手见 <a href="04-rtmp-flv.html">04</a>。RTMP 推流器在服务器回复 publish 成功后，先发 metadata 和配置帧，再在源的环形缓冲上 attach：
+<div class="code-title"><a class="src" data-path="src/Rtmp/RtmpPusher.cpp" data-line="217">RtmpPusher.cpp:217</a> 从 RtmpMediaSource 的环上取包发送（节选）</div>
+<pre><code>    src-&gt;pause(false);
+<span class="hl">    _rtmp_reader = src-&gt;getRing()-&gt;attach(getPoller());</span>
+    weak_ptr&lt;RtmpPusher&gt; weak_self = static_pointer_cast&lt;RtmpPusher&gt;(shared_from_this());
+    _rtmp_reader-&gt;setReadCB([weak_self](const RtmpMediaSource::RingDataType &amp;pkt) {
+        auto strong_self = weak_self.lock();
+        if (!strong_self) {
+            return;
+        }
+
+        size_t i = 0;
+        auto size = pkt-&gt;size();
+        strong_self-&gt;setSendFlushFlag(false);
+        pkt-&gt;for_each([&amp;](const RtmpPacket::Ptr &amp;rtmp) {
+            if (++i == size) {
+                strong_self-&gt;setSendFlushFlag(true);
+            }
+            <span class="c">// ... MSG_DATA 包重新加 @setDataFrame，其余直接 sendRtmp</span>
+        });
+    });</code></pre>
+  这和一个 RTMP 播放连接取数据的方式完全一样：attach 时先拿到 GOP 缓存，目标服务器能从关键帧开始。其他推流器的同一位置：RTSP 在 <a class="src" data-path="src/Rtsp/RtspPusher.cpp" data-line="462">RtspPusher::sendRecord</a>（attach 在 470 行），SRT 在 <a class="src" data-path="srt/SrtPusher.cpp" data-line="92">SrtPusher::doPublish</a>，WebRTC 则是用 <code>WebRtcPlayer::create(..., src, ...)</code>（<a class="src" data-path="webrtc/WebRtcProxyPusher.cpp" data-line="78"></a>）复用服务端播放 WebRTC 的那套代码从 <code>RtspMediaSource</code> 取包。</li>
+</ol>
+
+<h2>关键实现细节</h2>
+
+<h3>回调只触发一次，而且要在 play 之前设置</h3>
+<p><code>PlayerImp</code> 里的结果和中断回调调用一次就置空：</p>
+<div class="code-title"><a class="src" data-path="src/Player/PlayerBase.h" data-line="288">PlayerBase.h:288</a> 回调用完即清</div>
+<pre><code>    void onShutdown(const toolkit::SockException &amp;ex) override {
+        if (_on_shutdown) {
+            _on_shutdown(ex);
+<span class="hl">            _on_shutdown = nullptr;</span>
+        }
+    }
+
+    void onPlayResult(const toolkit::SockException &amp;ex) override {
+        if (_on_play_result) {
+            _on_play_result(ex);
+<span class="hl">            _on_play_result = nullptr;</span>
+        }
+    }</code></pre>
+<p>这保证了一个协议播放器实例最多报告一次结果、一次中断，上层的计数逻辑不会被重复回调打乱。代价是：回调只对"当前这个 <code>_delegate</code>"有效。<code>PlayerProxy</code> 能持续重试，是因为它的回调存在 <code>MediaPlayer</code> 的 <code>_on_play_result</code> / <code>_on_shutdown</code> 里，每次 <code>MediaPlayer::play</code> 新建协议播放器时都重新拷一份过去。</p>
+<p>另一个小坑：<code>PlayerImp::setOnResume</code>（<a class="src" data-path="src/Player/PlayerBase.h" data-line="272"></a>）只转发给 <code>_delegate</code>，不保存到 <code>_on_resume</code>。所以对 <code>MediaPlayer</code> 来说，在 <code>play</code> 之前设置的 resume 回调会丢失，要在 <code>play</code> 之后再设。<code>setOnPlayResult</code> / <code>setOnShutdown</code> 没有这个问题，它们两边都存。</p>
+
+<h3>release_func：在自己的线程里析构</h3>
+<p>协议播放器的 socket、定时器都绑定在创建它的 poller 线程上。<code>MediaPlayer</code> 的 <code>_delegate</code> 可能在别的线程被替换或释放（例如 HTTP API 线程里 <code>delStreamProxy</code>），直接 delete 会和 poller 线程里正在跑的回调竞争。
+所以 <code>createPlayer</code> / <code>createPusher</code> 返回的 <code>shared_ptr</code> 都带一个自定义删除器：把"先 <code>teardown</code> 再 <code>delete</code>"投递到播放器自己的 poller 上执行；poller 已经不在（进程退出）时才直接 delete。用 <code>onceToken</code> 包一层是为了 <code>teardown</code> 抛异常也能保证 delete。</p>
+
+<h3>wait_track_ready：什么时候算"播放成功"</h3>
+<p><code>Client::kWaitTrackReady</code>（键名 <code>wait_track_ready</code>）决定播放结果回调的时机：</p>
+<ul>
+  <li><b>true</b>（<code>PlayerBase</code> 默认，<a class="src" data-path="src/Player/PlayerBase.cpp" data-line="102"></a>）：等所有 Track 就绪（例如 H264 拿到 SPS/PPS）才回调成功。适合自己写播放器、拿到成功回调就要用 Track 参数的场景。</li>
+  <li><b>false</b>（<code>PlayerProxy</code> 强制）：协议握手完成就回调成功。<code>MultiMediaSourceMuxer</code> 自己会等 Track 就绪再注册源，代理没必要再等一遍；而且成功回调越早，API 返回越快，<code>onPlaySuccess</code> 把 Track 委托接上也越早，不会漏掉开头的帧。</li>
+</ul>
+<p>例外：RTMP / HTTP-FLV 的 metadata 里没有音视频信息时，<code>FlvPlayerBase::onMetadata</code>（<a class="src" data-path="src/Rtmp/RtmpPlayerImp.h" data-line="48"></a>）会强制等 Track 就绪，因为此时连有几路 Track 都不知道；HLS、HTTP-TS、SRT 总是等 <code>addTrackCompleted</code>，它们必须先解一段 TS 才知道有哪些流。
+<code>update()</code>（<a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="105"></a>，只有 Python 插件用）重设参数时也会再次把它置为 false。如果 API 参数里显式传了 <code>wait_track_ready=1</code>，因为参数是在构造之后拷进去的，会覆盖这个 false。</p>
+
+<h3>直接代理：包原样转发</h3>
+<p>开了直接代理后，RTSP 拉流有两份输出路径并存：</p>
+<ul>
+  <li><code>RtspMediaSource</code>（直接代理源）：RTP 包原样写入，RTSP 播放器拿到的是源站的原始 RTP，SDP 也是源站的。</li>
+  <li><code>MultiMediaSourceMuxer</code>（关掉了 RTSP 输出）：负责 RTMP、HLS、TS、fMP4 和录制。</li>
+</ul>
+<p>好处是 RTSP 转发省掉了解包再打包，并且<b>支持 zl 不认识的编码</b>：只要 SDP 能描述，RTP 就能原样转。代价写在 config.ini <code>[rtsp] directProxy</code> 的注释里：直接代理不会按关键帧整理 GOP 缓存，首屏可能花屏；源站 RTP 包超过 MTU 时 UDP 播放会出问题；如果最终要用 WebRTC 播放，直接代理的 RTP 可能缺 SPS/PPS、用了 WebRTC 不支持的打包方式，建议关掉。
+<code>_media_src-&gt;setListener(_muxer)</code> 让直接代理源的事件（例如开始录制）也交给 Muxer 处理，最终仍问到 <code>PlayerProxy</code>。观看人数 <code>totalReaderCount</code> 是两边之和（<a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="356"></a>）。</p>
+<p>RTMP 拉流同理（<code>RtmpPlayerImp</code> 把 RtmpPacket 同时写进 <code>RtmpMediaSource</code>，<a class="src" data-path="src/Rtmp/RtmpPlayerImp.h" data-line="56"></a>）。HTTP-FLV 拉流虽然也是 RtmpPacket，但 <code>setDirectProxy</code> 只认 <code>RtmpPlayer</code>，所以不走直接代理。</p>
+
+<h3>重连时 Muxer 留不留</h3>
+<p><code>[general] resetWhenRePlay</code> 默认 1。两种取值的差别：</p>
+<table>
+<tr><th></th><th>resetWhenRePlay=1（默认）</th><th>resetWhenRePlay=0</th></tr>
+<tr><td>断流时</td><td><code>_muxer.reset()</code>，所有输出 <code>MediaSource</code> 注销，正在看的人全部断开</td><td>只解除旧 Track 到 Muxer 的委托，输出源和观看连接保留</td></tr>
+<tr><td>重连成功后</td><td>新建 Muxer，重新注册；HLS / MP4 录制开新文件</td><td>复用旧 Muxer；用 <a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="444">isTrackCompatible</a> 比较新旧 Track，编码、索引、分辨率（音频为采样率/声道/位宽）都一致就只换委托，否则 <code>resetTracks</code> 重建封装状态</td></tr>
+<tr><td>适合</td><td>源站重启后参数可能变化的场景</td><td>希望观众"卡一下就恢复"的场景，录制会接着写在上一个文件后面</td></tr>
+</table>
+<p>不管哪种取值，重试次数用完时都会 reset。直接代理源每次断流都会注销，所以 <code>resetWhenRePlay=0</code> 时 RTSP 播放者仍会断开（它们挂在直接代理源上），想让 RTSP 观众也不断，要同时关掉 <code>[rtsp] directProxy</code>。这一点是从代码推出来的，<b>未实测</b>。</p>
+
+<h3>无人观看时关闭</h3>
+<p>拉流代理会一直拉，即使没人看。要省带宽，有两种办法，入口都在 <a class="src" data-path="src/Common/MediaSource.cpp" data-line="659">MediaSourceEvent::onReaderChanged</a>：最后一个观众离开后，等 <code>streamNoneReaderDelayMS</code>（默认 20 秒）仍然没人，就广播 <code>kBroadcastStreamNoneReader</code>：</p>
+<div class="code-title"><a class="src" data-path="src/Common/MediaSource.cpp" data-line="701">MediaSource.cpp:701</a> 无人观看定时器到期（节选）</div>
+<pre><code>        if (!is_mp4_vod) {
+            <span class="c">// 直播时触发无人观看事件，让开发者自行选择是否关闭</span>
+            NOTICE_EMIT(BroadcastStreamNoneReaderArgs, Broadcast::kBroadcastStreamNoneReader, *strong_sender);
+            auto muxer = strong_sender-&gt;getMuxer();
+<span class="hl">            if (muxer &amp;&amp; muxer-&gt;getOption().auto_close) {</span>
+                <span class="c">// 此流被标记为无人观看自动关闭流</span>
+                WarnL &lt;&lt; "Auto close stream when none reader: " &lt;&lt; strong_sender-&gt;getUrl();
+                strong_sender-&gt;getOwnerPoller()-&gt;async([strong_sender]() { strong_sender-&gt;close(false); });
+            }
+        }</code></pre>
+<ul>
+  <li><b>auto_close</b>：<code>addStreamProxy</code> 时传 <code>auto_close=1</code>（或改 <code>[protocol] auto_close</code> 全局默认），到时间直接关。本地实测：添加后约 20 秒，日志 <code>Auto close stream when none reader</code> → <code>close media</code>，<code>listStreamProxy</code> 里这条代理消失。</li>
+  <li><b>hook</b>：配置 <code>on_stream_none_reader</code>，业务服务器回 <code>{"code":0,"close":true}</code> 时关（<a class="src" data-path="server/WebHook.cpp" data-line="704"></a>）。开了 <code>auto_close</code> 时 hook 仍会发，但返回值被忽略。</li>
+  <li><b>集群边沿站</b>：配置了 <code>[cluster] origin_url</code> 时，回源产生的拉流代理无人观看会被立即关闭，不走 hook（<a class="src" data-path="server/WebHook.cpp" data-line="685"></a>）。</li>
+</ul>
+<p>关闭最终到达 <code>PlayerProxy::close</code>，它先清空回调再 teardown，所以这种关闭<b>不会触发重试</b>，代理记录也会删除。需要时再 <code>addStreamProxy</code>，或者配合 <code>on_stream_not_found</code> hook 实现"有人来看才拉"（见 <a href="12-mediaserver.html">12</a>）。</p>
+
+<h3>首次失败与 force</h3>
+<p>结合主流程二第 1 步：非 <code>force</code> 时，第一次握手失败就会删除记录，API 返回错误，不会重试。本地实测：</p>
+<table>
+<tr><th>请求</th><th>结果</th></tr>
+<tr><td>拉不存在的 RTSP 地址，<code>timeout_sec=3</code></td><td>约 3 秒后返回 <code>{"code":-1,"msg":"play rtsp timeout"}</code>，<code>listStreamProxy</code> 为空</td></tr>
+<tr><td>同上，加 <code>force=1</code></td><td>同样等第一次结果后返回 <code>code:0</code> 和 key；之后 <code>status_str</code> 为 <code>play failed: play rtsp timeout</code>，日志每隔 2、3、6… 秒 <code>重试播放[n]</code></td></tr>
+<tr><td><code>url=http://.../live/test.mp4</code></td><td>立即返回 <code>not supported play schema:...</code></td></tr>
+</table>
+<p>摄像头可能还没上电、源站可能晚于 zl 启动时，用 <code>force=1</code>。<code>force</code> 并不会让 API 立刻返回，它仍然等第一次握手结果，只是把失败改报成成功。</p>
+
+<h3>status 字段别全信</h3>
+<p><code>listStreamProxy</code> / <code>getProxyInfo</code> 里的 <code>status</code> 来自 <a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="500">getStatus</a>，即 <code>_live_status</code>：构造时为 1，第一次播放成功置 0，之后<b>代码里没有任何地方把它改回 1</b>。所以拉流成功过一次的代理，断流重试期间 <code>status</code> 仍是 0，<code>liveSecs</code> 也会继续涨。
+判断当前状态要看 <code>status_str</code>：<code>connecting</code>、<code>playing</code>、<code>play failed: ...</code>、<code>play shutdown: ...</code>，它在每个回调里都会更新。<code>PusherProxy</code> 类似：推流失败时会置 1，但中断回调（<a class="src" data-path="src/Pusher/PusherProxy.cpp" data-line="75"></a>）里不置 1，而且它没有 <code>status_str</code>。</p>
+
+<h3>推流时源和 URL 要配对</h3>
+<p>只有 rtsp/webrtc ↔ <code>RtspMediaSource</code>、rtmp ↔ <code>RtmpMediaSource</code>、srt ↔ <code>TSMediaSource</code> 这三种组合合法。
+不匹配时 <code>createPusher</code> 抛出的 <code>invalid_argument</code> 没有被 <code>addStreamPusherProxy</code> 捕获，一路抛到 poller 的异步任务里，只打一行日志 <code>Exception occurred when do async task: media source (schema) and push url not match</code>，<b>HTTP 请求得不到任何回复</b>。本地实测 <code>schema=rtsp</code> + <code>dst_url=rtmp://...</code>，curl 等到 8 秒超时也没有响应。碰到 addStreamPusherProxy "卡住"先查这个。</p>
+
+<h3>Track 数量上限</h3>
+<p><code>PlayerProxy::play</code> 把 <code>_option.max_track</code> 设成 2 或 16（见主流程一第 3 步），它会传给 <code>MultiMediaSourceMuxer</code>，限制最多接几路 Track。RTSP / RTMP 最多一路视频一路音频，所以设 2；HLS / TS 可能有多路音频或多节目，放宽到 16。判断只是 URL 里包含 <code>.m3u8</code> 或 <code>.ts</code> 子串，带这些字样的其他 URL 也会被放宽。</p>
+
+<h2>常见问题排查</h2>
+<table>
+<tr><th>现象</th><th>先查什么</th></tr>
+<tr><td><code>addStreamProxy</code> 返回 <code>This stream already exists</code></td><td>同一个 <code>vhost/app/stream</code> 已有代理（可能是之前 <code>force=1</code> 加的、正在重试）。先 <code>listStreamProxy</code>，需要换地址就 <code>delStreamProxy</code> 再加</td></tr>
+<tr><td>地址暂时拉不到，代理直接没了</td><td>没加 <code>force=1</code>，首次失败就删除记录</td></tr>
+<tr><td><code>not supported play schema</code></td><td>http(s) 地址后缀不是 .m3u8 / .ts / .flv，传 <code>schema</code> 指定；或者 SRT / WebRTC 没编进来</td></tr>
+<tr><td>代理状态 <code>status</code> 一直是 0，但播不出来</td><td>看 <code>status_str</code> 和日志里的 <code>重试播放</code>；<code>status</code> 成功一次后不再变</td></tr>
+<tr><td>源站一抖，所有观众都断开</td><td><code>resetWhenRePlay=1</code>（默认）会重建 Muxer；直接代理源也会注销</td></tr>
+<tr><td>拉 RTSP 后用 WebRTC 播放不出画面</td><td>关掉 <code>[rtsp] directProxy</code> 试试，原因见"直接代理"一节</td></tr>
+<tr><td>拉流代理过一会儿自己没了</td><td><code>auto_close</code> 或 <code>on_stream_none_reader</code> 返回了 close；<code>retry_count</code> 有限且用完了</td></tr>
+<tr><td><code>addStreamPusherProxy</code> 一直不返回</td><td><code>schema</code> 和 <code>dst_url</code> 协议不配对，看日志 <code>push url not match</code></td></tr>
+<tr><td><code>addStreamPusherProxy</code> 返回 <code>can not find the source stream</code></td><td>源还没注册，或 <code>schema</code> 对应的协议没开（例如 <code>enable_rtmp=0</code> 时找不到 rtmp 源）</td></tr>
+</table>
+
+<h2>和其他模块的关系</h2>
+<table>
+<tr><th>模块</th><th>关系</th></tr>
+<tr><td><a href="01-mediasource.html">01 MediaSource</a></td><td><code>PlayerProxy</code> 是 <code>MediaSourceEvent</code>，通过 <code>MultiMediaSourceMuxer</code> 生产各协议源；推流器是源的 <code>RingBuffer</code> 读者；无人观看逻辑在 <code>MediaSourceEvent::onReaderChanged</code></td></tr>
+<tr><td><a href="02-frame-track-codec.html">02 Frame / Track</a></td><td>播放器解出的 Track 用 <code>addDelegate</code> 把帧直接送进 Muxer；重连时比较 Track 兼容性</td></tr>
+<tr><td><a href="03-rtsp.html">03 RTSP</a></td><td><code>RtspPlayer</code> / <code>RtspPusher</code> 的握手、RTP over TCP/UDP、鉴权、心跳</td></tr>
+<tr><td><a href="04-rtmp-flv.html">04 RTMP / FLV</a></td><td><code>RtmpPlayer</code>、<code>FlvPlayer</code>、<code>RtmpPusher</code> 的协议部分</td></tr>
+<tr><td><a href="05-http.html">05 HTTP</a></td><td><code>HlsPlayer</code>、<code>TsPlayer</code> 基于 <code>HttpClient</code>；HTTP API 的分发</td></tr>
+<tr><td><a href="06-record.html">06 录制</a></td><td>代理流的录制由 Muxer 负责；<code>resetWhenRePlay</code> 决定重连后续写还是开新文件</td></tr>
+<tr><td><a href="07-rtp-gb28181.html">07 RTP</a></td><td>HLS / HTTP-TS / SRT 拉流复用 <code>DecoderImp</code> + <code>TSDecoder</code></td></tr>
+<tr><td><a href="09-webrtc.html">09 WebRTC</a></td><td><code>WebRtcProxyPlayer</code> / <code>WebRtcProxyPusher</code> 的信令和传输</td></tr>
+<tr><td><a href="10-srt.html">10 SRT</a></td><td><code>SrtPlayer</code> / <code>SrtPusher</code> 的握手和 <code>latency</code>、<code>passPhrase</code></td></tr>
+<tr><td><a href="11-c-api.html">11 C API</a></td><td><code>mk_proxy_player</code>、<code>mk_player</code>、<code>mk_pusher</code> 是这几个类的 C 封装</td></tr>
+<tr><td><a href="12-mediaserver.html">12 MediaServer</a></td><td>HTTP API 注册、<code>s_player_proxy</code> / <code>s_pusher_proxy</code> 表、WebHook（<code>on_stream_none_reader</code>、集群回源）</td></tr>
+</table>
+
+<h2>HTTP API 一览</h2>
+<table>
+<tr><th>接口</th><th>必填参数</th><th>常用可选参数</th><th>返回 / 说明</th></tr>
+<tr><td><code>addStreamProxy</code></td><td><code>vhost</code> <code>app</code> <code>stream</code> <code>url</code></td><td><code>retry_count</code>（默认 -1）、<code>force</code>、<code>timeout_sec</code>、<code>enable_*</code> / <code>auto_close</code> 等协议开关、任意 <code>Client::k*</code> 参数</td><td><code>data.key</code> = <code>vhost/app/stream</code></td></tr>
+<tr><td><code>delStreamProxy</code></td><td><code>key</code></td><td></td><td><code>data.flag</code></td></tr>
+<tr><td><code>listStreamProxy</code></td><td></td><td><code>key</code>（过滤）</td><td>每项含 <code>url</code>、<code>status</code>、<code>status_str</code>、<code>liveSecs</code>、<code>rePullCount</code>、<code>totalReaderCount</code>、<code>bytesSpeed</code>、<code>totalBytes</code>、<code>src</code>、<code>tracks</code>（<a class="src" data-path="server/WebApi.cpp" data-line="478"></a>）</td></tr>
+<tr><td><code>getProxyInfo</code></td><td><code>key</code></td><td></td><td>单条，字段同上（<a class="src" data-path="server/WebApi.cpp" data-line="1984"></a>）</td></tr>
+<tr><td><code>addStreamPusherProxy</code></td><td><code>schema</code> <code>vhost</code> <code>app</code> <code>stream</code> <code>dst_url</code></td><td><code>retry_count</code>（默认 -1）、<code>rtp_type</code>、<code>timeout_sec</code></td><td><code>data.key</code> = <code>schema/vhost/app/stream/md5(dst_url)</code></td></tr>
+<tr><td><code>delStreamPusherProxy</code></td><td><code>key</code></td><td></td><td><code>data.flag</code></td></tr>
+<tr><td><code>listStreamPusherProxy</code></td><td></td><td><code>key</code></td><td>每项含 <code>url</code>、<code>status</code>、<code>liveSecs</code>、<code>rePublishCount</code>、<code>bytesSpeed</code>、<code>totalBytes</code>、<code>src</code>（<a class="src" data-path="server/WebApi.cpp" data-line="421"></a>）</td></tr>
+<tr><td><code>getProxyPusherInfo</code></td><td><code>key</code></td><td></td><td>单条（<a class="src" data-path="server/WebApi.cpp" data-line="1972"></a>）</td></tr>
+</table>
+<p>拉流失败还会广播 <code>kBroadcastPlayerProxyFailed</code>（<a class="src" data-path="src/Common/config.h" data-line="169"></a>），但 WebHook 里只有 Python 插件监听它（<a class="src" data-path="server/WebHook.cpp" data-line="856"></a>），没有对应的 HTTP hook。</p>
+
+<h2>相关配置项</h2>
+<p>config.ini 里的全局配置：</p>
+<table>
+<tr><th>配置项</th><th>默认值</th><th>作用</th><th>读取位置</th></tr>
+<tr><td><code>[general] streamNoneReaderDelayMS</code></td><td>20000</td><td>最后一个观众离开多久后算"无人观看"</td><td><a class="src" data-path="src/Common/MediaSource.cpp" data-line="673"></a></td></tr>
+<tr><td><code>[general] resetWhenRePlay</code></td><td>1</td><td>拉流代理断流重连时是否重建 Muxer（观众断开、录制开新文件）</td><td><a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="244"></a>、<a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="389"></a></td></tr>
+<tr><td><code>[protocol] auto_close</code></td><td>0</td><td>无人观看时直接关流，不看 hook 返回值；可被 API 参数 <code>auto_close</code> 覆盖</td><td><a class="src" data-path="src/Common/MediaSource.cpp" data-line="706"></a></td></tr>
+<tr><td><code>[rtsp] directProxy</code></td><td>1</td><td>RTSP / WebRTC 拉流时 RTP 原样转成 RTSP 源</td><td><a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="292"></a></td></tr>
+<tr><td><code>[rtmp] directProxy</code></td><td>1</td><td>RTMP 拉流时 RTMP 包原样转成 RTMP 源</td><td><a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="299"></a></td></tr>
+<tr><td><code>[hook] on_stream_none_reader</code></td><td>空</td><td>无人观看 hook；返回 <code>close:true</code> 时关流</td><td><a class="src" data-path="server/WebHook.cpp" data-line="704"></a></td></tr>
+<tr><td><code>[cluster] origin_url</code></td><td>空</td><td>边沿站回源地址模板，非空时开启集群模式</td><td><a class="src" data-path="server/WebHook.cpp" data-line="567"></a></td></tr>
+<tr><td><code>[cluster] timeout_sec</code></td><td>15</td><td>回源总超时，按源站个数平分后作为每次的 <code>timeout_sec</code></td><td><a class="src" data-path="server/WebHook.cpp" data-line="313"></a></td></tr>
+<tr><td><code>[cluster] retry_count</code></td><td>3</td><td>回源拉流代理的 <code>retry_count</code>，-1 为无限</td><td><a class="src" data-path="server/WebHook.cpp" data-line="314"></a></td></tr>
+</table>
+
+<p>每路代理自己的参数（<code>Client::k*</code>，键名定义在 <a class="src" data-path="src/Common/config.cpp" data-line="412"></a>）。它们不在 config.ini 里，通过 API 参数传入；默认值来自 <code>PlayerBase</code> / <code>PusherBase</code> 构造函数，没写默认值的表示代码里按空串 / 0 处理：</p>
+<table>
+<tr><th>键名</th><th>默认值</th><th>作用</th><th>读取位置</th></tr>
+<tr><td><code>protocol_timeout_ms</code></td><td>10000</td><td>握手超时；API 的 <code>timeout_sec</code> 会覆盖它</td><td>RTSP <a class="src" data-path="src/Rtsp/RtspPlayer.cpp" data-line="101"></a>、RTMP <a class="src" data-path="src/Rtmp/RtmpPlayer.cpp" data-line="81"></a></td></tr>
+<tr><td><code>media_timeout_ms</code></td><td>5000</td><td>播放成功后多久收不到媒体数据算断流（RTSP 日志 <code>receive rtp timeout</code>）</td><td><a class="src" data-path="src/Rtsp/RtspPlayer.cpp" data-line="882"></a>、<a class="src" data-path="src/Rtmp/RtmpPlayer.cpp" data-line="131"></a>、<a class="src" data-path="src/Http/TsPlayer.cpp" data-line="26"></a></td></tr>
+<tr><td><code>beat_interval_ms</code></td><td>5000</td><td>RTSP / RTMP 心跳间隔</td><td><a class="src" data-path="src/Rtsp/RtspPlayer.cpp" data-line="96"></a></td></tr>
+<tr><td><code>wait_track_ready</code></td><td>true（代理里被改成 false）</td><td>是否等 Track 就绪才回调播放成功</td><td><a class="src" data-path="src/Rtsp/RtspPlayer.cpp" data-line="980"></a></td></tr>
+<tr><td><code>rtp_type</code></td><td>0</td><td>RTSP 的 RTP 传输方式：0 TCP、1 UDP、2 组播（<a class="src" data-path="src/Rtsp/Rtsp.h" data-line="29"></a>）</td><td><a class="src" data-path="src/Rtsp/RtspPlayer.cpp" data-line="94"></a>、推流 <a class="src" data-path="src/Rtsp/RtspPusher.cpp" data-line="79"></a></td></tr>
+<tr><td><code>rtsp_beat_type</code></td><td>0</td><td>RTSP 心跳：0 信令和 RTCP 都发、1 只发 RTCP、2 只发信令</td><td><a class="src" data-path="src/Rtsp/RtspPlayer.cpp" data-line="95"></a></td></tr>
+<tr><td><code>rtsp_user</code> / <code>rtsp_pwd</code> / <code>rtsp_pwd_md5</code></td><td></td><td>RTSP 鉴权；URL 里带了 <code>user:pwd@</code> 时会被 URL 覆盖</td><td><a class="src" data-path="src/Rtsp/RtspPlayer.cpp" data-line="86"></a></td></tr>
+<tr><td><code>play_track</code></td><td>0</td><td>RTSP 只 SETUP 某一路：0 全部、1 视频、2 音频</td><td><a class="src" data-path="src/Rtsp/RtspPlayer.cpp" data-line="241"></a></td></tr>
+<tr><td><code>rtsp_speed</code></td><td>0</td><td>RTSP 倍速播放（PLAY 里的 Scale）</td><td><a class="src" data-path="src/Rtsp/RtspPlayer.cpp" data-line="97"></a></td></tr>
+<tr><td><code>net_adapter</code></td><td></td><td>指定本地网卡 IP</td><td><a class="src" data-path="src/Rtsp/RtspPlayer.cpp" data-line="109"></a></td></tr>
+<tr><td><code>custom_header</code></td><td></td><td>额外的 RTSP / HTTP 请求头</td><td><a class="src" data-path="src/Rtsp/RtspPlayer.cpp" data-line="113"></a></td></tr>
+<tr><td><code>proxy_url</code></td><td></td><td>HTTP 代理，只对 HLS / HTTP-TS / HTTP-FLV 拉流有效</td><td><a class="src" data-path="src/Http/HlsPlayer.cpp" data-line="27"></a>、<a class="src" data-path="src/Http/TsPlayer.cpp" data-line="24"></a></td></tr>
+<tr><td><code>schema</code></td><td></td><td>http(s) 地址后缀不标准时指定 <code>hls</code> / <code>ts</code> / <code>flv</code></td><td><a class="src" data-path="src/Player/MediaPlayer.cpp" data-line="40"></a></td></tr>
+<tr><td><code>latency</code> / <code>passPhrase</code></td><td>0 / 空</td><td>SRT 延迟和加密口令</td><td><a class="src" data-path="srt/SrtPlayer.cpp" data-line="117"></a>、<a class="src" data-path="srt/SrtPlayer.cpp" data-line="127"></a></td></tr>
+<tr><td><code>benchmark_mode</code></td><td>0</td><td>压测模式：只收包不解析，代理里不要开</td><td><a class="src" data-path="src/Rtsp/RtspPlayer.cpp" data-line="867"></a></td></tr>
+</table>
+
+<h2>动手验证</h2>
+<p>以下命令里板子是 <code>192.168.1.63</code>，HTTP 端口 <code>8080</code>，<code>secret=你的secret</code> 换成 config.ini <code>[api] secret</code> 的值，命令在 Mac 上执行。
+<code>url</code> 参数是交给板子上的 zl 去拉的，所以 <code>127.0.0.1</code> 指板子自己。板子的 RTSP 端口这里按默认 554 写（<b>未核实</b>，以板子 config.ini 的 <code>[rtsp] port</code> 为准），RTMP 按默认 1935。
+各步的现象在 Mac 本机 <code>release/darwin/Release/MediaServer</code> 上用 127.0.0.1（端口改过）跑通过，板子上没有实测。</p>
+
+<h3>1. 拉流代理：把 gst 推上来的流再拉一份</h3>
+<p>先在板子上用你验证过的 gst + MPP 命令推 <code>rtsp://板子/live/test</code>，然后：</p>
+<pre><code>curl "http://192.168.1.63:8080/index/api/addStreamProxy?secret=你的secret&amp;vhost=__defaultVhost__&amp;app=proxy&amp;stream=cam1&amp;url=rtsp://127.0.0.1:554/live/test"
+# {"code":0,"data":{"key":"__defaultVhost__/proxy/cam1"}}
+
+curl "http://192.168.1.63:8080/index/api/listStreamProxy?secret=你的secret"
+# status 0，status_str "playing"，tracks 里能看到 H264 的宽高和 fps
+
+ffplay "http://192.168.1.63:8080/proxy/cam1.live.flv"</code></pre>
+<p>日志：<code>play rtsp://127.0.0.1:554/live/test success</code>，随后一串 <code>媒体注册:...proxy/cam1</code>。<code>getMediaList?app=proxy</code> 里 <code>originTypeStr</code> 为 <code>pull</code>，<code>originUrl</code> 是拉流地址。</p>
+
+<h3>2. 观察断流重连</h3>
+<p>停掉 gst 推流，<code>live/test</code> 注销后代理收不到 RTP：</p>
+<pre><code># 约 media_timeout_ms(5 秒) 后：receive rtp timeout
+# 再过 2 秒：重试播放[0]:rtsp://127.0.0.1:554/live/test
+# 源不在时每次失败间隔 3、6、9… 秒
+curl "http://192.168.1.63:8080/index/api/getProxyInfo?secret=你的secret&amp;key=__defaultVhost__/proxy/cam1"
+# status_str 变成 "play shutdown: ..." 或 "play failed: ..."，status 仍是 0（见上文的坑）</code></pre>
+<p>重新开始 gst 推流，下一次重试成功后 <code>rePullCount</code> 为 1。默认 <code>resetWhenRePlay=1</code>，ffplay 在断流时会断开，需要重新打开。</p>
+
+<h3>3. 无人观看自动关闭</h3>
+<pre><code>curl "http://192.168.1.63:8080/index/api/addStreamProxy?secret=你的secret&amp;vhost=__defaultVhost__&amp;app=proxy&amp;stream=ac&amp;url=rtsp://127.0.0.1:554/live/test&amp;auto_close=1"
+# 不要打开播放器，等 20 秒以上：
+#   Auto close stream when none reader: ...proxy/ac
+#   close media: ...
+curl "http://192.168.1.63:8080/index/api/listStreamProxy?secret=你的secret"   # proxy/ac 已不在</code></pre>
+
+<h3>4. 推流代理</h3>
+<pre><code>curl "http://192.168.1.63:8080/index/api/addStreamPusherProxy?secret=你的secret&amp;schema=rtmp&amp;vhost=__defaultVhost__&amp;app=live&amp;stream=test&amp;dst_url=rtmp://127.0.0.1:1935/live/copy"
+# {"code":0,"data":{"key":"rtmp/__defaultVhost__/live/test/&lt;32 位 md5&gt;"}}
+
+ffplay "http://192.168.1.63:8080/live/copy.live.flv"
+curl "http://192.168.1.63:8080/index/api/listStreamPusherProxy?secret=你的secret"</code></pre>
+<p>日志：<code>Publish rtmp://127.0.0.1:1935/live/copy success</code>（PusherProxy）和 <code>Publish success, please play with player:...</code>（WebApi）。<code>live/copy</code> 在 <code>getMediaList</code> 里的 <code>originTypeStr</code> 是 <code>rtmp_push</code>，因为对它来说这就是一路普通的 RTMP 推流。故意把 <code>schema</code> 改成 <code>rtsp</code> 再试一次，可以复现"请求无响应"的坑（加 <code>-m 10</code> 让 curl 自己超时）。</p>
+
+<h3>日志关键字速查</h3>
+<table>
+<tr><th>关键字</th><th>含义</th></tr>
+<tr><td><code>play ... success</code></td><td>拉流代理播放成功（<code>PlayerProxy.cpp</code>）</td></tr>
+<tr><td><code>重试播放[n]:url</code></td><td>拉流代理第 n 次重试</td></tr>
+<tr><td><code>receive rtp timeout</code></td><td>RTSP 拉流在 <code>media_timeout_ms</code> 内没收到 RTP</td></tr>
+<tr><td><code>play rtsp timeout</code></td><td>RTSP 握手超时（<code>protocol_timeout_ms</code>）</td></tr>
+<tr><td><code>not supported play schema</code></td><td>URL 前缀 / 后缀没有对应的播放器</td></tr>
+<tr><td><code>Auto close stream when none reader</code>、<code>close media</code></td><td>无人观看被关</td></tr>
+<tr><td><code>Publish ... success</code>、<code>推流重试[n]</code></td><td>推流代理成功 / 重试</td></tr>
+<tr><td><code>media source (schema) and  push url not match</code></td><td>推流的源和目标协议不配对，API 不会回复</td></tr>
+</table>
+
+<h2>读源码建议顺序</h2>
+<ol>
+  <li><code>src/Player/PlayerBase.h</code>：先看 <code>PlayerBase</code> 接口，再看 <code>PlayerImp</code> 模板，理解"转发"和"回调只用一次"。</li>
+  <li><code>src/Player/PlayerBase.cpp</code> 的 <code>createPlayer</code>，对照图 2；顺手看 <code>PlayerBase()</code> 构造函数里的默认参数。</li>
+  <li><code>src/Player/MediaPlayer.cpp</code>，只有几十行。</li>
+  <li><code>src/Player/PlayerProxy.cpp</code>：按 <code>play</code> → 两个回调 → <code>rePlay</code> → <code>setDirectProxy</code> → <code>onPlaySuccess</code> → <code>close</code> 的顺序读，对照图 3。</li>
+  <li><code>server/WebApi.cpp</code> 的 <code>addStreamProxy()</code> 和 <code>/index/api/addStreamProxy</code>，看 API 参数怎么变成播放器参数。</li>
+  <li>挑一个协议的接入点：<code>RtspPlayer.cpp</code> 末尾的 <code>RtspPlayerImp</code> 几个函数，或 <code>RtmpPlayerImp.h</code> 的 <code>FlvPlayerBase</code>。</li>
+  <li><code>src/Pusher/</code> 三个文件，结构和 Player 对称；再看 <code>RtmpPusher.cpp</code> 里 attach 读取器的那一段，对照图 4。</li>
+  <li>最后看 <code>MediaSource.cpp</code> 的 <code>onReaderChanged</code> 和 <code>WebHook.cpp</code> 的无人观看 / 集群回源，理解代理是怎么被关掉和被创建的。</li>
+</ol>
+
+</main>
+</body>
+</html>

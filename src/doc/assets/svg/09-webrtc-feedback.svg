@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 372" width="960" height="372" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .note { fill: #ffffff; stroke: #d0d7de; stroke-width: 1; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .life { stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 4 4; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .dash { stroke-dasharray: 5 3; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="372" fill="#ffffff"/>
+  <rect class="lane" x="10" y="10" width="940" height="206" rx="8"/>
+  <text class="h" x="20" y="30">zl 收流（浏览器推流）：zl 发反馈，浏览器负责重传和调码率</text>
+  <rect class="box" x="20" y="40" width="200" height="64" rx="6"/>
+  <text class="tm" x="30" y="60">RtpChannel::inputRtp</text>
+  <text class="sm" x="30" y="76">NackContext::received</text>
+  <text class="s" x="30" y="92">发现 seq 缺口</text>
+  <rect class="box" x="240" y="40" width="220" height="64" rx="6"/>
+  <text class="tm" x="250" y="60">NackContext::makeNack</text>
+  <text class="s" x="250" y="76">跨度攒够 nackRtpSize 个包才发</text>
+  <text class="s" x="250" y="92">（视频 8，音频 4）</text>
+  <rect class="key" x="480" y="40" width="200" height="64" rx="6"/>
+  <text class="tm" x="490" y="60">onSendNack</text>
+  <text class="s" x="490" y="76">RTCP RTPFB NACK</text>
+  <text class="s" x="490" y="92">发给浏览器</text>
+  <rect class="box" x="700" y="40" width="240" height="64" rx="6"/>
+  <text class="tm" x="710" y="60">reSendNack 定时器</text>
+  <text class="s" x="710" y="76">每 nackIntervalRatio×RTT 重发</text>
+  <text class="s" x="710" y="92">超 nackMaxMS 或 nackMaxCount 次放弃</text>
+  <path class="ln" d="M220,72 L238,72"/>
+  <path class="ln" d="M460,72 L478,72"/>
+  <path class="ln" d="M680,72 L698,72"/>
+  <path class="ln dash" d="M820,104 L820,120 L580,120 L580,106"/>
+  <text class="s" x="600" y="134">到期的缺口再发一次 NACK</text>
+  <rect class="box" x="20" y="148" width="200" height="56" rx="6"/>
+  <text class="tm" x="30" y="172">WebRtcTransportImp::onRtp</text>
+  <text class="sm" x="30" y="188">TwccContext::onRtp</text>
+  <rect class="box" x="240" y="148" width="220" height="56" rx="6"/>
+  <text class="tm" x="250" y="172">needSendTwcc</text>
+  <text class="s" x="250" y="188">攒满 20 个包或跨度 ≥256ms</text>
+  <rect class="key" x="480" y="148" width="200" height="56" rx="6"/>
+  <text class="tm" x="490" y="172">onSendTwcc</text>
+  <text class="s" x="490" y="188">RTCP transport-cc 反馈</text>
+  <rect class="box" x="700" y="148" width="240" height="56" rx="6"/>
+  <text class="s" x="710" y="172">浏览器据此估带宽、调推流码率</text>
+  <text class="s" x="710" y="188">rembBitRate&gt;0 时改发 REMB</text>
+  <path class="ln" d="M220,176 L238,176"/>
+  <path class="ln" d="M460,176 L478,176"/>
+  <path class="ln" d="M680,176 L698,176"/>
+  <rect class="lane" x="10" y="230" width="940" height="132" rx="8"/>
+  <text class="h" x="20" y="250">zl 发流（浏览器播放）：zl 只响应 NACK</text>
+  <rect class="box" x="20" y="262" width="200" height="56" rx="6"/>
+  <text class="tm" x="30" y="286">浏览器发 RTCP NACK</text>
+  <text class="s" x="30" y="302">带丢失的 seq</text>
+  <rect class="box" x="240" y="262" width="220" height="56" rx="6"/>
+  <text class="tm" x="250" y="286">WebRtcTransportImp::onRtcp</text>
+  <text class="s" x="250" y="302">RTPFB NACK 分支</text>
+  <rect class="box" x="480" y="262" width="200" height="56" rx="6"/>
+  <text class="tm" x="490" y="286">nack_list.forEach</text>
+  <text class="s" x="490" y="302">从发送缓存里找原包</text>
+  <rect class="key" x="700" y="262" width="240" height="64" rx="6"/>
+  <text class="tm" x="710" y="282">onSendRtp(rtx=true)</text>
+  <text class="s" x="710" y="298">有 RTX 时改 pt/ssrc，前插 OSN</text>
+  <text class="s" x="710" y="314">没有 RTX 时原包重发</text>
+  <path class="ln" d="M220,290 L238,290"/>
+  <path class="ln" d="M460,290 L478,290"/>
+  <path class="ln" d="M680,290 L698,290"/>
+  <text class="s" x="20" y="348">onRtcp 不处理浏览器发来的 TWCC / REMB，也跳过 PSFB（PLI / FIR）：发送方向没有拥塞控制，也不会因 PLI 去要关键帧。</text>
+</svg>

@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 520" width="960" height="520" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .t    { font-size: 13px; fill: #1f2328; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .life { stroke: #c4ccd4; stroke-width: 1; stroke-dasharray: 4 4; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="520" fill="#ffffff"/>
+  <rect class="lane" x="10" y="10" width="940" height="172" rx="8"/>
+  <text class="h" x="20" y="28">HttpClient：一次请求的生命周期</text>
+  <rect class="box" x="20" y="40" width="170" height="62" rx="6"/>
+  <text class="tm" x="30" y="59.0">sendRequest</text>
+  <text class="s" x="30" y="75.0">复用持久连接或重连</text>
+  <text class="s" x="30" y="91.0">有代理先发 CONNECT</text>
+  <rect class="key" x="206" y="40" width="180" height="62" rx="6"/>
+  <text class="tm" x="216" y="59.0">onRecvHeader</text>
+  <text class="s" x="216" y="75.0">30x：onRedirectUrl 后重发</text>
+  <text class="s" x="216" y="91.0">保存 cookie</text>
+  <rect class="box" x="402" y="40" width="175" height="62" rx="6"/>
+  <text class="tm" x="412" y="59.0">chunked？</text>
+  <text class="s" x="412" y="75.0">HttpChunkedSplitter 拆块</text>
+  <text class="s" x="412" y="91.0">否则按 Content-Length</text>
+  <rect class="box" x="593" y="40" width="160" height="62" rx="6"/>
+  <text class="tm" x="603" y="67.0">onResponseBody</text>
+  <text class="s" x="603" y="83.0">分片回调，不在内存里攒</text>
+  <rect class="key" x="769" y="40" width="171" height="62" rx="6"/>
+  <text class="tm" x="779" y="67.0">onResponseCompleted_l</text>
+  <text class="s" x="779" y="83.0">无长度时对端断开即结束</text>
+  <path class="ln" d="M190,71 L204,71"/>
+  <path class="ln" d="M386,71 L400,71"/>
+  <path class="ln" d="M577,71 L591,71"/>
+  <path class="ln" d="M753,71 L767,71"/>
+  <path class="ln" d="M296,102 L296,118 L105,118 L105,104"/>
+  <text class="s" x="200" y="132" text-anchor="middle">30x 重定向：对新 URL 再 sendRequest</text>
+  <text class="s" x="20" y="158">onManager 检查三种超时：头超时（默认 10 秒）、body 两次数据间隔超时（默认 10 秒）、整体超时（默认 0 不限，设了就覆盖前两个）。</text>
+  <text class="s" x="20" y="174">派生类：HttpRequester（WebHook 回调）、HttpDownloader、HttpWsClient、HttpTSPlayer（下载一个 TS 切片或一路 HTTP-TS）。</text>
+  <rect class="lane" x="10" y="196" width="940" height="270" rx="8"/>
+  <text class="h" x="20" y="214">HlsPlayer：HLS 拉流循环（只支持未加密的 TS 切片）</text>
+  <rect class="box" x="20" y="252" width="160" height="62" rx="6"/>
+  <text class="tm" x="30" y="279.0">fetchIndexFile</text>
+  <text class="s" x="30" y="295.0">HttpClient 下载 m3u8</text>
+  <rect class="box" x="220" y="252" width="175" height="62" rx="6"/>
+  <text class="tm" x="230" y="271.0">HlsParser::parse</text>
+  <text class="s" x="230" y="287.0">EXTINF、MEDIA-SEQUENCE</text>
+  <text class="s" x="230" y="303.0">主列表选最高码率</text>
+  <rect class="key" x="435" y="252" width="185" height="62" rx="6"/>
+  <text class="tm" x="445" y="271.0">onParsed</text>
+  <text class="s" x="445" y="287.0">MEDIA-SEQUENCE 没变就忽略</text>
+  <text class="s" x="445" y="303.0">新切片 URL 入队</text>
+  <rect class="box" x="660" y="252" width="185" height="62" rx="6"/>
+  <text class="tm" x="670" y="271.0">fetchSegment</text>
+  <text class="s" x="670" y="287.0">HttpTSPlayer 下载一个切片</text>
+  <text class="s" x="670" y="303.0">超时 = 倍数 × 切片时长</text>
+  <path class="ln" d="M180,283 L218,283"/>
+  <path class="ln" d="M395,283 L433,283"/>
+  <path class="ln" d="M620,283 L658,283"/>
+  <path class="ln" d="M527,252 L527,236 L100,236 L100,250"/>
+  <text class="s" x="330" y="230" text-anchor="middle">delaySecond 后重新拉 m3u8</text>
+  <path class="ln" d="M845,272 L872,272 L872,298 L847,298"/>
+  <text class="s" x="880" y="282">延时后</text>
+  <text class="s" x="880" y="298">下一片</text>
+  <rect class="box" x="660" y="356" width="185" height="62" rx="6"/>
+  <text class="tm" x="670" y="383.0">DecoderImp</text>
+  <text class="s" x="670" y="399.0">TS 解复用出 Frame</text>
+  <rect class="ring" x="435" y="356" width="185" height="62" rx="6"/>
+  <text class="tm" x="445" y="375.0">HlsDemuxer</text>
+  <text class="s" x="445" y="391.0">按 dts 缓存，50ms onTick</text>
+  <text class="s" x="445" y="407.0">按真实时间节奏放帧</text>
+  <rect class="box" x="220" y="356" width="175" height="62" rx="6"/>
+  <text class="tm" x="230" y="375.0">下游（见 08）</text>
+  <text class="s" x="230" y="391.0">拉流代理时进</text>
+  <text class="sm" x="230" y="407.0">MultiMediaSourceMuxer</text>
+  <path class="ln" d="M752,314 L752,354"/>
+  <text class="s" x="760" y="338">onPacket</text>
+  <path class="ln" d="M660,387 L622,387"/>
+  <path class="ln" d="M435,387 L397,387"/>
+  <text class="s" x="20" y="376">切片下载失败：</text>
+  <text class="s" x="20" y="392">只清 TS 解复用的输入缓存；</text>
+  <text class="s" x="20" y="408">连续失败超过 10 次关闭。</text>
+  <text class="s" x="20" y="446">下载完一片后按“切片时长 − 0.5 秒 − 已用时间”延时再下下一片；HlsDemuxer 缓存超过 30 秒会丢到 15 秒。</text>
+  <text class="s" x="20" y="488">HTTP-TS 拉流（TsPlayerImp）没有 m3u8 这一圈：一个不结束的 HTTP 响应直接进 DecoderImp，再交给同一个 HlsDemuxer。</text>
+</svg>

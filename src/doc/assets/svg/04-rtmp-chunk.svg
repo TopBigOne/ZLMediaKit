@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 490" width="960" height="490" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .t    { font-size: 13px; fill: #1f2328; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .life { stroke: #c4ccd4; stroke-width: 1; stroke-dasharray: 4 4; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="490" fill="#ffffff"/>
+  <text class="h" x="20" y="24">chunk 头格式</text>
+  <rect class="box" x="20" y="34" width="110" height="50" rx="6"/>
+  <text class="tm" x="30" y="55.0">basic header</text>
+  <text class="s" x="30" y="71.0">fmt:2 | csid:6</text>
+  <rect class="box" x="134" y="34" width="110" height="50" rx="6"/>
+  <text class="tm" x="144" y="55.0">timestamp</text>
+  <text class="s" x="144" y="71.0">3 B，大端</text>
+  <rect class="box" x="248" y="34" width="110" height="50" rx="6"/>
+  <text class="tm" x="258" y="55.0">body_size</text>
+  <text class="s" x="258" y="71.0">3 B，大端</text>
+  <rect class="box" x="362" y="34" width="90" height="50" rx="6"/>
+  <text class="tm" x="372" y="55.0">type_id</text>
+  <text class="s" x="372" y="71.0">1 B</text>
+  <rect class="box" x="456" y="34" width="130" height="50" rx="6"/>
+  <text class="tm" x="466" y="55.0">stream_id</text>
+  <text class="s" x="466" y="71.0">4 B，小端</text>
+  <rect class="box" x="590" y="34" width="110" height="50" rx="6"/>
+  <text class="tm" x="600" y="55.0">ext ts</text>
+  <text class="s" x="600" y="71.0">4 B，可选</text>
+  <rect class="key" x="704" y="34" width="200" height="50" rx="6"/>
+  <text class="tm" x="714" y="55.0">payload</text>
+  <text class="s" x="714" y="71.0">≤ chunk size 字节</text>
+  <path d="M134,94 L134,100 L586,100 L586,94" stroke="#8c959f" stroke-width="1" fill="none"/>
+  <text class="s" x="594" y="104">fmt 0：11 B，绝对时间戳（HEADER_LENGTH 12）</text>
+  <path d="M134,112 L134,118 L452,118 L452,112" stroke="#8c959f" stroke-width="1" fill="none"/>
+  <text class="s" x="460" y="122">fmt 1：7 B，无 stream_id，时间戳为增量（8）</text>
+  <path d="M134,130 L134,136 L244,136 L244,130" stroke="#8c959f" stroke-width="1" fill="none"/>
+  <text class="s" x="252" y="140">fmt 2：3 B，只有时间戳增量（4）</text>
+  <text class="s" x="134" y="154">fmt 3：0 B，全部沿用这个 csid 上一个 chunk 的头（1）。</text>
+  <text class="s" x="20" y="172">csid 为 0 / 1 时 basic header 变成 2 / 3 字节；timestamp = 0xFFFFFF 时后跟 4 字节扩展时间戳。括号里是 HEADER_LENGTH（含 1 B basic header）。</text>
+  <rect class="lane" x="10" y="196" width="460" height="280" rx="8"/>
+  <text class="h" x="20" y="214">发送：sendRtmp，一律 fmt 0 + fmt 3</text>
+  <rect class="key" x="24" y="226" width="432" height="46" rx="6"/>
+  <text class="tm" x="34" y="245.0">一条消息：一帧视频 80 KB，csid 7</text>
+  <text class="s" x="34" y="261.0">chunk size 已设为 60000（connect 时 sendChunkSize）</text>
+  <path d="M240,272 L240,282" stroke="#8c959f" stroke-width="1.2" fill="none"/>
+  <path class="ln" d="M240,282 L124,282 L124,292"/>
+  <path class="ln" d="M240,282 L345,282 L345,292"/>
+  <rect class="box" x="24" y="294" width="200" height="46" rx="6"/>
+  <text class="tm" x="34" y="313.0">fmt 0 头 12 B</text>
+  <text class="s" x="34" y="329.0">+ 负载前 60000 B</text>
+  <rect class="box" x="234" y="294" width="222" height="46" rx="6"/>
+  <text class="tm" x="244" y="313.0">fmt 3 头 1 B</text>
+  <text class="s" x="244" y="329.0">+ 剩余 21920 B</text>
+  <text class="s" x="24" y="364">负载用 BufferPartial 指向原包的一段，不拷贝。</text>
+  <text class="s" x="24" y="382">不做头部压缩：每条消息首个 chunk 都是 12 B 完整头，</text>
+  <text class="s" x="24" y="400">后续 chunk 只有 1 B 的 fmt 3 头。</text>
+  <text class="s" x="24" y="424">csid 分配：协议控制 2，命令 3 / 4，音频 6，视频 7</text>
+  <text class="s" x="24" y="442">（Rtmp.h 的 CHUNK_* 宏）。</text>
+  <rect class="lane" x="480" y="196" width="470" height="280" rx="8"/>
+  <text class="h" x="490" y="214">接收：handle_rtmp，按 csid 组包</text>
+  <rect class="box" x="494" y="226" width="442" height="46" rx="6"/>
+  <text class="tm" x="504" y="245.0">交错到达的 chunk</text>
+  <text class="sm" x="504" y="261.0">csid 7 | csid 6 | csid 7 (fmt 3) | ...</text>
+  <path class="ln" d="M715,272 L715,292"/>
+  <rect class="ring" x="494" y="294" width="442" height="62" rx="6"/>
+  <text class="tm" x="504" y="313.0">_map_chunk_data[csid]</text>
+  <text class="s" x="504" y="329.0">first：正在组装的包，第一个 chunk 先拷贝上一个包的头</text>
+  <text class="s" x="504" y="345.0">second：上一个完成的包，供 fmt 1/2/3 沿用头字段</text>
+  <path class="ln" d="M715,356 L715,376"/>
+  <rect class="box" x="494" y="378" width="442" height="46" rx="6"/>
+  <text class="tm" x="504" y="397.0">buffer.append(负载)，凑够 body_size</text>
+  <text class="s" x="504" y="413.0">时间戳：fmt 0 取绝对值，其余在上一个包的时间戳上累加</text>
+  <path class="lnb" d="M715,424 L715,440"/>
+  <rect class="key" x="494" y="442" width="442" height="28" rx="6"/>
+  <text class="sm" x="504" y="460.0">handle_chunk(packet) → 控制消息 / onRtmpChunk</text>
+</svg>

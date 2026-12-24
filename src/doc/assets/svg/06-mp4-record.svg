@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 380" width="960" height="380" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .t    { font-size: 13px; fill: #1f2328; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .life { stroke: #c4ccd4; stroke-width: 1; stroke-dasharray: 4 4; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="380" fill="#ffffff"/>
+  <rect class="lane" x="10" y="10" width="940" height="128" rx="8"/>
+  <text class="h" x="20" y="28">流的 owner poller 线程</text>
+  <rect class="box" x="20" y="56" width="170" height="62" rx="6"/>
+  <text class="tm" x="30" y="83.0">MultiMediaSourceMuxer</text>
+  <text class="s" x="30" y="99.0">每帧调 _mp4-&gt;inputFrame</text>
+  <rect class="key" x="210" y="56" width="250" height="62" rx="6"/>
+  <text class="tm" x="220" y="75.0">MP4Recorder::inputFrame</text>
+  <text class="s" x="220" y="91.0">无文件 或 超过 mp4_max_second</text>
+  <text class="s" x="220" y="107.0">且 纯音频 或 遇到关键帧</text>
+  <rect class="box" x="480" y="56" width="230" height="62" rx="6"/>
+  <text class="tm" x="490" y="75.0">createFile</text>
+  <text class="s" x="490" y="91.0">closeFile()：旧文件交给后台关闭</text>
+  <text class="s" x="490" y="107.0">新 MP4Muxer 打开 .{文件名} 临时文件</text>
+  <rect class="box" x="730" y="56" width="210" height="62" rx="6"/>
+  <text class="tm" x="740" y="75.0">MP4Muxer::inputFrame</text>
+  <text class="s" x="740" y="91.0">libmov 写样本到文件</text>
+  <text class="s" x="740" y="107.0">首个关键帧前的帧丢弃</text>
+  <path class="ln" d="M190,87 L208,87"/>
+  <path class="ln" d="M460,87 L478,87"/>
+  <text class="s" x="469.0" y="81" text-anchor="middle">是</text>
+  <path class="ln" d="M710,87 L728,87"/>
+  <path class="ln" d="M335,56 L335,42 L835,42 L835,54"/>
+  <text class="s" x="585" y="37" text-anchor="middle">不需要新文件：直接写当前文件</text>
+  <path class="ln" d="M595,118 L595,160 L130,160 L130,208"/>
+  <text class="s" x="362" y="154" text-anchor="middle">asyncClose：把旧的 muxer 交给后台线程</text>
+  <rect class="lane" x="10" y="180" width="940" height="124" rx="8"/>
+  <text class="h" x="940" y="198" text-anchor="end">WorkThreadPool 后台线程</text>
+  <rect class="box" x="20" y="210" width="220" height="62" rx="6"/>
+  <text class="tm" x="30" y="229.0">closeMP4</text>
+  <text class="s" x="30" y="245.0">写 moov（fastStart 时挪到开头）</text>
+  <text class="s" x="30" y="261.0">可能很慢，所以放后台</text>
+  <rect class="box" x="260" y="210" width="200" height="62" rx="6"/>
+  <text class="tm" x="270" y="237.0">fileSize &lt; 1024？</text>
+  <text class="s" x="270" y="253.0">太小直接删除，不发事件</text>
+  <rect class="key" x="480" y="210" width="200" height="62" rx="6"/>
+  <text class="tm" x="490" y="237.0">rename</text>
+  <text class="s" x="490" y="253.0">.{文件名} → 正式文件名</text>
+  <rect class="box" x="700" y="210" width="240" height="62" rx="6"/>
+  <text class="tm" x="710" y="229.0">kBroadcastRecordMP4</text>
+  <text class="s" x="710" y="245.0">WebHook 转成 on_record_mp4</text>
+  <text class="s" x="710" y="261.0">RecordInfo 作参数</text>
+  <path class="ln" d="M240,241 L258,241"/>
+  <path class="ln" d="M460,241 L478,241"/>
+  <text class="s" x="469.0" y="235" text-anchor="middle">否</text>
+  <path class="ln" d="M680,241 L698,241"/>
+  <text class="s" x="20" y="292">文件放在 {mp4_save_path}/record/{app}/{stream}/{日期}/，文件名 {日期}-{时-分-秒}-{序号}.mp4</text>
+  <text class="s" x="20" y="330">停止录制（stopRecord、流注销）时 MP4Recorder 析构 → closeFile，最后一个文件也走同一条后台路径。</text>
+  <text class="s" x="20" y="350">和 HLS 一样，mp4_max_second 到了之后还要等下一个关键帧才换文件。</text>
+</svg>

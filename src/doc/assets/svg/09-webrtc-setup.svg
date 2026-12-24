@@ -1,0 +1,99 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 891" width="960" height="891" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .note { fill: #ffffff; stroke: #d0d7de; stroke-width: 1; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .life { stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 4 4; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .dash { stroke-dasharray: 5 3; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="891" fill="#ffffff"/>
+  <rect class="lane" x="10" y="66" width="940" height="319" rx="8"/>
+  <rect class="lane" x="10" y="395" width="940" height="207" rx="8"/>
+  <rect class="lane" x="10" y="612" width="940" height="161" rx="8"/>
+  <rect class="lane" x="10" y="783" width="940" height="96" rx="8"/>
+  <path class="life" d="M95,54 L95,883"/>
+  <path class="life" d="M290,54 L290,883"/>
+  <path class="life" d="M480,54 L480,883"/>
+  <path class="life" d="M665,54 L665,883"/>
+  <path class="life" d="M855,54 L855,883"/>
+  <rect class="box" x="15" y="10" width="160" height="44" rx="6"/>
+  <text class="tm" x="95" y="29" text-anchor="middle">Browser</text>
+  <text class="s" x="95" y="45" text-anchor="middle">WHEP / WHIP 客户端</text>
+  <rect class="box" x="205" y="10" width="170" height="44" rx="6"/>
+  <text class="tm" x="290" y="29" text-anchor="middle">WebApi</text>
+  <text class="s" x="290" y="45" text-anchor="middle">HTTP 端口（8080）</text>
+  <rect class="box" x="395" y="10" width="170" height="44" rx="6"/>
+  <text class="tm" x="480" y="29" text-anchor="middle">play_plugin</text>
+  <text class="s" x="480" y="45" text-anchor="middle">push_plugin 同理</text>
+  <rect class="box" x="585" y="10" width="160" height="44" rx="6"/>
+  <text class="tm" x="665" y="29" text-anchor="middle">WebRtcSession</text>
+  <text class="s" x="665" y="45" text-anchor="middle">UDP / TCP 8000</text>
+  <rect class="key" x="770" y="10" width="170" height="44" rx="6"/>
+  <text class="tm" x="855" y="29" text-anchor="middle">WebRtcPlayer</text>
+  <text class="s" x="855" y="45" text-anchor="middle">WebRtcTransportImp</text>
+  <rect x="18" y="71" width="150" height="18" fill="#fbfcfd"/>
+  <text class="h" x="22" y="84">① 信令：HTTP 交换 SDP</text>
+  <text class="s" x="192" y="108" text-anchor="middle">POST /index/api/whep</text>
+  <text class="s" x="192" y="123" text-anchor="middle">（body 是 offer SDP）</text>
+  <path class="ln" d="M99,130 L286,130"/>
+  <text class="sm" x="385" y="154" text-anchor="middle">negotiateSdp("play")</text>
+  <path class="ln" d="M294,161 L476,161"/>
+  <rect class="note" x="372" y="173" width="216" height="40" rx="4"/>
+  <text class="s" x="382" y="190">鉴权 kBroadcastMediaPlayed</text>
+  <text class="tm" x="382" y="205">MediaSource::findAsync(rtsp)</text>
+  <text class="sm" x="668" y="235" text-anchor="middle">create(PEER, WHEP_WHIP)</text>
+  <path class="ln" d="M484,242 L851,242"/>
+  <rect class="note" x="768" y="254" width="174" height="40" rx="4"/>
+  <text class="tm" x="778" y="271">onCreate: registerSelf</text>
+  <text class="s" x="778" y="286">ufrag → Manager</text>
+  <text class="sm" x="572" y="316" text-anchor="middle">setWebRtcArgs + getAnswerSdp(offer)</text>
+  <path class="ln" d="M294,323 L851,323"/>
+  <text class="s" x="192" y="347" text-anchor="middle">201，body = answer SDP</text>
+  <text class="s" x="192" y="362" text-anchor="middle">webrtc 接口则回 JSON</text>
+  <path class="ln dash" d="M286,369 L99,369"/>
+  <rect x="18" y="400" width="267" height="18" fill="#fbfcfd"/>
+  <text class="h" x="22" y="413">② ICE：zl 是 ICE-Lite，只回答不发起检查</text>
+  <text class="s" x="380" y="437" text-anchor="middle">STUN Binding Request</text>
+  <text class="s" x="380" y="452" text-anchor="middle">USERNAME = 服务器 ufrag : 浏览器 ufrag，带 USE-CANDIDATE</text>
+  <path class="lnb" d="M99,459 L661,459"/>
+  <text class="s" x="760" y="483" text-anchor="middle">按 ufrag 找到 transport</text>
+  <text class="sm" x="760" y="498" text-anchor="middle">inputSockData</text>
+  <path class="ln" d="M669,505 L851,505"/>
+  <rect class="note" x="655" y="517" width="293" height="40" rx="4"/>
+  <text class="tm" x="665" y="534">IceAgent::handleBindingRequest</text>
+  <text class="tm" x="665" y="549">→ onCompleted → onIceTransportCompleted</text>
+  <text class="s" x="475" y="579" text-anchor="middle">Binding Success（XOR-MAPPED-ADDRESS）</text>
+  <path class="ln dash" d="M851,586 L99,586"/>
+  <rect x="18" y="617" width="361" height="18" fill="#fbfcfd"/>
+  <text class="h" x="22" y="630">③ DTLS：answer 里 setup:passive，zl 是 DTLS server</text>
+  <text class="s" x="475" y="654" text-anchor="middle">ClientHello … Finished（经同一个 UDP 端口）</text>
+  <path class="lnb" d="M99,661 L851,661"/>
+  <text class="s" x="475" y="685" text-anchor="middle">ServerHello、Certificate … Finished</text>
+  <path class="ln dash" d="M851,692 L99,692"/>
+  <rect class="note" x="737" y="704" width="211" height="55" rx="4"/>
+  <text class="tm" x="747" y="721">OnDtlsTransportConnected</text>
+  <text class="s" x="747" y="736">导出密钥，建收发两个 SrtpSession</text>
+  <text class="tm" x="747" y="751">→ onStartWebRTC</text>
+  <rect x="18" y="788" width="182" height="18" fill="#fbfcfd"/>
+  <text class="h" x="22" y="801">④ SRTP：媒体和 RTCP 都加密</text>
+  <text class="s" x="475" y="825" text-anchor="middle">SRTP 媒体（播放方向）</text>
+  <path class="lnb" d="M851,832 L99,832"/>
+  <text class="s" x="475" y="856" text-anchor="middle">SRTCP：RR / NACK / PLI / TWCC</text>
+  <path class="ln" d="M99,863 L851,863"/>
+</svg>

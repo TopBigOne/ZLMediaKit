@@ -1,0 +1,851 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>录制：HLS、MP4、TS、fMP4 · zl 源码导读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+
+<h1>录制：HLS、MP4、TS、fMP4</h1>
+<div class="page-meta">对应代码：<code>master@d6ee9d41</code> · 涉及目录：<code>src/Record/</code>、<code>src/TS/</code>、<code>src/FMP4/</code>（另引用 <code>3rdpart/media-server</code> 的 libmpeg、libmov）</div>
+
+<p class="lead">
+ZLMediaKit（zl）把 HLS、MP4 录制、HTTP-TS 直播、HTTP-fMP4 直播放在一起，因为它们底层只用两个打包器：
+<b>MpegMuxer</b>（Frame → MPEG-TS）和 <b>MP4MuxerInterface</b>（Frame → MP4 / fMP4）。
+同一个打包器的输出，写进文件就是"录制"，写进 <code>RingBuffer</code> 就是"直播源"。
+本篇先讲这两个打包器，再分别看 HLS 切片、DASH、TS/fMP4 直播源、MP4 录制和 MP4 点播，最后讲怎么开启录制。
+HTTP 一侧怎么把这些文件和流发给播放器，见 <a href="05-http.html">05</a>。
+</p>
+
+<h2>职责与位置</h2>
+
+<p>这些类都是 <code>MultiMediaSourceMuxer</code> 的"输出端"。总览里的 <code>onTrackFrame_l</code>（见 <a href="index.html">总览</a>、<a href="01-mediasource.html">01</a>）把同一帧依次交给 <code>_ts</code>、<code>_hls</code>、<code>_hls_fmp4</code>、<code>_mp4</code>、<code>_fmp4</code>，本篇讲的就是这五个成员背后的东西，外加反方向的 MP4 点播（把文件读成一路流）。</p>
+
+<p>先把几个术语说清楚：</p>
+<table>
+<tr><th>术语</th><th>含义</th></tr>
+<tr><td>TS（MPEG-TS）</td><td>由 188 字节定长包组成的封装格式，没有全局索引，从任意包开始都能解。HLS 的传统切片格式，也是 HTTP-TS 直播的格式</td></tr>
+<tr><td>HLS / m3u8</td><td>苹果的分段直播协议。m3u8 是一个文本播放列表，列出最近几个切片文件的 URL 和时长，播放器反复刷新它并逐个下载切片</td></tr>
+<tr><td>MP4、moov</td><td>普通 MP4 把所有帧的位置、时间戳等索引放在一个叫 <code>moov</code> 的 box 里，一般在文件写完时才写。没有 moov 的 MP4 打不开</td></tr>
+<tr><td>fMP4（fragmented MP4）</td><td>分片 MP4：开头一个 <b>init segment</b>（<code>ftyp</code> + 不含样本表的 <code>moov</code>，只描述轨道），之后是一串 <code>moof</code>（本片索引）+ <code>mdat</code>（本片数据）。每片自带索引，所以适合边写边播</td></tr>
+<tr><td>DASH / mpd</td><td>MPEG 的分段直播协议，播放列表是 XML 格式的 mpd 文件。zl 的 DASH 复用 HLS-fMP4 的 init.mp4 和分片文件</td></tr>
+<tr><td>GOP、IDR</td><td>GOP 是从一个关键帧（H264/H265 里是 IDR 帧）到下一个关键帧之间的一组帧。切片和 MP4 分文件都只能在关键帧处切，否则新文件开头解不出画面</td></tr>
+</table>
+
+<div class="layers">
+  <div class="layer">
+    <div class="box key"><b>MultiMediaSourceMuxer</b><small>一进多出，按 ProtocolOption 创建下面的输出</small></div>
+  </div>
+  <div class="layer">
+    <div class="box"><b>HlsRecorder</b><small>_hls：TS 切片 + hls.m3u8</small></div>
+    <div class="box"><b>HlsFMP4Recorder</b><small>_hls_fmp4：fMP4 切片 + hls.fmp4.m3u8 + dash.mpd</small></div>
+    <div class="box"><b>TSMediaSourceMuxer</b><small>_ts：HTTP/WS-TS 直播源</small></div>
+    <div class="box"><b>FMP4MediaSourceMuxer</b><small>_fmp4：HTTP/WS-fMP4 直播源</small></div>
+    <div class="box"><b>MP4Recorder</b><small>_mp4：按时长分文件的 MP4 录制</small></div>
+  </div>
+  <div class="layer">
+    <div class="box"><b>MpegMuxer</b><small>Frame → TS，基于 libmpeg</small></div>
+    <div class="box"><b>MP4MuxerMemory / MP4Muxer</b><small>Frame → fMP4（内存）/ MP4（文件），基于 libmov</small></div>
+    <div class="box"><b>HlsMaker / HlsMakerImp</b><small>切片决策、m3u8 / mpd、文件读写</small></div>
+  </div>
+  <div class="layer">
+    <div class="box"><b>3rdpart/media-server</b><small>libmpeg（mpeg_muxer_*）、libmov（mp4_writer_* / mov_reader_*）</small></div>
+  </div>
+</div>
+
+<p>相关配置在 <code>conf/config.ini</code> 的三个段：<code>[protocol]</code>（<a class="src" data-path="conf/config.ini" data-line="61"></a>，开关和保存路径）、<code>[hls]</code>（<a class="src" data-path="conf/config.ini" data-line="246"></a>，切片参数）、<code>[record]</code>（<a class="src" data-path="conf/config.ini" data-line="476"></a>，MP4 录制和点播），以及 <code>[hook]</code> 里的 <code>on_record_mp4</code>、<code>on_record_ts</code>。完整列表见<a href="#配置项">配置项</a>。</p>
+
+<h2>文件地图</h2>
+<table>
+<tr><th>文件</th><th>主要类</th><th>职责</th></tr>
+<tr><td><code>Record/Recorder.h/.cpp</code></td><td><code>Recorder</code>、<code>MediaTuple</code>、<code>RecordInfo</code></td><td>录制类型枚举、录制路径计算、按类型创建录制器的工厂</td></tr>
+<tr><td><code>Record/MPEG.h/.cpp</code></td><td><code>MpegMuxer</code></td><td>Frame → TS（或 PS）字节流，封装 libmpeg；HLS 和 HTTP-TS 共用，GB28181 发送也用它的 PS 模式（见 <a href="07-rtp-gb28181.html">07</a>）</td></tr>
+<tr><td><code>Record/HlsMaker.h/.cpp</code></td><td><code>HlsMaker</code>、<code>HlsSegmentInfo</code></td><td>与文件系统无关的 HLS 逻辑：何时切片、生成 m3u8 / mpd 文本、何时删旧切片</td></tr>
+<tr><td><code>Record/HlsMakerImp.h/.cpp</code></td><td><code>HlsMakerImp</code></td><td>HlsMaker 的文件实现：切片命名和目录、写文件、删文件、点播 vod.m3u8</td></tr>
+<tr><td><code>Record/HlsRecorder.h</code></td><td><code>HlsRecorderBase&lt;Muxer&gt;</code>、<code>HlsRecorder</code>、<code>HlsFMP4Recorder</code></td><td>把打包器的输出接到 HlsMakerImp；处理 <code>hls_demand</code> 按需生成</td></tr>
+<tr><td><code>Record/HlsMediaSource.h/.cpp</code></td><td><code>HlsMediaSource</code>、<code>HlsCookieData</code></td><td>HLS 在 MediaSource 体系里的"占位"：保存内存中的 m3u8 / mpd，统计观看人数</td></tr>
+<tr><td><code>Record/DashCodec.h</code></td><td><code>getDashCodecString()</code></td><td>由轨道的 extra data 生成 RFC 6381 codecs 字符串，写进 dash.mpd</td></tr>
+<tr><td><code>Record/MP4.h/.cpp</code></td><td><code>MP4FileIO</code>、<code>MP4FileDisk</code>、<code>MP4FileMemory</code></td><td>给 libmov 提供读写 / seek / tell 回调，目标可以是磁盘文件或内存</td></tr>
+<tr><td><code>Record/MP4Muxer.h/.cpp</code></td><td><code>MP4MuxerInterface</code>、<code>MP4Muxer</code>、<code>MP4MuxerMemory</code></td><td>Frame → MP4 / fMP4；<code>MP4Muxer</code> 写磁盘，<code>MP4MuxerMemory</code> 输出 init segment 和一个个分片</td></tr>
+<tr><td><code>Record/MP4Recorder.h/.cpp</code></td><td><code>MP4Recorder</code></td><td>MP4 录制：按 <code>mp4_max_second</code> 分文件、临时文件改名、发 <code>on_record_mp4</code> 事件</td></tr>
+<tr><td><code>Record/MP4Demuxer.h/.cpp</code></td><td><code>MP4Demuxer</code>、<code>MultiMP4Demuxer</code></td><td>读 MP4 文件出 Frame；Multi 版把一个目录或多个文件拼成一条时间轴</td></tr>
+<tr><td><code>Record/MP4Reader.h/.cpp</code></td><td><code>MP4Reader</code></td><td>MP4 点播：按真实时间节奏把帧送进一个新的 <code>MultiMediaSourceMuxer</code>，支持 seek / 暂停 / 倍速</td></tr>
+<tr><td><code>TS/TSMediaSource.h</code>、<code>TS/TSMediaSourceMuxer.h</code></td><td><code>TSMediaSource</code>、<code>TSMediaSourceMuxer</code></td><td>HTTP-TS / WS-TS 直播源（schema <code>ts</code>）</td></tr>
+<tr><td><code>FMP4/FMP4MediaSource.h</code>、<code>FMP4/FMP4MediaSourceMuxer.h</code></td><td><code>FMP4MediaSource</code>、<code>FMP4MediaSourceMuxer</code></td><td>HTTP-fMP4 / WS-fMP4 直播源（schema <code>fmp4</code>）</td></tr>
+</table>
+
+<h2>类关系</h2>
+
+<pre class="diagram">
+ MediaSinkInterface  (inputFrame / addTrack / addTrackCompleted / resetTracks)
+  |
+  |-- MpegMuxer (libmpeg, TS or PS) ---- onWrite(buffer, stamp, key_pos)
+  |     |-- HlsRecorderBase&lt;MpegMuxer&gt; = HlsRecorder ------&gt; HlsMakerImp (.ts)
+  |     |-- TSMediaSourceMuxer -----------------------------&gt; TSMediaSource (ring)
+  |
+  |-- MP4MuxerInterface (libmov mp4_writer_*)
+  |     |-- MP4Muxer       --&gt; MP4FileDisk     (whole .mp4 file)   &lt;-- MP4Recorder
+  |     |-- MP4MuxerMemory --&gt; MP4FileMemory   onSegmentData(fragment, stamp, key)
+  |           |-- HlsRecorderBase&lt;MP4MuxerMemory&gt; = HlsFMP4Recorder --&gt; HlsMakerImp (init.mp4 + .mp4)
+  |           |-- FMP4MediaSourceMuxer ------------------------------&gt; FMP4MediaSource (ring)
+  |
+  |-- MP4Recorder  (creates a new MP4Muxer per file)
+
+ HlsMaker (slicing, m3u8, mpd)  &lt;--  HlsMakerImp (files)  --owns--&gt;  HlsMediaSource
+                                                                     (schema hls / hls.fmp4)
+ MP4Reader : MediaSourceEvent
+     uses MultiMP4Demuxer --&gt; MP4Demuxer (mov_reader_*)
+     feeds a new MultiMediaSourceMuxer (app = record)
+</pre>
+
+<p>看懂这张图，本篇就读完一半了："两个打包器 × 两种去向"：</p>
+<table>
+<tr><th></th><th>写进文件（录制 / HLS）</th><th>写进 RingBuffer（直播源）</th></tr>
+<tr><td><b>MpegMuxer</b>（TS）</td><td><code>HlsRecorder</code> → <code>HlsMakerImp</code></td><td><code>TSMediaSourceMuxer</code> → <code>TSMediaSource</code></td></tr>
+<tr><td><b>MP4MuxerMemory</b>（fMP4）</td><td><code>HlsFMP4Recorder</code> → <code>HlsMakerImp</code></td><td><code>FMP4MediaSourceMuxer</code> → <code>FMP4MediaSource</code></td></tr>
+<tr><td><b>MP4Muxer</b>（普通 MP4）</td><td><code>MP4Recorder</code> → 磁盘文件</td><td>—</td></tr>
+</table>
+
+<h2>Recorder.h：类型、路径与工厂</h2>
+
+<p><code>Recorder</code> 只有静态函数，是整个录制模块的入口。类型枚举的数值就是 HTTP API <code>startRecord</code> 的 <code>type</code> 参数：</p>
+
+<div class="code-title"><a class="src" data-path="src/Record/Recorder.h" data-line="50">Recorder.h:50</a> 录制类型</div>
+<pre><code>    typedef enum {
+        // 录制hls
+        type_hls = 0,
+        // 录制MP4
+        type_mp4 = 1,
+        // 录制hls.fmp4
+        type_hls_fmp4 = 2,
+        // fmp4直播
+        type_fmp4 = 3,
+        // ts直播
+        type_ts = 4,
+    } type;</code></pre>
+
+<p>注意 3 和 4 并不是"录制"，而是 HTTP-fMP4 / HTTP-TS 直播源。它们放进同一个枚举，是因为创建方式完全相同，也可以用同一个 API 在运行时开关。</p>
+
+<div class="code-title"><a class="src" data-path="src/Record/Recorder.cpp" data-line="25">Recorder.cpp:25</a> getRecordPath：录制文件放在哪</div>
+<pre><code>string Recorder::getRecordPath(Recorder::type type, const MediaTuple&amp; tuple, const string &amp;customized_path) {
+    GET_CONFIG(bool, enableVhost, General::kEnableVhost);
+    switch (type) {
+        case Recorder::type_hls_fmp4:
+        case Recorder::type_hls: {
+            GET_CONFIG(string, hlsPath, Protocol::kHlsSavePath);
+            string m3u8FilePath;
+            auto tail =  type == Recorder::type_hls ? "/hls.m3u8" : "/hls.fmp4.m3u8";
+            if (enableVhost) {
+                m3u8FilePath = tuple.shortUrl() + tail;
+            } else {
+<span class="hl">                m3u8FilePath = tuple.app + "/" + tuple.stream + tail;</span>
+            }
+            <span class="c">// ... customized_path 非空时用它代替 hlsPath</span>
+            return File::absolutePath(m3u8FilePath, hlsPath);
+        }
+        case Recorder::type_mp4: {
+            GET_CONFIG(string, recordPath, Protocol::kMP4SavePath);
+            GET_CONFIG(string, recordAppName, Record::kAppName);
+            string mp4FilePath;
+            if (enableVhost) {
+                mp4FilePath = tuple.vhost + "/" + recordAppName + "/" + tuple.app + "/" + tuple.stream + "/";
+            } else {
+<span class="hl">                mp4FilePath = recordAppName + "/" + tuple.app + "/" + tuple.stream + "/";</span>
+            }
+            <span class="c">// ... customized_path 非空时用它代替 recordPath</span>
+            return File::absolutePath(mp4FilePath, recordPath);
+        }
+        default: return "";
+    }
+}</code></pre>
+
+<p>两个路径的设计意图：</p>
+<ul>
+  <li><b>HLS 文件就在 HTTP 根目录下</b>：<code>hls_save_path</code> 默认和 <code>http.rootPath</code> 一样是 <code>./www</code>，所以 <code>live/test</code> 的 m3u8 落在 <code>www/live/test/hls.m3u8</code>，URL <code>/live/test/hls.m3u8</code> 正好对上，静态文件服务直接能发。</li>
+  <li><b>MP4 多一级 <code>record/</code></b>：<code>[record] appName</code>（默认 <code>record</code>）既是录像目录名，也是 MP4 点播的 app 名。URL <code>/record/live/test/日期/文件.mp4</code> 用 HTTP 下载就是这个文件，用 RTSP/RTMP/FLV 播放则会触发点播（见<a href="#主流程五mp4-点播">主流程五</a>）。</li>
+</ul>
+
+<p><a class="src" data-path="src/Record/Recorder.cpp" data-line="63">createRecorder</a> 按类型 new 出对应对象，每种类型都包在 <code>ENABLE_HLS</code> / <code>ENABLE_MP4</code> / <code>ENABLE_RTPPROXY</code> 编译宏里，关掉的功能会抛异常提示重新编译。HLS 录制器创建后立即 <code>setMediaSource(tuple)</code>，为后面注册 <code>HlsMediaSource</code> 做准备。
+<a class="src" data-path="src/Record/Recorder.h" data-line="37">RecordInfo</a> 是录制完成事件的载荷：开始时间、时长、文件大小、路径、文件名、目录、播放 URL，<code>on_record_mp4</code> / <code>on_record_ts</code> 的 hook 参数就来自它。</p>
+
+<h2>主流程一：HLS 切片</h2>
+
+<figure class="svg-fig">
+  <img src="assets/svg/06-hls-slice.svg" alt="一帧经 MultiMediaSourceMuxer、HlsRecorderBase、MpegMuxer、HlsRecorder 到 HlsMaker::inputData；含关键帧时 addNewSegment 判断是否切片，切片时先 flushLastSegment：删旧切片、刷盘、生成 m3u8、写文件并 setIndexFile 到 HlsMediaSource，再 onOpenSegment 打开新切片">
+  <figcaption>图 1 · HLS 切片与 m3u8 更新：上面是每帧的路径，中间是切不切的判断，下面是结束一个切片时要做的事</figcaption>
+</figure>
+
+<h3>Frame 变成 TS：MpegMuxer</h3>
+
+<p><code>MpegMuxer</code> 用到 libmpeg 的四个函数（声明在 <a class="src" data-path="3rdpart/media-server/libmpeg/include/mpeg-muxer.h" data-line="18">mpeg-muxer.h</a>）：<code>mpeg_muxer_create</code>、<code>mpeg_muxer_add_stream</code>、<code>mpeg_muxer_input</code>、<code>mpeg_muxer_destroy</code>。
+这层 <code>mpeg_muxer_*</code> 是 zl 在 media-server 里加的一个薄封装，按 <code>is_ps</code> 转发给 <code>ps_muxer_*</code> 或 <code>mpeg_ts_*</code>（<a class="src" data-path="3rdpart/media-server/libmpeg/source/mpeg-muxer.c" data-line="32"></a>），所以同一个 <code>MpegMuxer</code> 既能出 TS 也能出 PS。
+时间戳单位是 90kHz，flags 的 <code>0x0001</code> 表示 IDR。编码格式到 MPEG stream type 的映射在 <a class="src" data-path="src/Extension/Frame.cpp" data-line="96">getMpegIdByCodec</a>，不认识的编码 <code>addTrack</code> 直接返回 false 并打印 <code>Unsupported codec</code>。</p>
+
+<div class="code-title"><a class="src" data-path="src/Record/MPEG.cpp" data-line="47">MPEG.cpp:47</a> inputFrame</div>
+<pre><code>bool MpegMuxer::inputFrame(const Frame::Ptr &amp;frame) {
+    auto it = _tracks.find(frame-&gt;getIndex());
+    if (it == _tracks.end()) {
+        return false;
+    }
+    auto &amp;track = it-&gt;second;
+    _key_pos = !_have_video;
+    switch (frame-&gt;getCodecId()) {
+        case CodecH264:
+        case CodecH265: {
+            // 这里的代码逻辑是让SPS、PPS、IDR这些时间戳相同的帧打包到一起当做一个帧处理，
+<span class="hl">            return track.merger.inputFrame(frame, [this, &amp;track](uint64_t dts, uint64_t pts, const Buffer::Ptr &amp;buffer, bool have_idr) {</span>
+                _key_pos = have_idr;
+                // 取视频时间戳为TS的时间戳
+                _timestamp = dts;
+                _max_cache_size = 512 + 1.2 * buffer-&gt;size();
+<span class="hl">                mpeg_muxer_input((::mpeg_muxer_t *)_context, track.track_id, have_idr ? 0x0001 : 0, pts * 90LL, dts * 90LL, buffer-&gt;data(), buffer-&gt;size());</span>
+                flushCache();
+            });
+        }
+
+        case CodecAAC: {
+            CHECK(frame-&gt;prefixSize(), "Mpeg muxer required aac frame with adts header");
+        }
+
+        default: {
+            if (!_have_video) {
+                // 没有视频时，才以音频时间戳为TS的时间戳
+                _timestamp = frame-&gt;dts();
+            }
+            <span class="c">// ...</span>
+            mpeg_muxer_input((::mpeg_muxer_t *)_context, track.track_id, frame-&gt;keyFrame() ? 0x0001 : 0, frame-&gt;pts() * 90LL, frame-&gt;dts() * 90LL, frame-&gt;data(), frame-&gt;size());
+            flushCache();
+            return true;
+        }
+    }
+}</code></pre>
+
+<ul>
+  <li><b>合帧</b>：H264/H265 的 SPS、PPS、IDR 在 zl 里是几个独立的 <code>Frame</code>，但时间戳相同。<code>FrameMerger</code> 把同一时间戳的 NALU 合成一个访问单元再送 libmpeg，否则一个 IDR 会被打成多个 PES，播放器可能认不出关键帧。<code>have_idr</code> 就是"这个合并后的单元里有 IDR"。</li>
+  <li><b>时间戳</b>：有视频时，TS 输出的时间戳（交给 HLS 判断切片时长用的）取视频 dts；只有音频时才用音频 dts。</li>
+  <li><b>AAC 必须带 ADTS 头</b>：TS 里的 AAC 是 ADTS 格式，<code>CHECK</code> 不通过会抛异常。</li>
+  <li><b>内存</b>：libmpeg 通过 <code>alloc</code> 回调要内存，<a class="src" data-path="src/Record/MPEG.cpp" data-line="102">createContext</a> 从缓冲池拿一块 <code>BufferRaw</code>，容量按"512 + 1.2 × 帧大小"预估；<code>write</code> 回调只是把已写长度加上去。每输入一帧就 <code>flushCache</code> 一次，所以每次 <code>onWrite</code> 大致对应一帧的 TS 包，并带上 <code>key_pos</code>。</li>
+</ul>
+
+<h3>何时切片：HlsMaker</h3>
+
+<p><a class="src" data-path="src/Record/HlsMaker.cpp" data-line="403">HlsMaker::inputData</a> 收到每块 TS 数据：如果是关键帧所在的块就尝试切片；只有已经打开了切片才写数据，所以<b>第一个关键帧之前的数据全部丢弃</b>；时间戳回退时打印 <code>Timestamp reduce</code> 并重新计时；<code>data</code> 为空表示上游 <code>resetTracks</code>，强制结束当前切片。</p>
+
+<div class="code-title"><a class="src" data-path="src/Record/HlsMaker.cpp" data-line="453">HlsMaker.cpp:453</a> addNewSegment：只在关键帧且时长够了才切</div>
+<pre><code>void HlsMaker::addNewSegment(uint64_t stamp) {
+    GET_CONFIG(bool, fastRegister, Hls::kFastRegister);
+<span class="hl">    if (_file_index &gt; fastRegister  &amp;&amp; stamp - _last_seg_timestamp &lt; _seg_duration * 1000) {</span>
+        // 确保序号为0的切片立即open，如果开启快速注册功能，序号为1的切片也应该遇到关键帧立即生成；否则需要等切片时长够长
+        return;
+    }
+    // 关闭并保存上一个切片，如果_seg_number==0,那么是点播。
+<span class="hl">    flushLastSegment(false);</span>
+    // 新增切片
+    _last_file_name = onOpenSegment(_file_index++);
+    // 记录本次切片的起始时间戳
+    _last_seg_timestamp = _last_timestamp ? _last_timestamp : stamp;
+    // 同时记录起始的服务器系统时间，用于生成EXT-X-PROGRAM-DATE-TIME
+    _last_seg_wall_clock = getCurrentMillisecond(true);
+}</code></pre>
+
+<p>所以 <code>segDur</code> 是<b>最短</b>时长而不是固定时长：到了 2 秒还要等下一个关键帧。如果编码器 GOP 是 5 秒，切片就是 5 秒左右，<code>segDur=2</code> 不起作用。在 RK3588 上用 MPP 硬编码时，切片长度基本由编码器的 GOP 决定。</p>
+
+<p><code>fastRegister</code> 的作用：默认情况下第 0 个切片要等时长够了才结束，m3u8 要等它结束才生成；开启后第 1 个切片在下一个关键帧就打开，于是第 0 个切片只有一个 GOP 长，m3u8 出现得更早，首屏更快。</p>
+
+<h3>结束切片、写 m3u8、删旧文件</h3>
+
+<div class="code-title"><a class="src" data-path="src/Record/HlsMaker.cpp" data-line="474">HlsMaker.cpp:474</a> flushLastSegment（节选）</div>
+<pre><code>    // 文件创建到最后一次数据写入的时间即为切片长度
+    auto seg_dur = _last_timestamp - _last_seg_timestamp;
+    if (seg_dur &lt;= 0) {
+        seg_dur = 100;
+    }
+    <span class="c">// ...</span>
+    _seg_dur_list.push_back(HlsSegmentInfo { (int)seg_dur, std::move(_last_file_name), _last_seg_date_time, _current_seg_bytes });
+    _current_seg_bytes = 0;
+    delOldSegment();
+    // 先flush ts切片，否则可能存在ts文件未写入完毕就被访问的情况
+<span class="hl">    onFlushLastSegment(seg_dur);</span>
+    // 然后写m3u8文件
+<span class="hl">    makeIndexFile(false, eof);</span>
+    // 写入切片延迟的m3u8文件
+    if (segDelay) {
+        makeIndexFile(true, eof);
+    }
+    // 写dash mpd文件, 与m3u8共用同一套fmp4分片
+    makeDashFile(eof);</code></pre>
+
+<p><a class="src" data-path="src/Record/HlsMaker.cpp" data-line="93">makeIndexFile</a> 生成的 m3u8 内容：</p>
+<ul>
+  <li><code>#EXT-X-VERSION</code>：TS 切片写 4，fMP4 切片写 7。</li>
+  <li><code>segNum &gt; 0</code>（直播）写 <code>#EXT-X-ALLOW-CACHE:NO</code>，只列最近 <code>segNum</code> 个切片；<code>segNum = 0</code>（录制）写 <code>#EXT-X-PLAYLIST-TYPE:EVENT</code>，列出全部切片。</li>
+  <li><code>#EXT-X-TARGETDURATION</code> 取列表内最长切片向上取整；<code>#EXT-X-MEDIA-SEQUENCE</code> 是列表第一个切片的序号。</li>
+  <li>fMP4 模式加 <code>#EXT-X-MAP:URI="init.mp4"</code>；开启 <code>programDateTime</code> 时每个切片前写 <code>#EXT-X-PROGRAM-DATE-TIME</code>（UTC，<a class="src" data-path="src/Record/HlsMaker.cpp" data-line="29"></a>）。</li>
+  <li>流结束（<code>eof</code>）时追加 <code>#EXT-X-ENDLIST</code>，播放器据此知道不会再有新切片。</li>
+</ul>
+
+<div class="code-title"><a class="src" data-path="src/Record/HlsMaker.cpp" data-line="430">HlsMaker.cpp:430</a> delOldSegment：列表里删和磁盘上删是两回事</div>
+<pre><code>void HlsMaker::delOldSegment() {
+    GET_CONFIG(uint32_t, segDelay, Hls::kSegmentDelay);
+    if (_seg_number == 0 || _seg_keep) {
+        // 如果设置为保留0个切片，则认为是保存为点播；或者设置为一直保存，就不删除
+        return;
+    }
+    // 在hls m3u8索引文件中,我们保存的切片个数跟_seg_number相关设置一致
+    if (_file_index &gt; _seg_number + segDelay) {
+        <span class="c">// ...</span>
+<span class="hl">        _seg_dur_list.pop_front();</span>
+    }
+    GET_CONFIG(uint32_t, segRetain, Hls::kSegmentRetain);
+    // 但是实际保存的切片个数比m3u8所述多若干个,这样做的目的是防止播放器在切片删除前能下载完毕
+    if (_file_index &gt; _seg_number + segDelay + segRetain) {
+<span class="hl">        onDelSegment(_file_index - _seg_number - segDelay - segRetain - 1);</span>
+    }
+}</code></pre>
+
+<p>按默认配置（<code>segNum=3</code>、<code>segDelay=0</code>、<code>segRetain=5</code>），m3u8 里列 3 个切片，磁盘上大约保留 3 + 5 个。多留 5 个是因为播放器拿到 m3u8 后要过一会儿才去下载列表里最老的切片，如果切片随着 m3u8 更新立刻被删，网络慢的播放器会 404。</p>
+
+<p><code>segDelay &gt; 0</code> 时还会额外生成 <code>hls_delay.m3u8</code>（<a class="src" data-path="src/Record/HlsMakerImp.cpp" data-line="25">getDelayPath</a>），它多列出 <code>segDelay</code> 个更老的切片，播放器从更早的位置开始播。这个文件只写磁盘，不进 <code>HlsMediaSource</code> 的内存索引（<a class="src" data-path="src/Record/HlsMakerImp.cpp" data-line="239"></a>）。</p>
+
+<h3>文件布局：HlsMakerImp</h3>
+
+<div class="code-title"><a class="src" data-path="src/Record/HlsMakerImp.cpp" data-line="156">HlsMakerImp.cpp:156</a> onOpenSegment：切片的目录和文件名（节选）</div>
+<pre><code>string HlsMakerImp::onOpenSegment(uint64_t index) {
+    string segment_name, segment_path;
+    {
+        auto strDate = getTimeStr("%Y-%m-%d");
+        auto strHour = getTimeStr("%H");
+        auto strTime = getTimeStr("%M-%S");
+        auto current_dir = strDate + "/" + strHour + "/";
+<span class="hl">        segment_name = current_dir + strTime + "_" + std::to_string(index) + (isFmp4() ? _fmp4_seg_ext : ".ts");</span>
+        segment_path = _path_prefix + "/" + segment_name;
+        if (isLive()) {
+            // 直播
+            _segment_file_paths.emplace(index, segment_path);
+        }
+        <span class="c">// ... 点播或 segKeep 时，跨小时目录先为上一个目录写 vod.m3u8</span>
+    }
+    _file = makeFile(segment_path, true);
+    <span class="c">// ... 记录 RecordInfo</span>
+    if (_params.empty()) {
+        return segment_name;
+    }
+    return segment_name + "?" + _params;
+}</code></pre>
+
+<p>所以 <code>live/test</code> 在板子上的布局是：</p>
+<pre class="diagram">
+/userdata/zlm/www/live/test/
+    hls.m3u8                    &lt;- rewritten after every segment
+    2026-12-24/
+        10/
+            05-30_12.ts         &lt;- MM-SS_index.ts, opened at that wall-clock time
+            05-32_13.ts
+        11/
+            ...
+</pre>
+
+<ul>
+  <li>切片按"日期/小时"分目录，用的是服务器本地时间，所以板子的时区会体现在目录名里。</li>
+  <li><code>_params</code> 在开启 vhost 时是 <code>vhost=xxx</code>，会拼到 m3u8 里每个切片 URL 的后面（<a class="src" data-path="src/Record/Recorder.cpp" data-line="69"></a>），让切片请求也能带上 vhost。</li>
+  <li>写文件用 <code>setvbuf</code> 设置 <code>[hls] fileBufSize</code> 大小的缓冲（<a class="src" data-path="src/Record/HlsMakerImp.cpp" data-line="278">makeFile</a>）。</li>
+  <li>开启 <code>broadcastRecordTs</code> 后，每个切片结束时发 <code>kBroadcastRecordTs</code>，对应 hook <code>on_record_ts</code>（<a class="src" data-path="src/Record/HlsMakerImp.cpp" data-line="262"></a>）。</li>
+  <li><b>流结束后文件会被删</b>：<code>HlsMakerImp</code> 析构时调用 <code>clearCache(false, true)</code>：先写一次带 <code>ENDLIST</code> 的 m3u8，然后在直播模式（<code>segNum&gt;0</code> 且未开 <code>segKeep</code>）下，<code>deleteDelaySec</code>（默认 10 秒）后删除 m3u8 和所有切片（<a class="src" data-path="src/Record/HlsMakerImp.cpp" data-line="74"></a>）。延时删除是为了让还在播放的客户端读完最后几个切片（issue #913）。</li>
+  <li><b>想保留 HLS 录像</b>：<code>segNum=0</code>（m3u8 列出全部切片，不删）或 <code>segKeep=1</code>（m3u8 仍是直播窗口，但切片不删）。这两种情况下，每个小时目录会生成一个 <code>vod.m3u8</code>（fMP4 为 <code>vod.fmp4.m3u8</code>），可以单独点播这一小时（<a class="src" data-path="src/Record/HlsMakerImp.cpp" data-line="113">saveCurrentDir</a>）。</li>
+</ul>
+
+<h3>HlsMediaSource 与按需生成</h3>
+
+<p>HLS 没有长连接，<code>HlsMediaSource</code> 不存媒体数据，只做三件事：保存内存里的 m3u8 / mpd，供 HTTP 直接返回；提供一个 <code>RingBuffer&lt;std::string&gt;</code>，<b>只用来数读取器的个数</b>（<a class="src" data-path="src/Record/HlsMediaSource.h" data-line="26"></a>），每个 HLS 观众由 cookie 上的 <code>HlsCookieData</code> attach 一个读取器（见 <a href="05-http.html">05</a>）；在 MediaSource 体系里注册 schema <code>hls</code> / <code>hls.fmp4</code>，让 <code>getMediaList</code>、观看人数、无人观看事件都能正常工作。</p>
+
+<p>注册时机值得注意：<a class="src" data-path="src/Record/HlsMediaSource.cpp" data-line="114">registRing</a> 在第一次 <code>setIndexFile</code>（或 <code>setMpdFile</code>）时才调用 <code>regist()</code>。也就是说，<b>第一个切片结束、第一个 m3u8 写出之前，<code>hls</code> 这个 schema 的流是查不到的</b>。推流刚开始几秒内请求 hls.m3u8，HTTP 侧会先通过 <code>findAsync</code> 等流注册，再通过 <code>getIndexFile</code> 的回调等 m3u8 生成。</p>
+
+<p><code>hls_demand=1</code> 时由 <code>HlsRecorderBase</code> 控制是否切片：</p>
+
+<div class="code-title"><a class="src" data-path="src/Record/HlsRecorder.h" data-line="50">HlsRecorder.h:50</a> 观看人数变化与按需生成</div>
+<pre><code>    void onReaderChanged(MediaSource &amp;sender, int size) override {
+        // hls保留切片个数为0时代表为hls录制(不删除切片)，那么不管有无观看者都一直生成hls
+<span class="hl">        _enabled = _option.hls_demand ? (_hls-&gt;isLive() ? size : true) : true;</span>
+        if (!size &amp;&amp; _hls-&gt;isLive() &amp;&amp; _option.hls_demand) {
+            // hls直播时，如果无人观看就删除视频缓存，目的是为了防止视频跳跃
+            _clear_cache = true;
+        }
+        MediaSourceEventInterceptor::onReaderChanged(sender, size);
+    }
+
+    bool inputFrame(const Frame::Ptr &amp;frame) override {
+        if (_clear_cache &amp;&amp; _option.hls_demand) {
+            _clear_cache = false;
+            // 清空旧的m3u8/mpd索引文件于ts切片
+            _hls-&gt;clearCache();
+<span class="hl">            _hls-&gt;getMediaSource()-&gt;setIndexFile("");</span>
+            _hls-&gt;getMediaSource()-&gt;setMpdFile("");
+        }
+        if (_enabled || !_option.hls_demand) {
+            return Muxer::inputFrame(frame);
+        }
+        return false;
+    }</code></pre>
+
+<p>观众归零后，旧切片和 m3u8 被清掉，内存索引置空。下一个观众来时，<code>getIndexFile</code> 发现索引为空就挂起等待，从下一个关键帧重新开始切片。这就是注释里"防止视频跳跃"的意思：如果保留旧 m3u8，新观众会先看到一段几分钟前的画面，然后跳到现在。代价是新观众要等一个完整切片才能开始播放。</p>
+
+<h2>主流程二：HLS-fMP4 与 DASH</h2>
+
+<p><code>enable_hls_fmp4=1</code>（或 API <code>type=2</code>）时创建 <code>HlsFMP4Recorder</code>。它和 <code>HlsRecorder</code> 共用 <code>HlsRecorderBase</code> 和 <code>HlsMakerImp</code>，只是打包器换成 <code>MP4MuxerMemory</code>：</p>
+<ol class="steps">
+  <li><b>收集 codecs</b>：<code>addTrack</code> 时对每个已就绪的轨道调用 <a class="src" data-path="src/Record/DashCodec.h" data-line="36">getDashCodecString</a>，拼成 <code>avc1.640028,mp4a.40.2</code> 这样的字符串。H264 从 avcC 的 profile / 兼容位 / level 三个字节生成；H265 按 RFC 6381 从 hvcC 生成；AAC 取 AudioSpecificConfig 里的 object type。dash.js 用它做 <code>MediaSource.isTypeSupported()</code> 检查，写错了浏览器会直接拒绝播放。</li>
+  <li><b>写 init segment</b>：<code>addTrackCompleted</code> 取 <code>getInitSegment()</code>（<code>ftyp</code> + <code>moov</code>），交给 <code>HlsMaker::inputInitSegment</code>，写到 <code>init.mp4</code>（<a class="src" data-path="src/Record/HlsMakerImp.cpp" data-line="204"></a>）。</li>
+  <li><b>输出分片</b>：之后每输入一帧，<code>MP4MuxerMemory</code> 先把已写入的样本作为一个 <code>moof+mdat</code> 片段输出（见下面的代码），<code>onSegmentData</code> 把它交给 <code>HlsMaker::inputData</code>。HlsMaker 的切片逻辑和 TS 完全一样，只是一个切片文件里装的是若干个 <code>moof+mdat</code>，扩展名由 <code>fmp4SegExt</code> 决定（默认 <code>.mp4</code>）。</li>
+  <li><b>写 mpd</b>：每次切片结束，<a class="src" data-path="src/Record/HlsMaker.cpp" data-line="159">makeDashFile</a> 在同一目录生成 <code>dash.mpd</code>，用 <code>SegmentTimeline</code> 逐片写出真实时长，<code>Initialization</code> 指向同一个 <code>init.mp4</code>。TS 模式下这个函数直接返回。</li>
+</ol>
+
+<div class="code-title"><a class="src" data-path="src/Record/MP4Muxer.cpp" data-line="253">MP4Muxer.cpp:253</a> MP4MuxerMemory::inputFrame：每帧之前先吐出上一段</div>
+<pre><code>bool MP4MuxerMemory::inputFrame(const Frame::Ptr &amp;frame) {
+    if (_init_segment.empty()) {
+        // 尚未生成init segment
+        return false;
+    }
+
+    // flush切片
+<span class="hl">    saveSegment();</span>
+
+    auto data = _memory_file-&gt;getAndClearMemory();
+    if (!data.empty()) {
+        // 输出切片数据
+<span class="hl">        onSegmentData(std::move(data), _last_dst, _key_frame);</span>
+        _key_frame = false;
+    }
+
+    // only audio all frame is key frame
+    if (frame-&gt;keyFrame() || !haveVideo()) {
+        _key_frame = true;
+    }
+    if (frame-&gt;getTrackType() == TrackVideo || !haveVideo()) {
+        _last_dst = frame-&gt;dts();
+    }
+    return MP4MuxerInterface::inputFrame(frame);
+}</code></pre>
+
+<p><code>saveSegment()</code> 调的是 libmov 的 <code>mp4_writer_save_segment</code>（<a class="src" data-path="3rdpart/media-server/libmov/include/mp4-writer.h" data-line="109"></a>），把缓存的样本写成一个 <code>moof+mdat</code> 到 <code>MP4FileMemory</code>，再用 <code>getAndClearMemory</code> 整块取走。fMP4 的片段因此非常小（大约一帧一片），延迟低，代价是每片都有一个 <code>moof</code> 头的开销。</p>
+
+<p>DASH 的 mpd 生成里有不少针对 dash.js 的调校，代码注释写得很详细，这里只列结论：</p>
+<ul>
+  <li><b>时间轴锚点平滑修正</b>：<code>availabilityStartTime</code> 每次发布都要按墙钟修正，但每次最多修正流逝时间的 1/4，偏差超过 3 个分片才一次对齐（<a class="src" data-path="src/Record/HlsMaker.cpp" data-line="222"></a>）。一次性对齐会让播放器测到延迟跳变后变速追赶，形成周期性卡顿。</li>
+  <li><b>两次切片之间也刷新</b>：每写一段分片数据就调用 <a class="src" data-path="src/Record/HlsMaker.cpp" data-line="377">refreshDashFile</a>，最多每 500ms 只在内存里重新发布一次 mpd（<code>kDashRefreshMs</code>），让播放器的 live edge 平滑前进。</li>
+  <li><code>suggestedPresentationDelay</code> 取最大分片的 2 倍且不小于 4 秒；<code>minimumUpdatePeriod</code> 在 1～2 秒之间；直播时内嵌 <code>UTCTiming</code>，把播放器时钟对到服务器上。</li>
+  <li>HTTP 一侧，<code>/live/test/dash.mpd</code> 和 <code>hls.fmp4.m3u8</code> 找的是同一个 <code>hls.fmp4</code> 源（见 <a href="05-http.html">05</a>）。</li>
+</ul>
+
+<h2>主流程三：HTTP-TS 与 HTTP-fMP4 直播源</h2>
+
+<p>这两个直播源默认开启（<code>enable_ts=1</code>、<code>enable_fmp4=1</code>），结构和 HLS 录制器几乎对称，只是输出不进文件而进 <code>RingBuffer</code>：</p>
+
+<table>
+<tr><th></th><th>TS 直播</th><th>fMP4 直播</th></tr>
+<tr><td>打包器</td><td><a class="src" data-path="src/TS/TSMediaSourceMuxer.h" data-line="19">TSMediaSourceMuxer</a> : <code>MpegMuxer(false)</code></td><td><a class="src" data-path="src/FMP4/FMP4MediaSourceMuxer.h" data-line="19">FMP4MediaSourceMuxer</a> : <code>MP4MuxerMemory</code></td></tr>
+<tr><td>数据包</td><td><code>TSPacket</code>：一块 TS 数据 + 时间戳</td><td><code>FMP4Packet</code>：一个 <code>moof+mdat</code> 片段 + 时间戳</td></tr>
+<tr><td>何时注册 MediaSource</td><td>第一个包到达时（<a class="src" data-path="src/TS/TSMediaSource.h" data-line="112">createRing</a> 里直接 <code>regist()</code>）</td><td>拿到 init segment 时（<code>addTrackCompleted</code> → <code>setInitSegment</code>，<a class="src" data-path="src/FMP4/FMP4MediaSource.h" data-line="136"></a>）</td></tr>
+<tr><td>新播放器连上时</td><td>从 GOP 缓存开始收 TS 包</td><td>先发 init segment，再从 GOP 缓存开始收片段</td></tr>
+<tr><td>按需开关</td><td><code>ts_demand</code></td><td><code>fmp4_demand</code></td></tr>
+</table>
+
+<figure class="svg-fig">
+  <img src="assets/svg/06-ts-fmp4-live.svg" alt="MultiMediaSourceMuxer 把帧分给 TSMediaSourceMuxer 和 FMP4MediaSourceMuxer；前者经 MpegMuxer 打成 TSPacket 写入 TSMediaSource，后者经 MP4MuxerMemory 输出 moof+mdat 写入 FMP4MediaSource；HttpSession 在各自的 RingBuffer 上挂读取器">
+  <figcaption>图 2 · TS / fMP4 直播输出：两条线结构对称，区别在注册时机和 fMP4 的 init segment</figcaption>
+</figure>
+
+<div class="code-title"><a class="src" data-path="src/TS/TSMediaSourceMuxer.h" data-line="46">TSMediaSourceMuxer.h:46</a> 按需与写入</div>
+<pre><code>    void onReaderChanged(MediaSource &amp;sender, int size) override {
+<span class="hl">        _enabled = _option.ts_demand ? size : true;</span>
+        if (!size &amp;&amp; _option.ts_demand) {
+            _clear_cache = true;
+        }
+        MediaSourceEventInterceptor::onReaderChanged(sender, size);
+    }
+
+    bool inputFrame(const Frame::Ptr &amp;frame) override {
+        if (_clear_cache &amp;&amp; _option.ts_demand) {
+            _clear_cache = false;
+            _media_src-&gt;clearCache();
+        }
+        if (_enabled || !_option.ts_demand) {
+            return MpegMuxer::inputFrame(frame);
+        }
+        return false;
+    }
+    <span class="c">// ...</span>
+    void onWrite(std::shared_ptr&lt;toolkit::Buffer&gt; buffer, uint64_t timestamp, bool key_pos) override {
+        if (!buffer) {
+            return;
+        }
+        auto packet = std::make_shared&lt;TSPacket&gt;(std::move(buffer));
+        packet-&gt;time_stamp = timestamp;
+<span class="hl">        _media_src-&gt;onWrite(std::move(packet), key_pos);</span>
+    }</code></pre>
+
+<p><code>TSMediaSource::onWrite</code> 先进 <code>PacketCache</code> 做合并写（攒一小批再写进 <code>RingBuffer</code>，减少跨线程投递次数，机制见 <a href="01-mediasource.html">01</a>），<code>onFlush</code> 时 <code>_ring-&gt;write(list, _have_video ? key_pos : true)</code>：有视频时关键帧处开始新的 GOP 缓存，纯音频流每批都当关键帧，GOP 缓存始终只有最近一批。</p>
+
+<div class="callout tip"><div class="title">为什么 fMP4 源要等 init segment 才注册</div>
+<p>fMP4 播放器必须先拿到 init segment 才能解析后续片段。如果流在 init segment 生成前就注册，HTTP 侧找到流后 <code>getInitSegment()</code> 会返回空串，播放器拿到的第一个包就是片段，无法初始化解码器。TS 每个包都可独立解析，所以没有这个限制。</p></div>
+
+<h2>主流程四：MP4 录制</h2>
+
+<p><code>MP4Recorder</code> 本身不打包，它负责"什么时候换文件"和"文件写完后做什么"，打包交给每个文件各自的 <code>MP4Muxer</code>。</p>
+
+<figure class="svg-fig">
+  <img src="assets/svg/06-mp4-record.svg" alt="MP4Recorder::inputFrame 判断是否需要新文件，需要时 createFile 关闭旧文件并打开新的隐藏临时文件；旧 muxer 交给 WorkThreadPool 后台线程执行 closeMP4、检查大小、rename 为正式文件名并广播 kBroadcastRecordMP4">
+  <figcaption>图 3 · MP4 录制：流的线程里按时长和关键帧换文件，耗时的关闭、改名和事件放到后台线程</figcaption>
+</figure>
+
+<div class="code-title"><a class="src" data-path="src/Record/MP4Recorder.cpp" data-line="119">MP4Recorder.cpp:119</a> inputFrame：分文件的条件</div>
+<pre><code>bool MP4Recorder::inputFrame(const Frame::Ptr &amp;frame) {
+    auto stamp_inc = _delta_stamp[frame-&gt;getTrackType()].relativeStamp(frame-&gt;pts(), false);
+    //首个文件也必须等关键帧:MP4Muxer 会丢弃关键帧之前的帧，若在第一个（可能不是关键帧的）帧上就 createFile，会提前写入 start_time/文件名，
+    //导致入库的开始时间早于 MP4 实际可播放起点（时长从关键帧算起）
+<span class="hl">    bool need_new_file = !_muxer || stamp_inc &gt; int64_t(_max_second) * 1000;</span>
+<span class="hl">    if (need_new_file &amp;&amp; (!_have_video || frame-&gt;keyFrame())) {</span>
+        // 成立条件
+        // 1、_muxer为空
+        // 2、到了切片时间，并且只有音频
+        // 3、到了切片时间，有视频并且遇到视频的关键帧
+        createFile();
+        for (auto &amp;ref : _delta_stamp) {
+            ref.reset();
+        }
+    }
+
+    if (_muxer) {
+        // 生成mp4文件
+        return _muxer-&gt;inputFrame(frame);
+    }
+    return false;
+}</code></pre>
+
+<p>和 HLS 一样，<code>mp4_max_second</code> 也是"到时间后的下一个关键帧"才切。<a class="src" data-path="src/Record/MP4Recorder.cpp" data-line="43">createFile</a> 决定文件名：</p>
+<ul>
+  <li>目录：<code>{mp4_save_path}/record/{app}/{stream}/{YYYY-MM-DD}/</code>。</li>
+  <li>文件名：<code>{YYYY-MM-DD}-{HH-MM-SS}-{序号}.mp4</code>，序号从 0 开始，同一个 <code>MP4Recorder</code> 内递增。</li>
+  <li><b>写的时候用隐藏的临时名</b> <code>.{文件名}</code>，日志 <code>Open tmp mp4 file</code>（Trace 级别）。</li>
+  <li>播放 URL 记为 <code>record/{app}/{stream}/{日期}/{文件名}</code>，正好是 HTTP 路径。</li>
+</ul>
+
+<div class="code-title"><a class="src" data-path="src/Record/MP4Recorder.cpp" data-line="73">MP4Recorder.cpp:73</a> asyncClose：后台关闭、改名、发事件（节选）</div>
+<pre><code>void MP4Recorder::asyncClose() {
+    auto muxer = _muxer;
+    auto full_path_tmp = _full_path_tmp;
+    auto info = _info;
+    TraceL &lt;&lt; "Start close tmp mp4 file: " &lt;&lt; full_path_tmp;
+<span class="hl">    WorkThreadPool::Instance().getExecutor()-&gt;async([muxer, full_path_tmp, info]() mutable {</span>
+        info.time_len = muxer-&gt;getDuration() / 1000.0f;
+        // 关闭mp4可能非常耗时，所以要放在后台线程执行
+        TraceL &lt;&lt; "Closing tmp mp4 file: " &lt;&lt; full_path_tmp;
+        muxer-&gt;closeMP4();
+        TraceL &lt;&lt; "Closed tmp mp4 file: " &lt;&lt; full_path_tmp;
+        if (!full_path_tmp.empty()) {
+            // 获取文件大小
+            info.file_size = File::fileSize(full_path_tmp);
+            if (info.file_size &lt; 1024) {
+                // 录像文件太小，删除之
+                File::delete_file(full_path_tmp);
+                return;
+            }
+            // 临时文件名改成正式文件名，防止mp4未完成时被访问
+<span class="hl">            rename(full_path_tmp.data(), info.file_path.data());</span>
+        }
+        TraceL &lt;&lt; "Emit mp4 record event: " &lt;&lt; info.file_path;
+        // 触发mp4录制切片生成事件
+<span class="hl">        NOTICE_EMIT(BroadcastRecordMP4Args, Broadcast::kBroadcastRecordMP4, info);</span>
+    });
+}</code></pre>
+
+<p><code>MP4Muxer</code> 本身（<a class="src" data-path="src/Record/MP4Muxer.cpp" data-line="40">openMP4</a> / <a class="src" data-path="src/Record/MP4Muxer.cpp" data-line="47">createWriter</a>）用 <code>MP4FileDisk</code> 把文件句柄接给 libmov：</p>
+<ul>
+  <li><b>IO 回调</b>：libmov 不直接碰文件，而是通过 <code>mov_buffer_t</code> 的 read / write / seek / tell 四个回调（<a class="src" data-path="src/Record/MP4.cpp" data-line="23"></a>）。同一套代码换成 <code>MP4FileMemory</code> 就能写到内存，这正是 fMP4 直播和 HLS-fMP4 的做法。</li>
+  <li><b>写入格式</b>：<code>[record] enableFmp4=0</code> 时写普通 MP4（<code>mov_writer</code>）；为 1 时写 fMP4（<code>fmp4_writer</code>），见 <a class="src" data-path="3rdpart/media-server/libmov/include/mp4-writer.h" data-line="24">mp4_writer_create</a>。</li>
+  <li><b>fastStart</b>：为 1 时传 <code>MOV_FLAG_FASTSTART</code>，关闭文件时把 moov 挪到文件开头，方便边下载边播放；挪动要重写整个文件，所以更慢。</li>
+  <li><b>H264/H265 格式转换</b>：MP4 里的 NALU 用 4 字节长度前缀而不是起始码，<code>MP4MuxerInterface</code> 的合帧器按 <code>mp4_nal_size</code> 模式输出（<a class="src" data-path="src/Record/MP4Muxer.h" data-line="101"></a>）。</li>
+  <li><b>首帧必须是关键帧</b>：有视频时，第一个关键帧之前的帧全部丢弃（<a class="src" data-path="src/Record/MP4Muxer.cpp" data-line="108"></a>）；写 fMP4 时超过 200 个非关键帧会强制输出一个片段，防止 GOP 很长时内存一直涨（<a class="src" data-path="src/Record/MP4Muxer.cpp" data-line="123"></a>）。</li>
+  <li><b>时间戳从 0 开始</b>：每个轨道有一个 <code>Stamp</code> 对象做相对化和修正，<code>addTrack</code> 后调用 <code>stampSync</code> 让音视频对齐到同一起点。</li>
+</ul>
+
+<div class="callout warn"><div class="title">坑：断电或 kill -9 后留下打不开的隐藏文件</div>
+<p>普通 MP4 的 moov 在 <code>closeMP4</code> 时才写。如果 MediaServer 被强杀、板子断电，正在录的 <code>.xxxx.mp4</code> 没有 moov，而且仍是隐藏文件名，<code>getMP4RecordFile</code> 和目录点播都看不到它（<code>File::scanDir</code> 默认跳过以 <code>.</code> 开头的文件）。
+config.ini 对 <code>enableFmp4</code> 的说明是"启用的话，断电未完成录制的文件也能正常打开"——fMP4 每个片段自带索引。按代码推断，断电后文件名仍是 <code>.</code> 开头的临时名，需要手工改名。对于板子这种可能突然断电的场景，值得考虑打开 <code>enableFmp4</code>。</p></div>
+
+<h2>主流程五：MP4 点播</h2>
+
+<p>MP4 点播是反方向：把文件读成一路"流"，于是所有播放协议都能播放录像。触发点在 <code>MediaSource</code> 的查找函数里：</p>
+
+<div class="code-title"><a class="src" data-path="src/Common/MediaSource.cpp" data-line="384">MediaSource.cpp:384</a> 找不到流时尝试从 MP4 创建</div>
+<pre><code>    if(!ret &amp;&amp; from_mp4 &amp;&amp; schema != HLS_SCHEMA){
+        // 未找到媒体源，则读取mp4创建一个
+        // 播放hls不触发mp4点播(因为HLS也可以用于录像，不是纯粹的直播)
+<span class="hl">        ret = MediaSource::createFromMP4(schema, vhost, app, id);</span>
+    }</code></pre>
+
+<ol class="steps">
+  <li><b>校验 app</b>：<a class="src" data-path="src/Common/MediaSource.cpp" data-line="636">createFromMP4</a> 只接受 app 等于 <code>[record] appName</code>（默认 <code>record</code>）的请求，防止通过点播读取任意文件。</li>
+  <li><b>定位文件</b>：<code>MP4Reader</code> 没有显式路径时用 <code>{mp4_save_path}/{app}/{stream}</code>（<a class="src" data-path="src/Record/MP4Reader.cpp" data-line="41">setup</a>）。播放 <code>rtsp://板子/record/live/test/2026-12-24/x.mp4</code> 时，app 是 <code>record</code>，stream 是 <code>live/test/2026-12-24/x.mp4</code>，拼起来正是录制路径。</li>
+  <li><b>目录也能播</b>：路径是目录时，<a class="src" data-path="src/Record/MP4Demuxer.cpp" data-line="202">MultiMP4Demuxer::openMP4</a> 扫描其中所有 <code>.mp4</code>（递归、按文件名排序），把它们首尾拼成一条时间轴；也可以传用 <code>;</code> 分隔的文件列表。</li>
+  <li><b>建一路新流</b>：<code>MP4Reader</code> 创建自己的 <code>MultiMediaSourceMuxer</code>，并关掉 <code>enable_mp4</code>、<code>enable_hls</code>、<code>enable_hls_fmp4</code>（<a class="src" data-path="src/Record/MP4Reader.cpp" data-line="23"></a>），避免点播时又把录像录一遍。</li>
+  <li><b>按节奏读</b>：<a class="src" data-path="src/Record/MP4Reader.cpp" data-line="130">startReadMP4</a> 先一直读到所有轨道就绪，然后在后台线程池的 poller 上开一个 <code>sampleMS</code>（默认 500ms）的定时器。</li>
+  <li><b>无人观看自动关闭</b>：app 是 <code>record</code> 的流没人看时不发"无人观看"事件，而是直接关闭（<a class="src" data-path="src/Common/MediaSource.cpp" data-line="715"></a>）。</li>
+</ol>
+
+<figure class="svg-fig">
+  <img src="assets/svg/06-mp4-vod.svg" alt="播放 record 下的 URL 时 find_l 找不到流，createFromMP4 校验 app 后创建 MP4Reader 并 startReadMP4；后台 poller 的定时器每 sampleMS 调 readSample，从 MultiMP4Demuxer 读帧送进新的 MultiMediaSourceMuxer，seek、倍速、暂停改变当前时刻，读到文件尾时循环或停止">
+  <figcaption>图 4 · MP4 点播：查找失败时从文件创建一路流，之后由定时器按“当前播放时刻”往外送帧</figcaption>
+</figure>
+
+<div class="code-title"><a class="src" data-path="src/Record/MP4Reader.cpp" data-line="80">MP4Reader.cpp:80</a> readSample：读到"当前播放时刻"为止</div>
+<pre><code>bool MP4Reader::readSample() {
+    if (_paused) {
+        // 确保暂停时，时间轴不走动
+        _seek_ticker.resetTime();
+        return true;
+    }
+
+    bool keyFrame = false;
+    bool eof = false;
+<span class="hl">    while (!eof &amp;&amp; _last_dts &lt; getCurrentStamp()) {</span>
+        auto frame = _demuxer-&gt;readFrame(keyFrame, eof);
+        if (!frame) {
+            continue;
+        }
+        _last_dts = frame-&gt;dts();
+        if (_muxer) {
+            _muxer-&gt;inputFrame(frame);
+        }
+    }
+
+    GET_CONFIG(bool, file_repeat, Record::kFileRepeat);
+    if (eof &amp;&amp; (file_repeat || _file_repeat)) {
+        // 需要从头开始看
+        seekTo(0);
+        return true;
+    }
+
+    return !eof;
+}</code></pre>
+
+<p>"当前播放时刻"是 <code>_seek_to + 是否未暂停 × 速度 × 自上次 seek 以来的毫秒数</code>（<a class="src" data-path="src/Record/MP4Reader.cpp" data-line="171"></a>）。每 500ms 醒来一次，把 dts 落后于当前时刻的帧全部送出，所以下游每 500ms 收到一批帧，再由各协议的发送节奏摊平。调小 <code>sampleMS</code> 更平滑，调大更省 CPU。</p>
+
+<p>点播控制都通过 <code>MediaSourceEvent</code> 接口暴露，HTTP API 和 RTSP 的 PLAY/PAUSE（带 Range / Scale）最终都调到这里：</p>
+<ul>
+  <li><b>seek</b>（<a class="src" data-path="src/Record/MP4Reader.cpp" data-line="220"></a>）：先让 demuxer seek，再往后读到下一个关键帧或配置帧，从那里开始输出，保证 seek 后第一帧可解码。</li>
+  <li><b>倍速</b>（<a class="src" data-path="src/Record/MP4Reader.cpp" data-line="201"></a>）：允许 0.1～20 倍，超出范围返回失败。</li>
+  <li><b>读帧</b>（<a class="src" data-path="src/Record/MP4Demuxer.cpp" data-line="141">makeFrame</a>）：把 MP4 里的 4 字节长度前缀原地改回 <code>00 00 00 01</code> 起始码，并对畸形长度做了边界检查。</li>
+</ul>
+
+<p>除了"播放 record/ 下的 URL"这种隐式点播，还可以用 API <code>loadMP4File</code> 显式加载任意路径的 MP4，指定 vhost/app/stream、是否循环、起始位置和倍速（<a class="src" data-path="server/WebApi.cpp" data-line="2390"></a>）。</p>
+
+<h2>怎样开启录制</h2>
+
+<p>有三条路，都落到同一个地方：<code>MultiMediaSourceMuxer</code> 的 <code>_hls</code> / <code>_mp4</code> 等成员是否存在。</p>
+<table>
+<tr><th>方式</th><th>作用范围</th><th>代码</th></tr>
+<tr><td>config.ini <code>[protocol]</code> 的 <code>enable_hls</code>、<code>enable_mp4</code> 等</td><td>之后新建的每一路流</td><td>构造函数按 <code>ProtocolOption</code> 创建（<a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="253"></a>）</td></tr>
+<tr><td><code>on_publish</code> hook 的返回 JSON 里带 <code>enable_mp4</code> 等字段</td><td>这一路推流</td><td>返回值转成 <code>ProtocolOption</code>（<a class="src" data-path="server/WebHook.cpp" data-line="404"></a>），见 <a href="12-mediaserver.html">12</a></td></tr>
+<tr><td>HTTP API <code>startRecord</code> / <code>stopRecord</code></td><td>一路已存在的流，运行时开关</td><td><a class="src" data-path="server/WebApi.cpp" data-line="1847"></a> → <code>MediaSource::setupRecord</code> → <code>MultiMediaSourceMuxer::setupRecord</code></td></tr>
+</table>
+
+<div class="code-title"><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="334">MultiMediaSourceMuxer.cpp:334</a> setupRecord（节选）</div>
+<pre><code>bool MultiMediaSourceMuxer::setupRecord(MediaSource &amp;sender, Recorder::type type, bool start, const string &amp;custom_path, size_t max_second) {
+<span class="hl">    CHECK(getOwnerPoller(MediaSource::NullMediaSource())-&gt;isCurrentThread(), "Can only call setupRecord in it's owner poller");</span>
+    <span class="c">// ... mp4_as_player 时在函数退出前触发一次 onReaderChanged</span>
+    switch (type) {
+        <span class="c">// ... type_hls / type_hls_fmp4 / type_fmp4 / type_ts 结构相同</span>
+        case Recorder::type_mp4 : {
+            if (start &amp;&amp; !_mp4) {
+                // 开始录制
+                _option.mp4_save_path = custom_path;
+                _option.mp4_max_second = max_second;
+<span class="hl">                _mp4 = makeRecorder(type);</span>
+            } else if (!start &amp;&amp; _mp4) {
+                // 停止录制
+<span class="hl">                _mp4 = nullptr;</span>
+            }
+            return true;
+        }
+        <span class="c">// ...</span>
+        default : return false;
+    }
+}</code></pre>
+
+<ul>
+  <li><b>必须在流的 owner poller 线程调用</b>，所以 <code>WebApi.cpp</code> 先 <code>src-&gt;getOwnerPoller()-&gt;async(...)</code> 再调用。</li>
+  <li><b>开始录制</b>由 <a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="165">makeRecorder</a> 完成：创建录制器、加入所有轨道、<code>addTrackCompleted</code>，再把 <code>_ring</code> 里缓存的 GOP 灌进去。所以开始录制的文件是从最近一个关键帧开始的，而不是从下一个关键帧，开头不会缺画面。</li>
+  <li><b>停止录制</b>就是把成员置空：<code>MP4Recorder</code> 析构 → <code>closeFile</code> → 后台关闭、改名、发事件；<code>HlsRecorder</code> 析构 → 写带 <code>ENDLIST</code> 的 m3u8，直播模式下延时删除。</li>
+  <li><code>custom_path</code> 为空时用配置里的路径（<code>getRecordPath</code> 里判断）；<code>max_second</code> 为 0 时用 <code>mp4_max_second</code>（<a class="src" data-path="src/Record/MP4Recorder.cpp" data-line="31"></a>）。</li>
+  <li>同一类型重复 <code>startRecord</code> 不会重新开始（<code>start &amp;&amp; !_mp4</code>），也不会更新参数。</li>
+  <li><code>mp4_as_player=1</code> 时 MP4 录制算一个观众（<code>isEnabled</code> 里 <code>_mp4</code> 也参与判断，<a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="931"></a>），录制期间流不会因"无人观看"被关闭。</li>
+</ul>
+
+<p>另有 <code>startRecordTask</code>（<a class="src" data-path="server/WebApi.cpp" data-line="1865"></a>）做"事件录像"：<a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="424">MultiMediaSourceMuxer::startRecord</a> 从 GOP 缓存里取出 <code>back_ms</code> 之前的历史帧（只能回溯 GOP 缓存里有的部分），再往后录 <code>forward_ms</code>，写成一个单独的 MP4。它要求 <code>_ring</code> 存在，否则抛 <code>frame gop cache disabled</code>。</p>
+
+<h2>关键实现细节</h2>
+
+<h3>为什么先 flush 切片再写 m3u8</h3>
+<p><code>flushLastSegment</code> 先调用 <code>onFlushLastSegment</code>（关闭并 flush 切片文件），再写 m3u8。反过来的话，播放器可能在 m3u8 里看到一个新切片，立刻去下载，而这个切片的最后一部分还在 <code>setvbuf</code> 的缓冲里没落盘，下载到的是一个截断的 TS 文件，表现为偶发的花屏或卡顿。</p>
+
+<h3>为什么 MP4 先写隐藏临时文件</h3>
+<p>普通 MP4 写完之前不可播放。如果用正式文件名写，<code>getMP4RecordFile</code> 会把它列出来，HTTP 下载会拿到一个没有 moov 的文件，目录点播也会把它拼进时间轴然后打不开。用 <code>.</code> 开头的临时名，<code>scanDir</code> 默认会跳过它；关闭完成后 <code>rename</code> 是原子操作，外部看到的文件要么不存在，要么完整。<code>deleteRecordDirectory</code> 在流正在录制时也专门跳过路径里带 <code>/.</code> 的文件（<a class="src" data-path="server/WebApi.cpp" data-line="2032"></a>）。</p>
+
+<h3>为什么关闭 MP4 放到后台线程</h3>
+<p><code>closeMP4</code> 要写 moov（几小时的录像 moov 可达几 MB），<code>fastStart=1</code> 时还要把整个文件往后挪。这些都在流的 poller 线程里做的话，会卡住同一线程上的所有推流和播放。<code>asyncClose</code> 把 <code>muxer</code> 的 <code>shared_ptr</code> 拷进 lambda，交给 <code>WorkThreadPool</code>，录制器本身立刻可以创建下一个文件。<code>on_record_mp4</code> 事件因此也是从后台线程发出的。</p>
+
+<h3>按需生成为什么要"清缓存"</h3>
+<p>HLS、TS、fMP4 三个按需开关（<code>*_demand</code>）的实现都是同一个模式：观众归零时只设一个 <code>_clear_cache</code> 标记，等下一帧到来时在 <code>inputFrame</code> 里清空 GOP 缓存或切片。不在 <code>onReaderChanged</code> 里直接清，是因为它可能在别的线程被调用，而缓存只能在写入线程里动。清掉旧数据的原因是：停止打包期间缓存里留着的是很久以前的 GOP，新观众连上来如果先收到它，会看到旧画面再跳到当前画面。<code>isEnabled()</code> 在 <code>_clear_cache</code> 未处理时仍返回 true，保证这一帧能进来把缓存清掉。</p>
+
+<h3>HLS 的 m3u8 为什么从内存返回</h3>
+<p>m3u8 每个切片周期就重写一次。如果 HTTP 从磁盘读，可能读到正在写的半个文件（HLS 文件也因此不用共享 mmap）。<code>HlsMakerImp::onWriteHls</code> 写完文件后同时 <code>setIndexFile</code>，HTTP 侧优先返回这份内存副本，磁盘上的 m3u8 只在找不到 <code>HlsMediaSource</code> 时兜底（见 <a href="05-http.html">05</a>）。</p>
+
+<h2>与其他篇的关系</h2>
+<table>
+<tr><th>篇</th><th>关系</th></tr>
+<tr><td><a href="01-mediasource.html">01 流的骨架</a></td><td>本篇所有录制器都是 <code>MultiMediaSourceMuxer</code> 的成员；<code>ProtocolOption</code>、<code>MediaSink</code> 就绪机制、<code>PacketCache</code> 合并写、无人观看关闭都在 01</td></tr>
+<tr><td><a href="02-frame-track-codec.html">02 帧与编码</a></td><td><code>FrameMerger</code>、<code>getMpegIdByCodec</code>、<code>getMovIdByCodec</code>、轨道的 extra data（avcC / hvcC / AudioSpecificConfig）</td></tr>
+<tr><td><a href="03-rtsp.html">03 RTSP</a></td><td>你的 gst 推流从这里进来；MP4 点播用 RTSP 播放时，PLAY 的 Range / Scale 会调用 <code>MP4Reader</code> 的 seek / 倍速</td></tr>
+<tr><td><a href="04-rtmp-flv.html">04 RTMP 与 FLV</a></td><td>FLV 点播录像（<code>.mp4.live.flv</code>）走 RTMP 源</td></tr>
+<tr><td><a href="05-http.html">05 HTTP</a></td><td>m3u8 / 切片 / 录像文件的 HTTP 发送、HLS 观看人数统计、<code>.live.ts</code> 和 <code>.live.mp4</code> 怎么挂到本篇的两个直播源上</td></tr>
+<tr><td><a href="07-rtp-gb28181.html">07 RTP / GB28181</a></td><td><code>MpegMuxer(true)</code> 的 PS 模式用于 RTP 级联发送；收 PS/TS 流的解复用是反方向</td></tr>
+<tr><td><a href="08-player-pusher.html">08 拉流与代理</a></td><td>拉流代理建出的流同样经过 <code>MultiMediaSourceMuxer</code>，可以录制；拉 HLS 用的 <code>HlsPlayer</code> 在 05</td></tr>
+<tr><td><a href="09-webrtc.html">09 WebRTC</a></td><td>没有直接依赖</td></tr>
+<tr><td><a href="10-srt.html">10 SRT</a></td><td>SRT 承载 TS，收流侧的 TS 解复用与本篇打包方向相反</td></tr>
+<tr><td><a href="11-c-api.html">11 C API</a></td><td><code>mk_recorder_*</code>、<code>mk_media</code> 写入的帧同样会被录制</td></tr>
+<tr><td><a href="12-mediaserver.html">12 主程序</a></td><td><code>startRecord</code>、<code>getMP4RecordFile</code>、<code>loadMP4File</code> 等 API，<code>on_record_mp4</code>、<code>on_record_ts</code>、<code>on_publish</code> hook</td></tr>
+</table>
+
+<h2>配置项</h2>
+<p>默认值以 <code>conf/config.ini</code> 为准，与 <code>src/Common/config.cpp</code> 一致。<code>[protocol]</code> 段的值会被拷进每一路流的 <code>ProtocolOption</code>，改了只对之后新建的流生效。</p>
+<table>
+<tr><th>键</th><th>默认</th><th>作用</th><th>在哪里读</th></tr>
+<tr><td><code>protocol.enable_hls</code></td><td>1</td><td>生成 TS 切片 HLS</td><td><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="253"></a></td></tr>
+<tr><td><code>protocol.enable_hls_fmp4</code></td><td>0</td><td>生成 fMP4 切片 HLS 和 DASH</td><td><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="256"></a></td></tr>
+<tr><td><code>protocol.enable_mp4</code></td><td>0</td><td>MP4 录制</td><td><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="259"></a></td></tr>
+<tr><td><code>protocol.enable_ts</code></td><td>1</td><td>HTTP-TS / WS-TS 直播源</td><td><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="262"></a></td></tr>
+<tr><td><code>protocol.enable_fmp4</code></td><td>1</td><td>HTTP-fMP4 / WS-fMP4 直播源</td><td><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="265"></a></td></tr>
+<tr><td><code>protocol.mp4_as_player</code></td><td>0</td><td>MP4 录制是否算一个观众</td><td><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="337"></a></td></tr>
+<tr><td><code>protocol.mp4_max_second</code></td><td>3600</td><td>MP4 单文件最长秒数（到时后在下一个关键帧切）</td><td><a class="src" data-path="src/Record/MP4Recorder.cpp" data-line="30"></a></td></tr>
+<tr><td><code>protocol.mp4_save_path</code></td><td>./www</td><td>MP4 录像根目录（其下还有 <code>record/</code>），也是点播查找目录</td><td><a class="src" data-path="src/Record/Recorder.cpp" data-line="45"></a></td></tr>
+<tr><td><code>protocol.hls_save_path</code></td><td>./www</td><td>HLS 文件根目录</td><td><a class="src" data-path="src/Record/Recorder.cpp" data-line="30"></a></td></tr>
+<tr><td><code>protocol.hls_demand</code> / <code>ts_demand</code> / <code>fmp4_demand</code></td><td>0</td><td>有人播放才打包；<code>segNum=0</code> 时 HLS 不受 <code>hls_demand</code> 影响</td><td><a class="src" data-path="src/Record/HlsRecorder.h" data-line="53"></a></td></tr>
+<tr><td><code>hls.segDur</code></td><td>2</td><td>切片最短秒数（实际在之后的关键帧切）</td><td><a class="src" data-path="src/Record/HlsRecorder.h" data-line="29"></a></td></tr>
+<tr><td><code>hls.segNum</code></td><td>3</td><td>m3u8 列出的切片数；0 表示录制模式（不删、全量列出）</td><td><a class="src" data-path="src/Record/HlsRecorder.h" data-line="26"></a></td></tr>
+<tr><td><code>hls.segRetain</code></td><td>5</td><td>移出 m3u8 后在磁盘上多保留的切片数</td><td><a class="src" data-path="src/Record/HlsMaker.cpp" data-line="445"></a></td></tr>
+<tr><td><code>hls.segDelay</code></td><td>0</td><td>大于 0 时额外生成 <code>hls_delay.m3u8</code></td><td><a class="src" data-path="src/Record/HlsMaker.cpp" data-line="475"></a></td></tr>
+<tr><td><code>hls.segKeep</code></td><td>0</td><td>m3u8 仍为直播窗口，但切片全部保留，并按小时生成 vod.m3u8</td><td><a class="src" data-path="src/Record/HlsRecorder.h" data-line="27"></a></td></tr>
+<tr><td><code>hls.fastRegister</code></td><td>0</td><td>第一个切片只含一个 GOP，加快首个 m3u8 生成</td><td><a class="src" data-path="src/Record/HlsMaker.cpp" data-line="454"></a></td></tr>
+<tr><td><code>hls.deleteDelaySec</code></td><td>10</td><td>直播 HLS 结束后延时删除文件的秒数</td><td><a class="src" data-path="src/Record/HlsMakerImp.cpp" data-line="96"></a></td></tr>
+<tr><td><code>hls.broadcastRecordTs</code></td><td>0</td><td>每个切片完成时发 <code>on_record_ts</code></td><td><a class="src" data-path="src/Record/HlsMakerImp.cpp" data-line="270"></a></td></tr>
+<tr><td><code>hls.fileBufSize</code></td><td>65536</td><td>写切片的 stdio 缓冲大小</td><td><a class="src" data-path="src/Record/HlsRecorder.h" data-line="28"></a></td></tr>
+<tr><td><code>hls.fmp4SegExt</code></td><td>.mp4</td><td>fMP4 切片扩展名，可改成 <code>.m4s</code>；init 段固定叫 init.mp4</td><td><a class="src" data-path="src/Record/HlsMakerImp.cpp" data-line="44"></a></td></tr>
+<tr><td><code>hls.programDateTime</code></td><td>0</td><td>m3u8 中写 <code>#EXT-X-PROGRAM-DATE-TIME</code></td><td><a class="src" data-path="src/Record/HlsMaker.cpp" data-line="487"></a></td></tr>
+<tr><td><code>record.appName</code></td><td>record</td><td>MP4 录像目录名和点播 app 名</td><td><a class="src" data-path="src/Common/MediaSource.cpp" data-line="637"></a></td></tr>
+<tr><td><code>record.fileBufSize</code></td><td>65536</td><td>写 MP4 的 stdio 缓冲大小</td><td><a class="src" data-path="src/Record/MP4.cpp" data-line="92"></a></td></tr>
+<tr><td><code>record.sampleMS</code></td><td>500</td><td>MP4 点播每次读取的时间跨度（毫秒）</td><td><a class="src" data-path="src/Record/MP4Reader.cpp" data-line="131"></a></td></tr>
+<tr><td><code>record.fastStart</code></td><td>0</td><td>关闭 MP4 时把 moov 挪到文件头</td><td><a class="src" data-path="src/Record/MP4Muxer.cpp" data-line="48"></a></td></tr>
+<tr><td><code>record.fileRepeat</code></td><td>0</td><td>MP4 点播到结尾后从头循环</td><td><a class="src" data-path="src/Record/MP4Reader.cpp" data-line="101"></a></td></tr>
+<tr><td><code>record.enableFmp4</code></td><td>0</td><td>MP4 录制写成 fMP4，未正常关闭的文件也能打开</td><td><a class="src" data-path="src/Record/MP4Muxer.cpp" data-line="49"></a></td></tr>
+<tr><td><code>hook.on_record_mp4</code> / <code>on_record_ts</code></td><td>空</td><td>MP4 文件完成 / HLS 切片完成的回调</td><td><a class="src" data-path="server/WebHook.cpp" data-line="629"></a>、<a class="src" data-path="server/WebHook.cpp" data-line="645"></a></td></tr>
+</table>
+
+<h2>动手验证</h2>
+<p>前提：gst 正在向 <code>rtsp://127.0.0.1:554/live/test</code> 推流，Mac 上访问 <code>192.168.1.63:8080</code>。板子上的根目录是 <code>/userdata/zlm</code>，secret 用 <code>grep -m1 ^secret= /userdata/zlm/config.ini</code> 查。下面的 <code>2026-12-24</code> 换成板子当天的日期。</p>
+
+<h3>HLS 文件和 m3u8</h3>
+<pre><code><span class="c"># 板子上看 HLS 目录（enable_hls 默认开启）</span>
+adb shell 'ls -R /userdata/zlm/www/live/test | head -20'
+adb shell 'cat /userdata/zlm/www/live/test/hls.m3u8'
+
+<span class="c"># Mac 上隔几秒取两次，观察 MEDIA-SEQUENCE 递增、切片名变化、EXTINF 与 GOP 的关系</span>
+curl -s http://192.168.1.63:8080/live/test/hls.m3u8
+<span class="c"># 预期类似：
+# #EXTM3U
+# #EXT-X-VERSION:4
+# #EXT-X-ALLOW-CACHE:NO
+# #EXT-X-TARGETDURATION:2
+# #EXT-X-MEDIA-SEQUENCE:120
+# #EXTINF:2.000,
+# 2026-12-24/10/05-30_120.ts
+# ...</span>
+
+<span class="c"># 停止推流后约 10 秒（deleteDelaySec），目录被清空</span></code></pre>
+
+<h3>运行时开启 MP4 录制</h3>
+<pre><code><span class="c"># type=1 是 MP4；max_second=60 让它一分钟切一个文件</span>
+curl -s "http://192.168.1.63:8080/index/api/startRecord?secret=你的secret&amp;type=1&amp;vhost=__defaultVhost__&amp;app=live&amp;stream=test&amp;max_second=60"
+curl -s "http://192.168.1.63:8080/index/api/isRecording?secret=你的secret&amp;type=1&amp;vhost=__defaultVhost__&amp;app=live&amp;stream=test"
+
+<span class="c"># 录制中：只有一个 . 开头的临时文件</span>
+adb shell 'ls -la /userdata/zlm/www/record/live/test/2026-12-24/'
+<span class="c"># 一分钟后（到下一个关键帧）：出现 2026-12-24-HH-MM-SS-0.mp4，新的临时文件 ...-1.mp4 开始写</span>
+
+<span class="c"># 列出日期目录、某天的文件</span>
+curl -s "http://192.168.1.63:8080/index/api/getMP4RecordFile?secret=你的secret&amp;vhost=__defaultVhost__&amp;app=live&amp;stream=test"
+curl -s "http://192.168.1.63:8080/index/api/getMP4RecordFile?secret=你的secret&amp;vhost=__defaultVhost__&amp;app=live&amp;stream=test&amp;period=2026-12-24"
+
+<span class="c"># 停止：当前临时文件在后台关闭并改名</span>
+curl -s "http://192.168.1.63:8080/index/api/stopRecord?secret=你的secret&amp;type=1&amp;vhost=__defaultVhost__&amp;app=live&amp;stream=test"</code></pre>
+
+<h3>播放录像</h3>
+<pre><code><span class="c"># 1. 直接下载文件（走 05 的静态文件服务）</span>
+curl -O http://192.168.1.63:8080/record/live/test/2026-12-24/文件名.mp4
+
+<span class="c"># 2. 点播：同一路径用流协议播放，会触发 MP4Reader</span>
+ffplay rtsp://192.168.1.63:554/record/live/test/2026-12-24/文件名.mp4
+ffplay http://192.168.1.63:8080/record/live/test/2026-12-24/文件名.mp4.live.flv
+
+<span class="c"># 3. 整个日期目录拼成一条时间轴点播</span>
+ffplay rtsp://192.168.1.63:554/record/live/test/2026-12-24
+
+<span class="c"># 点播流在 getMediaList 里 app 是 record，关掉 ffplay 后约 streamNoneReaderDelayMS（默认 20 秒）自动关闭</span>
+curl -s "http://192.168.1.63:8080/index/api/getMediaList?secret=你的secret&amp;app=record"</code></pre>
+
+<h3>HLS-fMP4 / DASH 与两个直播源</h3>
+<pre><code><span class="c"># type=2 在运行时打开 hls.fmp4（同时得到 dash.mpd）</span>
+curl -s "http://192.168.1.63:8080/index/api/startRecord?secret=你的secret&amp;type=2&amp;vhost=__defaultVhost__&amp;app=live&amp;stream=test"
+curl -s http://192.168.1.63:8080/live/test/hls.fmp4.m3u8      <span class="c"># 有 #EXT-X-VERSION:7 和 #EXT-X-MAP:URI="init.mp4"</span>
+curl -s http://192.168.1.63:8080/live/test/dash.mpd           <span class="c"># Representation 上有 codecs="avc1...."</span>
+ffplay http://192.168.1.63:8080/live/test/hls.fmp4.m3u8
+
+<span class="c"># HTTP-TS / HTTP-fMP4 直播源（schema ts / fmp4），在 getMediaList 里能看到</span>
+curl -s "http://192.168.1.63:8080/index/api/getMediaList?secret=你的secret&amp;app=live&amp;stream=test"
+ffplay http://192.168.1.63:8080/live/test.live.ts
+ffplay http://192.168.1.63:8080/live/test.live.mp4</code></pre>
+
+<h3>日志关键字</h3>
+<p>日志在 <code>/userdata/zlm/log/</code>。MP4 录制的几条关键日志是 Trace 级别，而 MediaServer 默认日志级别是 Debug（<a class="src" data-path="server/main.cpp" data-line="143"></a>），需要用 <code>-l 0</code> 启动才能看到（一键脚本会把参数透传给 MediaServer）。</p>
+<table>
+<tr><th>关键字</th><th>级别</th><th>含义</th><th>出处</th></tr>
+<tr><td><code>Timestamp reduce</code></td><td>Warn</td><td>HLS 输入时间戳回退，切片重新计时</td><td><a class="src" data-path="src/Record/HlsMaker.cpp" data-line="408"></a></td></tr>
+<tr><td><code>Create file failed</code> / <code>Create hls file failed</code></td><td>Warn</td><td>切片或 m3u8 写不进去（目录权限、磁盘满）</td><td><a class="src" data-path="src/Record/HlsMakerImp.cpp" data-line="187"></a>、<a class="src" data-path="src/Record/HlsMakerImp.cpp" data-line="243"></a></td></tr>
+<tr><td><code>Open tmp mp4 file</code></td><td>Trace</td><td>开始写一个新的 MP4</td><td><a class="src" data-path="src/Record/MP4Recorder.cpp" data-line="60"></a></td></tr>
+<tr><td><code>Start close tmp mp4 file</code> / <code>Closed tmp mp4 file</code></td><td>Trace</td><td>后台关闭 MP4 的开始和结束，两条之间的间隔就是写 moov 的耗时</td><td><a class="src" data-path="src/Record/MP4Recorder.cpp" data-line="77"></a></td></tr>
+<tr><td><code>Emit mp4 record event</code></td><td>Trace</td><td>改名完成，即将发 <code>on_record_mp4</code></td><td><a class="src" data-path="src/Record/MP4Recorder.cpp" data-line="99"></a></td></tr>
+<tr><td><code>Unsupported codec</code></td><td>Warn</td><td>某个轨道的编码无法封装进 TS 或 MP4</td><td><a class="src" data-path="src/Record/MPEG.cpp" data-line="36"></a>、<a class="src" data-path="src/Record/MP4Muxer.cpp" data-line="179"></a></td></tr>
+<tr><td><code>MP4点播无人观看,自动关闭</code></td><td>Warn</td><td>点播流无人观看被关闭</td><td><a class="src" data-path="src/Common/MediaSource.cpp" data-line="715"></a></td></tr>
+<tr><td><code>mp4 save path</code></td><td>Trace</td><td><code>startRecordTask</code> 的输出路径</td><td><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="438"></a></td></tr>
+</table>
+
+<h2>读源码建议顺序</h2>
+<ol class="steps">
+  <li><a class="src" data-path="src/Record/Recorder.cpp" data-line="63">Recorder::createRecorder</a> 和 <a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="235">MultiMediaSourceMuxer 构造函数</a>：先知道有哪些输出、谁创建它们。</li>
+  <li><a class="src" data-path="src/Record/MPEG.cpp" data-line="47">MpegMuxer::inputFrame</a> → <a class="src" data-path="src/Record/HlsRecorder.h" data-line="108">HlsRecorder::onWrite</a> → <a class="src" data-path="src/Record/HlsMaker.cpp" data-line="403">HlsMaker::inputData</a> → <a class="src" data-path="src/Record/HlsMaker.cpp" data-line="453">addNewSegment</a> → <a class="src" data-path="src/Record/HlsMaker.cpp" data-line="474">flushLastSegment</a>：HLS 主线。</li>
+  <li><a class="src" data-path="src/Record/HlsMakerImp.cpp" data-line="156">HlsMakerImp::onOpenSegment</a>、<a class="src" data-path="src/Record/HlsMakerImp.cpp" data-line="74">clearCache</a>：文件布局和清理。</li>
+  <li><a class="src" data-path="src/Record/HlsMediaSource.cpp" data-line="114">HlsMediaSource::registRing</a>，再回到 <a href="05-http.html">05</a> 的 HLS 部分串起来。</li>
+  <li><a class="src" data-path="src/TS/TSMediaSourceMuxer.h" data-line="19">TSMediaSourceMuxer</a> 和 <a class="src" data-path="src/FMP4/FMP4MediaSourceMuxer.h" data-line="19">FMP4MediaSourceMuxer</a>：对照 HlsRecorder 看"同一个打包器，另一种去向"。</li>
+  <li><a class="src" data-path="src/Record/MP4Muxer.cpp" data-line="100">MP4MuxerInterface::inputFrame</a>、<a class="src" data-path="src/Record/MP4Muxer.cpp" data-line="253">MP4MuxerMemory::inputFrame</a>、<a class="src" data-path="src/Record/MP4.cpp" data-line="23">MP4.cpp 的 IO 回调</a>。</li>
+  <li><a class="src" data-path="src/Record/MP4Recorder.cpp" data-line="119">MP4Recorder::inputFrame</a> → <a class="src" data-path="src/Record/MP4Recorder.cpp" data-line="73">asyncClose</a>。</li>
+  <li><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="334">setupRecord</a> 和 <a class="src" data-path="server/WebApi.cpp" data-line="1847">startRecord API</a>：怎么在运行时开关。</li>
+  <li><a class="src" data-path="src/Common/MediaSource.cpp" data-line="636">createFromMP4</a> → <a class="src" data-path="src/Record/MP4Reader.cpp" data-line="130">MP4Reader::startReadMP4</a> → <a class="src" data-path="src/Record/MP4Reader.cpp" data-line="80">readSample</a>：点播。</li>
+  <li>最后再看 <a class="src" data-path="src/Record/HlsMaker.cpp" data-line="159">makeDashFile</a>，它和 dash.js 的行为强相关，可以单独作为一个专题读。</li>
+</ol>
+
+</main>
+</body>
+</html>

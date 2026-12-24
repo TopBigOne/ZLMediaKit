@@ -1,0 +1,898 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>流的骨架：MediaSource 与 Muxer · zl 源码导读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+
+<h1>流的骨架：MediaSource 与 Muxer</h1>
+<div class="page-meta">对应代码：<code>master@d6ee9d41</code> · 涉及目录：<code>src/Common/</code>（另引用 <code>src/Rtsp/</code>、<code>src/Rtmp/</code>、<code>server/</code> 中的调用点）</div>
+
+<p class="lead">
+在 ZLMediaKit（zl）里，"一路流"不是一个对象，而是一组对象：每种输出协议（rtsp、rtmp、ts、fmp4、hls……）各有一个 <code>MediaSource</code>，按 <code>schema/vhost/app/stream</code> 挂在一张全局注册表上，播放器就靠这张表找流。
+把这些源串起来的是 <code>MultiMediaSourceMuxer</code>：任何协议推进来的数据先被解成 <code>Frame</code>，再由它分发给各协议的打包器，所以"RTSP 推、RTMP / HTTP-FLV / HLS 拉"不需要两两写转换代码。
+本页讲 <code>src/Common/</code> 这一层：注册表与查找、事件职责链、Track 就绪判定、转协议复用器、时间戳修正、合并写和配置机制。帧和编码格式本身放在 <a href="02-frame-track-codec.html">02 帧、轨道与编码插件</a>。
+</p>
+
+<h2>这一块负责什么</h2>
+
+<p>按职责可以把 <code>src/Common/</code> 分成四组：</p>
+<table>
+<tr><th>职责</th><th>核心类型</th><th>一句话说明</th></tr>
+<tr><td>流的身份与查找</td><td><code>MediaTuple</code>、<code>MediaInfo</code>、<code>MediaSource</code></td><td>URL 解析成 vhost/app/stream；全局注册表的注册、注销、查找，以及"流还没来时等一会儿"</td></tr>
+<tr><td>流的生命周期</td><td><code>MediaSourceEvent</code>、<code>MediaSourceEventInterceptor</code></td><td>关流、拖动、观看人数变化、归属线程等事件沿一条监听链传给真正的流生产者（推流会话、拉流代理……）</td></tr>
+<tr><td>转协议</td><td><code>MediaSink</code>、<code>MultiMediaSourceMuxer</code>、<code>ProtocolOption</code></td><td>等所有 Track 就绪，按配置创建 RTSP/RTMP/TS/fMP4/HLS/MP4 子复用器，把每一帧分发下去</td></tr>
+<tr><td>公共设施</td><td><code>Stamp</code>、<code>PacketCache</code>、<code>config</code>、<code>DevChannel</code>、<code>Parser</code></td><td>时间戳修正、合并写、配置项与热加载、给应用直接喂裸流的入口、文本协议解析</td></tr>
+</table>
+
+<p>和这一层关系最紧的配置段有四个：</p>
+<ul>
+<li><code>[general]</code>：找流等待时长、无人观看延迟、合并写、Track 就绪的几个超时、vhost 开关。</li>
+<li><code>[protocol]</code>：每路流的转协议选项（开哪些协议、是否按需、时间戳模式、静音音频、断连续推……），对应代码里的 <code>ProtocolOption</code>。</li>
+<li><code>[rtp_proxy] gop_cache</code>：<code>MultiMediaSourceMuxer</code> 内部 Frame 环形缓冲缓存几个 GOP。</li>
+<li><code>[record] appName</code>：这个 app 名下的流在找不到时会尝试读 MP4 做点播。</li>
+</ul>
+
+<div class="callout tip">
+<div class="title">和总览的分工</div>
+<p><a href="index.html">总览</a>已经画了"推流 → 解复用 → MultiMediaSourceMuxer → 各协议 → 播放器"的全链路。本页只展开中间这一层的实现细节，协议两端分别看 03~10 各页。</p>
+</div>
+
+<h2>文件地图</h2>
+
+<table>
+<tr><th>文件</th><th>主要类 / 函数</th><th>职责</th></tr>
+<tr><td><code>MediaSource.h/.cpp</code></td><td><code>MediaSource</code>、<code>MediaSourceEvent</code>、<code>MediaSourceEventInterceptor</code>、<code>MediaInfo</code>、<code>ProtocolOption</code>、<code>FlushPolicy</code></td><td>全局注册表、事件链、URL 解析、转协议选项、合并写判定</td></tr>
+<tr><td><code>MediaSink.h/.cpp</code></td><td><code>MediaSinkInterface</code>、<code>MediaSink</code>、<code>TrackListener</code>、<code>Demuxer</code>、<code>MediaSinkDelegate</code>、<code>MuteAudioMaker</code></td><td>收集 Track、判定"所有 Track 就绪"、缓存未就绪期间的帧、补静音音频</td></tr>
+<tr><td><code>MultiMediaSourceMuxer.h/.cpp</code></td><td><code>MultiMediaSourceMuxer</code>、<code>FramePacedSender</code>、<code>MediaSourceForMuxer</code></td><td>转协议总分发器；录制开关；<code>startSendRtp</code>；Frame 环形缓冲；平滑发送</td></tr>
+<tr><td><code>Stamp.h/.cpp</code></td><td><code>DeltaStamp</code>、<code>Stamp</code>、<code>DtsGenerator</code>、<code>NtpStamp</code></td><td>时间戳相对化与防回退、音视频同步、由 pts 推算 dts、RTCP SR 的 NTP 时间换算</td></tr>
+<tr><td><code>PacketCache.h</code></td><td><code>PacketCache&lt;packet&gt;</code></td><td>把一批包攒起来再一次性写进环形缓冲（合并写）</td></tr>
+<tr><td><code>config.h/.cpp</code></td><td><code>loadIniConfig</code>、<code>GET_CONFIG</code>、<code>Broadcast::kBroadcast*</code>、各配置段的 key 常量</td><td>配置项定义与默认值、热加载、全局广播事件名</td></tr>
+<tr><td><code>Parser.h/.cpp</code></td><td><code>Parser</code>、<code>RtspUrl</code>、<code>StrCaseMap</code>、<code>splitUrl</code>、<code>findSubString</code></td><td>HTTP / RTSP / SIP 文本协议解析、URL 拆分</td></tr>
+<tr><td><code>Device.h/.cpp</code></td><td><code>DevChannel</code></td><td>让应用直接输入 H264/H265/AAC（以及可选的 YUV/PCM）生成一路流，是 C API <code>mk_media</code> 的底层</td></tr>
+<tr><td><code>macros.h/.cpp</code></td><td><code>CHECK</code>、<code>CHECK_RET</code>、<code>*_SCHEMA</code>、<code>DEFAULT_VHOST</code>、<code>kServerName</code></td><td>断言宏、schema 字符串常量、服务器版本名</td></tr>
+<tr><td><code>strCoding.h/.cpp</code></td><td><code>strCoding</code></td><td>URL 路径 / 参数的编解码（Windows 下另有 UTF-8 ↔ GB2312）</td></tr>
+<tr><td><code>JemallocUtil.h/.cpp</code></td><td><code>JemallocUtil</code></td><td>jemalloc 统计与 heap dump，只在启用 jemalloc 时有实际功能</td></tr>
+</table>
+
+<h2>核心类关系</h2>
+
+<p>先看继承关系。"源"和"事件监听者"是两条独立的继承树；<code>MultiMediaSourceMuxer</code> 同时是 <code>MediaSink</code>（收帧）和 <code>MediaSourceEventInterceptor</code>（拦截事件）。</p>
+
+<pre class="diagram">
+ MediaSource (: TrackSource)                 MediaSourceEvent
+   |- RtspMediaSource                          |- MediaSourceEventInterceptor
+   |     `- RtspMediaSourceImp                 |     |- MultiMediaSourceMuxer   (also : MediaSink)
+   |- RtmpMediaSource                          |     |- RtspMediaSourceMuxer / RtmpMediaSourceMuxer
+   |     `- RtmpMediaSourceImp                 |     |- TSMediaSourceMuxer / FMP4MediaSourceMuxer
+   |- TSMediaSource / FMP4MediaSource          |     `- HlsRecorderBase
+   |- HlsMediaSource                           |- RtspSession / RtmpSession / RtpProcess
+   `- MediaSourceForMuxer (schema "muxer")     `- PlayerProxy / MP4Reader / ...
+
+ MediaSinkInterface (: FrameWriterInterface, TrackListener)
+   `- MediaSink (: TrackSource)
+         `- MultiMediaSourceMuxer
+               `- DevChannel
+</pre>
+
+<p>再看一路 RTSP 推流运行起来以后的对象关系（<code>[rtsp] directProxy=1</code> 的默认情况）：</p>
+
+<figure class="svg-fig">
+  <img src="assets/svg/01-objects.svg" alt="全局注册表以 weak_ptr 指向各协议源；RtspSession 持有 RtspMediaSourceImp，后者持有 MultiMediaSourceMuxer，muxer 持有各子复用器，子复用器持有各自的协议源；下方是 listener 链">
+  <figcaption>图 1 · 一路 RTSP 推流运行起来后的对象关系：注册表只存弱引用，所有权从生产者一层层往下</figcaption>
+</figure>
+
+<p>要点：</p>
+<ul>
+<li>注册表里存的是 <code>weak_ptr</code>，持有源对象生命周期的是"生产者"：推流时是会话（<code>RtspSession::_push_src</code>），转出来的各协议源由对应的子复用器持有。</li>
+<li>每个源的 <code>_listener</code> 都指向一个 <code>MediaSourceEvent</code>。子协议源的 listener 是子复用器，子复用器的 listener 是 <code>MultiMediaSourceMuxer</code>，<code>MultiMediaSourceMuxer</code> 的 listener 才是真正的生产者。这就是下文说的"事件职责链"。</li>
+</ul>
+
+<h2>主流程</h2>
+
+<h3>RTSP 推流：从 ANNOUNCE 到各协议可播</h3>
+
+<p>以用户在板子上用 gst + MPP 硬编码推 RTSP 为例（RTMP、WebRTC、GB28181 推流的骨架相同，只是解复用器不同）。</p>
+
+<figure class="svg-fig">
+  <img src="assets/svg/01-push-ready.svg" alt="ANNOUNCE 阶段创建 RtspMediaSourceImp、MultiMediaSourceMuxer 和 Track 并接上 listener；RTP 到达后 rtsp 源先注册，帧经 MediaSink 等待全部 Track 就绪，然后各子复用器完成初始化，其他协议的源在第一个包写入时注册">
+  <figcaption>图 2 · RTSP 推流从 ANNOUNCE 到各协议可播：rtsp 源在第一个 RTP 到达时注册，其他协议要等所有 Track 就绪</figcaption>
+</figure>
+
+<p>下面按图里的顺序逐步看代码。</p>
+
+<ol class="steps">
+<li>
+<p><b>ANNOUNCE：找同名源，决定续推还是新建。</b>鉴权回调里先按 rtsp schema 查同名源。如果找到的是一个 <code>RtspMediaSourceImp</code> 且能拿到它的"所有权"，说明是上一次断开的推流还没注销，直接接管（断连续推）；拿不到就回 <code>406 Already publishing</code>。</p>
+<div class="code-title"><a class="src" data-path="src/Rtsp/RtspSession.cpp" data-line="230">RtspSession.cpp:230</a> ANNOUNCE 时的查重与续推</div>
+<pre><code>        auto src = MediaSource::find(RTSP_SCHEMA, _media_info.vhost, _media_info.app, _media_info.stream);
+        auto push_failed = (bool)src;
+
+        while (src) {
+            //尝试断连后继续推流
+            auto rtsp_src = dynamic_pointer_cast&lt;RtspMediaSourceImp&gt;(src);
+            if (!rtsp_src) {
+                //源不是rtsp推流产生的
+                break;
+            }
+<span class="hl">            auto ownership = rtsp_src-&gt;getOwnership();</span>
+            if (!ownership) {
+                //获取推流源所有权失败
+                break;
+            }
+            _push_src = std::move(rtsp_src);
+            _push_src_ownership = std::move(ownership);
+            push_failed = false;
+            break;
+        }</code></pre>
+<p>没有同名源时新建：<code>make_shared&lt;RtspMediaSourceImp&gt;(_media_info)</code> → <code>getOwnership()</code> → <code>setProtocolOption(option)</code> → <code>setSdp(...)</code>，见 <a class="src" data-path="src/Rtsp/RtspSession.cpp" data-line="273"></a>。这里的 <code>option</code> 是 <code>ProtocolOption</code>，默认取 <code>[protocol]</code> 段，<code>on_publish</code> hook 的返回值可以覆盖其中的字段。</p>
+</li>
+
+<li>
+<p><b>setProtocolOption：创建 MultiMediaSourceMuxer。</b><code>[rtsp] directProxy=1</code> 时，RTSP 输出直接复用推上来的 RTP，不再让 muxer 重新打包，所以把 <code>enable_rtsp</code> 改成 false。随后把源的 listener 设成 <code>_muxer</code>，事件链的第一环就在这里接上。</p>
+<div class="code-title"><a class="src" data-path="src/Rtsp/RtspMediaSourceImp.cpp" data-line="76">RtspMediaSourceImp.cpp:76</a> setProtocolOption</div>
+<pre><code>void RtspMediaSourceImp::setProtocolOption(const ProtocolOption &amp;option)
+{
+    GET_CONFIG(bool, direct_proxy, Rtsp::kDirectProxy);
+    // ...
+    _option = option;
+<span class="hl">    _option.enable_rtsp = !direct_proxy;</span>
+    _muxer = std::make_shared&lt;MultiMediaSourceMuxer&gt;(_tuple, _demuxer-&gt;getDuration(), _option);
+    _muxer-&gt;setMediaListener(getListener());
+    _muxer-&gt;setTrackListener(std::static_pointer_cast&lt;RtspMediaSourceImp&gt;(shared_from_this()));
+    // 让_muxer对象拦截一部分事件(比如说录像相关事件)
+    MediaSource::setListener(_muxer);
+
+    for (auto &amp;track : _demuxer-&gt;getTracks(false)) {
+        _muxer-&gt;addTrack(track);
+        track-&gt;addDelegate(_muxer);
+    }
+}</code></pre>
+<p><code>MultiMediaSourceMuxer</code> 的构造函数（<a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="235"></a>）按 <code>enable_rtmp / enable_rtsp / enable_hls / enable_hls_fmp4 / enable_mp4 / enable_ts / enable_fmp4</code> 逐个创建子复用器，最后发 <code>kBroadcastCreateMuxer</code> 广播，监听者可以借此塞一个自定义的 <code>_delegate</code> 进来接收所有帧。</p>
+</li>
+
+<li>
+<p><b>setSdp：从 SDP 建 Track，挂到 muxer 上。</b><code>RtspDemuxer::loadSdp</code>（<a class="src" data-path="src/Rtsp/RtspDemuxer.cpp" data-line="26"></a>）对每个媒体段调用 <code>Factory::getTrackBySdp</code> 生成 Track、<code>Factory::getRtpDecoderByCodecId</code> 生成 RTP 解码器，并把解码器输出接到 Track 上（<a class="src" data-path="src/Rtsp/RtspDemuxer.cpp" data-line="133"></a>）。Track 再经 <code>RtspMediaSourceImp::addTrack</code>（<a class="src" data-path="src/Rtsp/RtspMediaSourceImp.h" data-line="84"></a>）交给 <code>_muxer-&gt;addTrack</code>。SDP 里有几个媒体段就是几个 Track，所以 <code>loadSdp</code> 最后直接调 <code>addTrackCompleted()</code>，告诉 muxer"不会再有新 Track 了"。</p>
+<p><code>MediaSink::addTrack</code> 并不直接用传进来的 Track，而是 clone 一份，再给克隆体挂一个回调：没就绪之前，帧都先缓存起来。</p>
+<div class="code-title"><a class="src" data-path="src/Common/MediaSink.cpp" data-line="44">MediaSink.cpp:44</a> addTrack：clone 并挂 delegate</div>
+<pre><code>    // 克隆Track，只拷贝其数据，不拷贝其数据转发关系
+    auto track = track_in-&gt;clone();
+    // ...
+    track-&gt;addDelegate([this](const Frame::Ptr &amp;frame) {
+        if (_all_track_ready) {
+            return onTrackFrame(frame);
+        }
+        auto &amp;frame_unread = _frame_unread[frame-&gt;getIndex()];
+
+        GET_CONFIG(uint32_t, kMaxUnreadyFrame, General::kUnreadyFrameCache);
+        if (frame_unread.size() &gt; kMaxUnreadyFrame) {
+            // 未就绪的的track，不能缓存太多的帧，否则可能内存溢出
+            frame_unread.clear();
+            WarnL &lt;&lt; "Cached frame of unready track(" &lt;&lt; frame-&gt;getCodecName() &lt;&lt; ") is too much, now cleared";
+        }
+        // 还有Track未就绪，先缓存之
+<span class="hl">        frame_unread.emplace_back(Frame::getCacheAbleFrame(frame));</span>
+        return true;
+    });</code></pre>
+<p>为什么要 clone：解复用器那边的 Track 已经被别人（例如 RTP 解码器、其他 sink）当作转发节点挂了 delegate，如果直接复用，转发关系会交叉。<code>Track</code> 的拷贝构造只复制编码参数，不复制 delegate，见 <a href="02-frame-track-codec.html">02</a>。</p>
+</li>
+
+<li>
+<p><b>setListener：事件链接到会话。</b>ANNOUNCE 最后调用 <code>_push_src-&gt;setListener(RtspSession)</code>（<a class="src" data-path="src/Rtsp/RtspSession.cpp" data-line="281"></a>）。<code>RtspMediaSourceImp</code> 重写了 <code>setListener</code>（<a class="src" data-path="src/Rtsp/RtspMediaSourceImp.h" data-line="130"></a>）：已有 <code>_muxer</code> 时，会话被设成 muxer 的 delegate，而不是源自己的 listener。于是链条变成"源 → muxer → 会话"。</p>
+</li>
+
+<li>
+<p><b>RTP 到达：rtsp 源先注册。</b><code>RtspSession::onRtpSorted</code>（<a class="src" data-path="src/Rtsp/RtspSession.cpp" data-line="1057"></a>）把排好序的 RTP 交给 <code>RtspMediaSourceImp::onWrite</code>（<a class="src" data-path="src/Rtsp/RtspMediaSourceImp.cpp" data-line="55"></a>）。这里做两件事：交给 <code>_demuxer-&gt;inputRtp</code> 解出 Frame（送往 muxer）；directProxy 时把原始 RTP 写进自己的环形缓冲。第一个 RTP 到来时创建环形缓冲，SDP 也已经有了，于是 rtsp 源立即 <code>regist()</code>（<a class="src" data-path="src/Rtsp/RtspMediaSourceImp.cpp" data-line="33"></a>）。</p>
+<p>也就是说，<b>rtsp schema 的源在 Track 就绪之前就已经可以被找到</b>；其他协议的源要等下一步。</p>
+</li>
+
+<li>
+<p><b>所有 Track 就绪：其他协议的源依次注册。</b>每来一帧，<code>MediaSink::inputFrame</code> 都会调 <code>checkTrackIfReady()</code>。全部就绪后，<code>MultiMediaSourceMuxer::onAllTrackReady</code> 通知各子复用器 <code>addTrackCompleted()</code>。以 RTMP 为例，<code>RtmpMediaSourceMuxer::addTrackCompleted</code> 生成 metadata 和 AVC/AAC 配置包，第一个 RTMP 包写入时创建环形缓冲并 <code>regist()</code>（<a class="src" data-path="src/Rtmp/RtmpMediaSourceImp.cpp" data-line="66"></a>）。</p>
+<div class="code-title"><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="741">MultiMediaSourceMuxer.cpp:741</a> onAllTrackReady</div>
+<pre><code>void MultiMediaSourceMuxer::onAllTrackReady() {
+    CHECK(!_create_in_poller || getOwnerPoller(MediaSource::NullMediaSource())-&gt;isCurrentThread());
+
+    if (_option.paced_sender_ms) {
+        std::weak_ptr&lt;MultiMediaSourceMuxer&gt; weak_self = shared_from_this();
+        _paced_sender = std::make_shared&lt;FramePacedSender&gt;(_option.paced_sender_ms, [weak_self](const Frame::Ptr &amp;frame) {
+            if (auto strong_self = weak_self.lock()) {
+                strong_self-&gt;onTrackFrame_l(frame);
+            }
+        });
+    }
+
+    setMediaListener(getDelegate());
+
+    if (_rtmp) {
+        _rtmp-&gt;addTrackCompleted();
+    }
+    // ...
+    auto listener = _track_listener.lock();
+    if (listener) {
+        listener-&gt;onAllTrackReady();
+    }
+
+<span class="hl">    createGopCacheIfNeed();</span>
+    Stamp *first = nullptr;
+    for (auto &amp;pr : _stamps) {
+        if (!first) {
+            first = &amp;pr.second;
+        } else {
+            pr.second.syncTo(*first);
+        }
+    }
+    if (_delegate) {
+        _delegate-&gt;addTrackCompleted();
+    }
+    InfoL &lt;&lt; "stream: " &lt;&lt; shortUrl() &lt;&lt; " , codec info: " &lt;&lt; getTrackInfoStr(this);
+}</code></pre>
+<p>几个细节：</p>
+<ul>
+<li><code>setMediaListener</code>（<a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="277"></a>）把各子复用器的 listener 都设成 muxer 自己，事件链的中间一环在这里接上。</li>
+<li>各 Track 的 <code>Stamp</code> 都同步到第一个 Stamp（<code>_stamps</code> 是按 Track index 排序的 map，视频 index 为 0，通常排第一），这是音视频时间戳对齐的起点。</li>
+<li>最后这行 <code>codec info</code> 日志非常有用：形如 <code>H264[1920/1080/30] mpeg4-generic[44100/2/16]</code>，宽高帧率来自 SPS 解析。</li>
+</ul>
+</li>
+</ol>
+
+<h3>一帧的分发路线</h3>
+
+<p>Track 就绪后，一帧从解复用器出来的路线是：</p>
+
+<figure class="svg-fig">
+  <img src="assets/svg/01-frame-dispatch.svg" alt="帧从 RTP 解码器出来，经源 Track、MediaSink::inputFrame、克隆 Track 到 onTrackFrame，可选经过 FramePacedSender，再由 onTrackFrame_l 交给各子复用器、delegate 和 GOP 缓存">
+  <figcaption>图 3 · 一帧的分发路线：所有协议共用同一份 Frame，在 onTrackFrame_l 扇出</figcaption>
+</figure>
+
+<div class="code-title"><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="867">MultiMediaSourceMuxer.cpp:867</a> onTrackFrame 与 onTrackFrame_l</div>
+<pre><code>bool MultiMediaSourceMuxer::onTrackFrame(const Frame::Ptr &amp;frame_in) {
+    if (_on_frame) {
+        _on_frame(frame_in);
+    }
+    auto frame = frame_in;
+    if (_option.modify_stamp != ProtocolOption::kModifyStampOff) {
+        // 时间戳不采用原始的绝对时间戳
+<span class="hl">        frame = std::make_shared&lt;FrameStamp&gt;(frame, _stamps[frame-&gt;getIndex()], _option.modify_stamp);</span>
+    }
+    return _paced_sender ? _paced_sender-&gt;inputFrame(frame) : onTrackFrame_l(frame);
+}
+
+bool MultiMediaSourceMuxer::onTrackFrame_l(const Frame::Ptr &amp;frame_in) {
+    auto frame = frame_in;
+    bool ret = false;
+    if (_rtmp) {
+        ret = _rtmp-&gt;inputFrame(frame) ? true : ret;
+    }
+    // ...
+    if (_delegate) {
+        _delegate-&gt;inputFrame(frame);
+    }
+    if (_ring) {
+        // 此场景由于直接转发，可能存在切换线程引起的数据被缓存在管道，所以需要CacheAbleFrame
+        frame = Frame::getCacheAbleFrame(frame);
+        if (frame-&gt;getTrackType() == TrackVideo) {
+            // 视频时，遇到第一帧配置帧或关键帧则标记为gop开始处
+            auto video_key_pos = frame-&gt;keyFrame() || frame-&gt;configFrame();
+<span class="hl">            _ring-&gt;write(frame, video_key_pos &amp;&amp; !_video_key_pos);</span>
+            if (!frame-&gt;dropAble()) {
+                _video_key_pos = video_key_pos;
+            }
+        } else {
+            // 没有视频时，设置is_key为true，目的是关闭gop缓存
+            _ring-&gt;write(frame, !haveVideo());
+        }
+    }
+    return ret;
+}</code></pre>
+
+<ul>
+<li><code>_on_frame</code> 是 <code>addProbe</code> 装的探针，记录的是<b>修正前</b>的原始时间戳，排查时间戳问题时很好用（见"动手验证"）。</li>
+<li><code>FrameStamp</code> 只是包一层、覆盖 dts/pts，不拷贝数据。</li>
+<li>写 <code>_ring</code> 时，"GOP 起点"的判定是：本帧是关键帧或配置帧，且上一个非可丢弃帧不是。这样 SPS、PPS、IDR 连续到来时，只有 SPS 被标记为起点，GOP 缓存从 SPS 开始，新播放器拿到的第一帧就能解码。</li>
+</ul>
+
+<h3>播放端找流：findAsync</h3>
+
+<p>播放请求到来时（以 RTSP 为例是 <a class="src" data-path="src/Rtsp/RtspSession.cpp" data-line="430">RtspSession::onAuthSuccess</a>），会话调用 <code>MediaSource::findAsync</code>。找不到时不是立即失败，而是在会话所在线程上等最多 <code>maxStreamWaitMS</code>，同时广播"流未找到"，给按需拉流留出时间。</p>
+
+<figure class="svg-fig">
+  <img src="assets/svg/01-findasync.svg" alt="findAsync 先查注册表，找到就回调；找不到时同时启动超时计时、监听媒体注册事件、广播流未找到，三种结局都经 cb_once 只回调一次">
+  <figcaption>图 4 · findAsync：找不到流时等待注册，超时、注册成功、close_player 三种结局只回调一次</figcaption>
+</figure>
+
+<div class="code-title"><a class="src" data-path="src/Common/MediaSource.cpp" data-line="394">MediaSource.cpp:394</a> findAsync_l</div>
+<pre><code>static void findAsync_l(const MediaInfo &amp;info, const std::shared_ptr&lt;Session&gt; &amp;session, bool retry,
+                        const function&lt;void(const MediaSource::Ptr &amp;src)&gt; &amp;cb){
+    auto src = find_l(info.schema, info.vhost, info.app, info.stream, true);
+    if (src || !retry) {
+        cb(src);
+        return;
+    }
+
+    GET_CONFIG(int, maxWaitMS, General::kMaxStreamWaitTimeMS);
+    void *listener_tag = session.get();
+    auto poller = session-&gt;getPoller();
+    // ...
+    auto on_timeout = poller-&gt;doDelayTask(maxWaitMS, [cb_once, listener_tag]() {
+        // 最多等待一定时间，如在这个时间内，流还未注册上，则返回空
+        NoticeCenter::Instance().delListener(listener_tag, Broadcast::kBroadcastMediaChanged);
+        cb_once(nullptr);
+        return 0;
+    });
+    // ...
+    auto on_register = [weak_session, info, cb_once, cancel_all, poller](BroadcastMediaChangedArgs) {
+        if (!bRegist ||
+            sender.getSchema() != info.schema ||
+            !equalMediaTuple(sender.getMediaTuple(), info)) {
+            // 不是自己感兴趣的事件，忽略之
+            return;
+        }
+
+        poller-&gt;async([weak_session, cancel_all, info, cb_once]() {
+            cancel_all();
+            if (auto strong_session = weak_session.lock()) {
+                // 播发器请求的流终于注册上了，切换到自己的线程再回复
+                DebugL &lt;&lt; "收到媒体注册事件,回复播放器:" &lt;&lt; info.getUrl();
+                // 再找一遍媒体源，一般能找到
+<span class="hl">                findAsync_l(info, strong_session, false, cb_once);</span>
+            }
+        }, false);
+    };
+
+    // 监听媒体注册事件
+    NoticeCenter::Instance().addListener(listener_tag, Broadcast::kBroadcastMediaChanged, on_register);
+    // ...
+    // 广播未找到流,此时可以立即去拉流，这样还来得及
+<span class="hl">    NOTICE_EMIT(BroadcastNotFoundStreamArgs, Broadcast::kBroadcastNotFoundStream, info, *session, close_player);</span>
+}</code></pre>
+
+<ul>
+<li><b>三种结局只回调一次：</b>超时、等到注册事件、监听者调用 <code>closePlayer</code>。三者都走 <code>cb_once</code>，内部用 <code>atomic_flag</code> 保证只执行一次。</li>
+<li><b>监听 tag 是 session 指针。</b>每个等待中的会话各自注册一个 <code>kBroadcastMediaChanged</code> 监听，注册事件在注册方的线程同步派发，回调里再 <code>poller-&gt;async</code> 切回会话线程。</li>
+<li><b>谁在听 NotFound：</b><a class="src" data-path="server/WebHook.cpp" data-line="580">WebHook.cpp:580</a>。配置了源站（集群模式）就去源站回源拉流；否则如果开了 hook，就调用 <code>on_stream_not_found</code>，由业务服务器决定是否调 <code>addStreamProxy</code> 拉流。</li>
+<li><b>MP4 点播兜底：</b><code>find_l</code> 的 <code>from_mp4=true</code>，app 等于 <code>[record] appName</code>（默认 <code>record</code>）且不是 HLS 播放时，会尝试打开同名 MP4 文件生成一路点播流（需要 <code>ENABLE_MP4</code>），见 <a class="src" data-path="src/Common/MediaSource.cpp" data-line="636">createFromMP4</a>。</li>
+</ul>
+
+<h2>关键实现细节</h2>
+
+<h3>注册表、URL 解析与所有权</h3>
+
+<p>全局表是四级 <code>unordered_map</code>（<a class="src" data-path="src/Common/MediaSource.cpp" data-line="31"></a>），叶子是 <code>weak_ptr&lt;MediaSource&gt;</code>，由一把 <code>recursive_mutex</code> 保护。注册时如果同一位置已经有另一个活着的源，直接抛异常：</p>
+
+<div class="code-title"><a class="src" data-path="src/Common/MediaSource.cpp" data-line="517">MediaSource.cpp:517</a> regist</div>
+<pre><code>void MediaSource::regist() {
+    {
+        // 减小互斥锁临界区
+        lock_guard&lt;recursive_mutex&gt; lock(s_media_source_mtx);
+        auto &amp;ref = s_media_source_map[_schema][_tuple.vhost][_tuple.app][_tuple.stream];
+        auto src = ref.lock();
+        if (src) {
+            if (src.get() == this) {
+                return;
+            }
+            // 增加判断, 防止当前流已注册时再次注册
+<span class="hl">            throw std::invalid_argument("media source already existed:" + getUrl());</span>
+        }
+        ref = shared_from_this();
+    }
+    emitEvent(true);
+}</code></pre>
+
+<ul>
+<li><code>emitEvent</code>（<a class="src" data-path="src/Common/MediaSource.cpp" data-line="504"></a>）先回调 listener 的 <code>onRegist</code>，再广播 <code>kBroadcastMediaChanged</code>，最后打印 <code>媒体注册:</code> / <code>媒体注销:</code> 日志。<code>on_stream_changed</code> hook 就是监听这个广播实现的（<a class="src" data-path="server/WebHook.cpp" data-line="526"></a>）。</li>
+<li><code>unregist</code> 在析构函数里调用（<a class="src" data-path="src/Common/MediaSource.cpp" data-line="90"></a>），只删除"已失效或就是自己"的条目，避免误删同名的新源。所以<b>源对象释放就等于注销</b>，不需要显式调用。</li>
+<li>不带 schema 的 <code>find(vhost, app, stream)</code>（<a class="src" data-path="src/Common/MediaSource.cpp" data-line="480"></a>）按 rtmp → rtsp → ts → fmp4 → hls → hls.fmp4 的顺序找第一个存在的源。很多 HTTP API（例如 <code>addProbe</code>、录制相关接口）用的就是它。</li>
+</ul>
+
+<p><b>URL → MediaInfo。</b><code>MediaInfo::parse</code>（<a class="src" data-path="src/Common/MediaSource.cpp" data-line="583"></a>）的规则：</p>
+<ul>
+<li><code>?</code> 后面是 <code>params</code>；host 部分作为 vhost，如果是 <code>localhost</code> 或 IP 地址则用 <code>__defaultVhost__</code>。</li>
+<li>路径第 1 段是 app，<b>剩余所有段用 <code>/</code> 拼起来作为 stream</b>，所以 <code>rtsp://ip/live/a/b</code> 的 stream 是 <code>a/b</code>。</li>
+<li>URL 参数里的 <code>vhost=xxx</code> 会覆盖 vhost；<code>[general] enableVhost=0</code>（默认）时一律用默认 vhost。</li>
+</ul>
+<p><code>MediaTuple</code> 本身定义在 <a class="src" data-path="src/Record/Recorder.h" data-line="22"></a>，只有 vhost、app、stream、params 四个字段。</p>
+
+<p><b>所有权与断连续推。</b><code>getOwnership()</code>（<a class="src" data-path="src/Common/MediaSource.cpp" data-line="96"></a>）用一个 <code>atomic_flag</code> 实现"同一时间只有一个生产者"：第一次调用返回一个非空的 <code>shared_ptr&lt;void&gt;</code>（指针值是没有意义的 <code>0x01</code>），它的删除器负责清除标志。推流会话断开时：</p>
+<ul>
+<li>如果是异常断开（不是 <code>Err_shutdown</code>）且 <code>continue_push_ms</code> 非 0，会话先释放所有权，再把源对象放进一个 <code>continue_push_ms</code> 毫秒后执行的延时任务里"续命"（<a class="src" data-path="src/Rtsp/RtspSession.cpp" data-line="85"></a>）。这段时间里源仍在注册表中，播放器不会断开。</li>
+<li>推流端在这段时间内重连，ANNOUNCE 时就能拿到所有权并接管原来的源（主流程第 1 步）。</li>
+<li>主动关闭（例如调用 <code>close_streams</code>）走的是 <code>Err_shutdown</code>，不续推。</li>
+</ul>
+
+<h3>事件职责链：MediaSourceEvent</h3>
+
+<p><code>MediaSourceEvent</code>（<a class="src" data-path="src/Common/MediaSource.h" data-line="47"></a>）是"流的控制面"：<code>close</code>、<code>seekTo</code>、<code>pause</code>、<code>speed</code>、<code>totalReaderCount</code>、<code>onReaderChanged</code>、<code>onRegist</code>、<code>getOwnerPoller</code>、<code>getOriginType/Url/Sock</code>、<code>getMuxer</code>、<code>setupRecord</code>、<code>startSendRtp</code> 等。源对象自己不实现这些操作，而是转给 <code>_listener</code>，例如 <a class="src" data-path="src/Common/MediaSource.cpp" data-line="215">MediaSource::close</a>：有人观看且不强制时直接返回 false，否则调用 <code>listener-&gt;close(*this)</code>。</p>
+
+<p><code>MediaSourceEventInterceptor</code>（<a class="src" data-path="src/Common/MediaSource.h" data-line="344"></a>）是"默认全部转发给下一个 listener"的实现。子类只重写自己关心的事件，其余照传，于是形成一条职责链。以 RTSP 推流、RTMP 播放为例：</p>
+
+<figure class="svg-fig">
+  <img src="assets/svg/01-none-reader.svg" alt="RingBuffer 读者变化后，onReaderChanged 从 RtmpMediaSource 经 RtmpMediaSourceMuxer、MultiMediaSourceMuxer 传到 RtspSession，链尾执行默认实现：广播人数、无人时启动计时器、到期触发无人观看事件并按 auto_close 关闭推流">
+  <figcaption>图 5 · 以 onReaderChanged 为例的事件职责链：子复用器处理按需打包，链尾的默认实现处理无人观看</figcaption>
+</figure>
+
+<p>链上每一环关心的事件不同：</p>
+<ul>
+<li><code>RtmpMediaSourceMuxer</code> 等子复用器：<code>onReaderChanged</code>（按需打包，<code>*_demand</code>）。</li>
+<li><code>MultiMediaSourceMuxer</code>：录制、<code>startSendRtp</code>、<code>getMuxer</code>、<code>totalReaderCount</code>。</li>
+<li><code>RtspSession</code>：<code>close</code>、<code>getOwnerPoller</code>、<code>getOriginType</code> 等。</li>
+</ul>
+
+<p>容易踩的坑：</p>
+<ul>
+<li><code>totalReaderCount</code> 和 <code>getOwnerPoller</code> 在基类里的默认实现是<b>抛 <code>NotImplemented</code> 异常</b>（<a class="src" data-path="src/Common/MediaSource.h" data-line="83"></a>、<a class="src" data-path="src/Common/MediaSource.h" data-line="95"></a>）。自己写一个生产者（比如接入私有协议）时如果漏了，一般会在第一次读者变化时看到异常日志。</li>
+<li>链上的每一环都只持有下一环的 <code>weak_ptr</code>。生产者析构后链自然断开，源会退回默认行为（比如 <code>close</code> 返回 false）。</li>
+<li><code>setDelegate</code> 不允许把自己设成自己的 delegate（<a class="src" data-path="src/Common/MediaSource.cpp" data-line="842"></a>），否则会抛异常。</li>
+</ul>
+
+<h3>观看人数、无人观看与按需转协议</h3>
+
+<p><b>人数怎么算。</b><code>readerCount()</code> 是单个源环形缓冲上的读者数；<code>totalReaderCount()</code> 是整路流的总人数，同样沿事件链问到生产者，最终落到 <code>RtspMediaSourceImp::totalReaderCount</code> = 自己的读者 + <a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="307">muxer 的总数</a>。后者把 rtsp/rtmp/ts/fmp4/hls/hls.fmp4 各源的读者数加起来，再加上 <code>mp4_as_player</code>（录 MP4 算一个观众）和 <code>_ring</code> 的读者（<code>startSendRtp</code>、截图等）。</p>
+
+<p><b>人数变化怎么传播。</b>ZLToolKit 的 <code>RingBuffer</code> 在<b>构造时就回调一次 <code>onReaderChanged(0)</code></b>（<a class="src" data-path="3rdpart/ZLToolKit/src/Util/RingBuffer.h" data-line="385"></a>），之后每次有读者 attach / detach 都会回调。源收到后切到归属线程，沿 listener 链往下传（<a class="src" data-path="src/Common/MediaSource.cpp" data-line="258"></a>）。链尾没人重写时，由 <code>MediaSourceEvent::onReaderChanged</code> 的默认实现处理"无人观看"（流程见图 5）：</p>
+
+<div class="code-title"><a class="src" data-path="src/Common/MediaSource.cpp" data-line="659">MediaSource.cpp:659</a> MediaSourceEvent::onReaderChanged（默认实现）</div>
+<pre><code>void MediaSourceEvent::onReaderChanged(MediaSource &amp;sender, int size){
+    GET_CONFIG(bool, enable, General::kBroadcastPlayerCountChanged);
+    if (enable) {
+        NOTICE_EMIT(BroadcastPlayerCountChangedArgs, Broadcast::kBroadcastPlayerCountChanged, sender.getMediaTuple(), sender.totalReaderCount());
+    }
+    if (size || sender.totalReaderCount()) {
+        // 还有人观看该视频，不触发关闭事件
+        _async_close_timer = nullptr;
+        return;
+    }
+    // ...
+    _async_close_timer = std::make_shared&lt;Timer&gt;(stream_none_reader_delay / 1000.0f, [weak_sender, is_mp4_vod]() {
+        // ...
+        if (strong_sender-&gt;totalReaderCount()) {
+            // 还有人观看该视频，不触发关闭事件
+            return false;
+        }
+
+        if (!is_mp4_vod) {
+            // 直播时触发无人观看事件，让开发者自行选择是否关闭
+<span class="hl">            NOTICE_EMIT(BroadcastStreamNoneReaderArgs, Broadcast::kBroadcastStreamNoneReader, *strong_sender);</span>
+            auto muxer = strong_sender-&gt;getMuxer();
+            if (muxer &amp;&amp; muxer-&gt;getOption().auto_close) {
+                // 此流被标记为无人观看自动关闭流
+                WarnL &lt;&lt; "Auto close stream when none reader: " &lt;&lt; strong_sender-&gt;getUrl();
+                strong_sender-&gt;getOwnerPoller()-&gt;async([strong_sender]() { strong_sender-&gt;close(false); });
+            }
+        } else {
+            // ...
+        }
+        return false;
+    }, specified_poller);</code></pre>
+
+<ul>
+<li>计时器回调返回 false，只触发一次；有人重新进来时把 <code>_async_close_timer</code> 置空即取消。</li>
+<li><code>kBroadcastStreamNoneReader</code> 的主要监听者是 <a class="src" data-path="server/WebHook.cpp" data-line="678">WebHook.cpp:678</a>：边缘站回源拉的流直接关；否则调 <code>on_stream_none_reader</code> hook，由业务决定关不关。<code>auto_close=1</code> 时不用等 hook，直接关。</li>
+<li>MP4 点播流（app 等于 <code>record.appName</code>）无人观看时一律关闭。</li>
+<li>对推流来说，"关闭源"就是关闭推流连接（<a class="src" data-path="src/Rtsp/RtspSession.cpp" data-line="1261">RtspSession::close</a>）。所以在板子上调试时如果开了 <code>auto_close</code>，没人看 20 秒后推流端会被断开，gst 侧需要有重连逻辑。</li>
+</ul>
+
+<p><b>按需转协议（<code>*_demand</code>）。</b>各子复用器重写 <code>onReaderChanged</code>，在把事件继续往下传之前，先根据自己协议的读者数决定要不要打包：</p>
+
+<div class="code-title"><a class="src" data-path="src/Rtmp/RtmpMediaSourceMuxer.h" data-line="55">RtmpMediaSourceMuxer.h:55</a> rtmp_demand 的实现</div>
+<pre><code>    void onReaderChanged(MediaSource &amp;sender, int size) override {
+        _enabled = _option.rtmp_demand ? size : true;
+        if (!size &amp;&amp; _option.rtmp_demand) {
+            _clear_cache = true;
+        }
+        MediaSourceEventInterceptor::onReaderChanged(sender, size);
+    }
+
+    bool inputFrame(const Frame::Ptr &amp;frame) override {
+        if (_clear_cache &amp;&amp; _option.rtmp_demand) {
+            _clear_cache = false;
+            _media_src-&gt;clearCache();
+        }
+        if (_enabled || !_option.rtmp_demand) {
+            return RtmpMuxer::inputFrame(frame);
+        }
+        return false;
+    }
+
+    bool isEnabled() {
+        // 缓存尚未清空时，还允许触发inputFrame函数，以便及时清空缓存
+        return _option.rtmp_demand ? (_clear_cache ? true : _enabled) : true;
+    }</code></pre>
+
+<p>结合 RingBuffer 构造时的那次 <code>onReaderChanged(0)</code> 看整个时序：<code>_enabled</code> 初值为 true，所以第一个包仍会打出来，环形缓冲随之创建、源完成注册（这样播放器才找得到它）；紧接着收到 <code>onReaderChanged(0)</code>，<code>_enabled</code> 变 false，后面就不再打包。有人来播时 <code>_enabled</code> 变 true 恢复打包。代价是第一个观众要从下一个关键帧开始看，首屏会慢一点——<code>config.ini</code> 里"想要秒开就设 0"说的就是这个。</p>
+
+<p><code>MultiMediaSourceMuxer::isEnabled()</code>（<a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="931"></a>）把所有子复用器的状态 OR 起来，有人看时每隔 <code>streamNoneReaderDelayMS</code> 才重新计算一次。RTSP 源在所有协议都不需要时会跳过 RTP 解复用（<a class="src" data-path="src/Rtsp/RtspMediaSourceImp.cpp" data-line="57"></a>），省掉解包开销。</p>
+
+<h3>Track 就绪的三个超时与静音音频</h3>
+
+<p>"就绪"指 Track 拿到了打包所需的全部参数，例如 H264 要同时有 SPS 和 PPS，AAC 要有 AudioSpecificConfig（各编码的条件见 <a href="02-frame-track-codec.html">02</a>）。<code>MediaSink</code> 要回答的问题是：<b>什么时候可以认为"所有 Track 都到齐了"</b>。推流端可能只推视频、音频可能晚到、SDP 声明了音频但实际不发……所以有三个超时：</p>
+
+<div class="code-title"><a class="src" data-path="src/Common/MediaSink.cpp" data-line="121">MediaSink.cpp:121</a> checkTrackIfReady（节选）</div>
+<pre><code>    // 等待音频超时时间
+    GET_CONFIG(uint32_t, kWaitAudioTrackDataMS, General::kWaitAudioTrackDataMS);
+    if (_max_track_size &gt; 1) {
+        for (auto it = _track_map.begin(); it != _track_map.end();) {
+            if (it-&gt;second.first-&gt;getTrackType() == TrackAudio &amp;&amp; _ticker.elapsedTime() &gt; kWaitAudioTrackDataMS &amp;&amp; !it-&gt;second.second) {
+                // 音频超时且完全没收到音频数据，忽略音频
+                // ...
+                it = _track_map.erase(it);
+                _max_track_size -= 1;
+                _track_ready_callback.erase(index);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    if (!_all_track_ready) {
+        GET_CONFIG(uint32_t, kMaxWaitReadyMS, General::kWaitTrackReadyMS);
+        if (_ticker.elapsedTime() &gt; kMaxWaitReadyMS) {
+            // 如果超过规定时间，那么不再等待并忽略未准备好的Track
+            emitAllTrackReady();
+            return;
+        }
+
+        if (!_track_ready_callback.empty()) {
+            // 在超时时间内，如果存在未准备好的Track，那么继续等待
+            return;
+        }
+        // ...
+        if (_track_map.size() == _max_track_size) {
+            // 如果已经添加了音视频Track，并且不存在未准备好的Track，那么说明所有Track都准备好了
+            emitAllTrackReady();
+            return;
+        }
+
+        GET_CONFIG(uint32_t, kMaxAddTrackMS, General::kWaitAddTrackMS);
+        if (_track_map.size() == 1 &amp;&amp; (_ticker.elapsedTime() &gt; kMaxAddTrackMS || !_enable_audio)) {
+            // 如果只有一个Track，那么在该Track添加后，我们最多还等待若干时间(可能后面还会添加Track)
+            emitAllTrackReady();
+            return;
+        }
+    }</code></pre>
+
+<table>
+<tr><th>配置项（默认）</th><th>生效条件</th><th>超时后的行为</th></tr>
+<tr><td><code>wait_audio_track_data_ms</code>（1000）</td><td>最大 Track 数 &gt; 1，且某个音频 Track <b>一帧数据都没收到</b></td><td>移除这个音频 Track，最大 Track 数减一。日志 <code>receive no data for long</code></td></tr>
+<tr><td><code>wait_track_ready_ms</code>（10000）</td><td>还有 Track 没就绪</td><td>强制 <code>emitAllTrackReady</code>，丢弃没就绪的 Track。日志 <code>Track not ready for a long time, ignored</code>；一个有效 Track 都没有则抛 <code>no vaild track data</code> 异常，推流会被断开</td></tr>
+<tr><td><code>wait_add_track_ms</code>（3000）</td><td>只加了一个 Track，且调用方没告诉总数</td><td>认为不会再有第二个 Track；关闭音频时不等待</td></tr>
+</table>
+
+<p>计时器 <code>_ticker</code> 在每次 <code>addTrack</code> 时重置。调用方知道 Track 总数时应该调用 <code>addTrackCompleted()</code>（<a class="src" data-path="src/Common/MediaSink.cpp" data-line="178"></a>），把最大 Track 数设成当前数量，这样所有 Track 一就绪就立即触发，不必等 <code>wait_add_track_ms</code>。RTSP（SDP 一次给全）和 <code>mk_media</code> 都会这么做；RTMP、TS 这类要从数据里"发现"Track 的协议就只能靠超时。</p>
+
+<p><code>emitAllTrackReady</code>（<a class="src" data-path="src/Common/MediaSink.cpp" data-line="193"></a>）在触发 <code>onAllTrackReady</code> 之后，把未就绪期间缓存的帧一次性重放。注意缓存上限 <code>unready_frame_cache</code>（100 帧）是按 Track 计的，超过就整个清空——如果推流端很久才发 SPS/PPS，前面的帧会被丢掉，这一般无害，因为没有 SPS/PPS 前面的帧本来也解不了。</p>
+
+<p><b>静音音频。</b><code>[protocol] add_mute_audio=1</code>（默认）时，就绪后如果没有音频 Track，<code>addMuteAudioTrack</code>（<a class="src" data-path="src/Common/MediaSink.cpp" data-line="307"></a>）会加一个 AAC Track，index 为 <code>MUTE_AUDIO_INDEX</code>，配置固定为 <code>{0x15, 0x88}</code>。<code>MuteAudioMaker</code> 由视频帧的 dts 驱动：dts 每跨过一个 128 ms 区间，就输出一帧内置的静音 ADTS 数据（<a class="src" data-path="src/Common/MediaSink.cpp" data-line="286"></a>）。用途是兼容"必须有音轨才能播"的播放器和录制场景。代价是输出流里多了一条假音轨，如果下游要做音频检测或分析，记得关掉。</p>
+
+<h3>Frame 环形缓冲：GOP 缓存和它的用户</h3>
+
+<p>各协议源各有自己的环形缓冲，缓存的是打包后的 RTP / RTMP / TS 包。<code>MultiMediaSourceMuxer</code> 另有一个 <code>_ring</code>，缓存的是<b>打包前的 Frame</b>，给"不属于任何协议源"的消费者用：</p>
+
+<div class="code-title"><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="797">MultiMediaSourceMuxer.cpp:797</a> createGopCacheIfNeed</div>
+<pre><code>void MultiMediaSourceMuxer::createGopCacheIfNeed() {
+    if (_ring) {
+        return;
+    }
+    GET_CONFIG(size_t, gop_cache, RtpProxy::kGopCache);
+    weak_ptr&lt;MultiMediaSourceMuxer&gt; weak_self = shared_from_this();
+    auto src = std::make_shared&lt;MediaSourceForMuxer&gt;(weak_self.lock());
+    _ring = std::make_shared&lt;RingType&gt;(1024, [weak_self, src](int size) {
+        if (auto strong_self = weak_self.lock()) {
+            // 切换到归属线程
+            strong_self-&gt;getOwnerPoller(MediaSource::NullMediaSource())-&gt;async([=]() {
+                strong_self-&gt;onReaderChanged(*src, strong_self-&gt;totalReaderCount());
+            });
+        }
+<span class="hl">    }, std::max&lt;size_t&gt;(gop_cache, 1));</span>
+}</code></pre>
+
+<p>它的用户：</p>
+<table>
+<tr><th>用户</th><th>入口</th><th>用法</th></tr>
+<tr><td>国标级联 / RTP 推送</td><td><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="583">startSendRtp</a>（HTTP API <code>/index/api/startSendRtp</code>）</td><td>创建 <code>RtpSender</code>，连接成功后先 <code>addTrack</code>，再在 <code>_ring</code> 上 attach 一个读者，把帧送进 sender（从缓存的 GOP 开始，能秒开）。按 ssrc 记在 <code>_rtp_sender</code> 里；<code>ssrc_multi_send</code> 为 false 时先踢掉同 ssrc 的旧发送者。整段受 <code>ENABLE_RTPPROXY</code> 控制</td></tr>
+<tr><td>回溯录制</td><td><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="424">startRecord</a>（<code>/index/api/startRecordTask</code>）</td><td>用 <code>_ring-&gt;flushGop</code> 把缓存的 GOP 先写进新录像，实现"从 N 秒前开始录"</td></tr>
+<tr><td>按需开启录制</td><td><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="165">makeRecorder</a>（<code>setupRecord</code> 调用）</td><td>新建的 HLS / MP4 等 recorder 先灌入当前 GOP，录像第一帧就是关键帧</td></tr>
+<tr><td>快速截图</td><td><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="657">getFrameReader</a></td><td><code>FFmpegSource</code> 截图时直接读 Frame 解码（<a class="src" data-path="server/FFmpegSource.cpp" data-line="400"></a>），不用再拉一次流</td></tr>
+</table>
+
+<div class="callout warn">
+<div class="title">gop_cache=0 并不能省内存</div>
+<p><code>config.ini</code>（<code>[rtp_proxy] gop_cache</code> 的注释）和 <code>config.h</code> 都说"不用 startSendRtp / startRecord 时可以置 0 节省内存"。但按当前代码，<code>onAllTrackReady</code> 里<b>无条件</b>调用 <code>createGopCacheIfNeed()</code>，而 GOP 个数取的是 <code>max(gop_cache, 1)</code>，所以置 0 时仍然缓存 1 个 GOP。注释和代码不一致，以代码为准。</p>
+</div>
+
+<p><code>setupRecord</code>（<a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="334"></a>）用来在运行时开关 hls / mp4 / hls.fmp4 / fmp4 / ts，必须在归属线程调用（函数开头有 CHECK）。<code>mp4_as_player=1</code> 时开关 MP4 录制会触发一次观看人数变化，录 MP4 的流因此不会被当成"无人观看"关掉。</p>
+
+<h3>FramePacedSender：平滑发送</h3>
+
+<p><code>[protocol] paced_sender_ms</code> 非 0 时，<code>onAllTrackReady</code> 会创建一个 <code>FramePacedSender</code>（<a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="36"></a>），夹在 <code>onTrackFrame</code> 和 <code>onTrackFrame_l</code> 之间。它解决的是"推流端网络抖动，帧一阵一阵地到"的问题：</p>
+<ul>
+<li>帧按 dts 放进 <code>multimap</code>，定时器每 <code>paced_sender_ms</code> 毫秒醒一次，把 dts 不超过"虚拟播放位置"的帧送出去。</li>
+<li>虚拟位置按"实际流逝时间 × 速度"前进，速度由缓存深度（最新 dts − 最旧 dts）决定：低于 100 ms 时减速到 0.5~1.0 倍，100~200 ms 时 1 倍，200~500 ms 时加速到 1.0~1.5 倍，超过 1000 ms 时强制全部送出（<a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="95">calcSpeed</a>、<a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="110">onTick</a>）。</li>
+<li>dts 回退或缓存超过 125 帧时也会立即送出，日志分别是 <code>Dts decrease</code> 和 <code>Force flush paced sender cache</code>。</li>
+</ul>
+<p>代价是额外的 100~200 ms 延迟，默认关闭。</p>
+
+<h3>时间戳：Stamp、modify_stamp 与 DtsGenerator</h3>
+
+<p><code>[protocol] modify_stamp</code> 决定 <code>onTrackFrame</code> 输出的时间戳：</p>
+<table>
+<tr><th>值</th><th>含义</th><th>实现</th></tr>
+<tr><td>0</td><td>用源流的绝对时间戳，不做改变</td><td>不包 <code>FrameStamp</code></td></tr>
+<tr><td>1</td><td>用 zl 收到数据时的系统时间（有平滑）</td><td><code>Stamp::revise_l2</code> 里取内部 <code>SmoothTicker</code> 的时间</td></tr>
+<tr><td>2（默认）</td><td>用源时间戳的增量累加出相对时间戳，修正跳变和回退</td><td><code>DeltaStamp::deltaStamp</code></td></tr>
+</table>
+
+<div class="code-title"><a class="src" data-path="src/Common/Stamp.cpp" data-line="45">Stamp.cpp:45</a> DeltaStamp::deltaStamp</div>
+<pre><code>int64_t DeltaStamp::deltaStamp(int64_t stamp, bool enable_rollback) {
+    if (!_last_stamp) {
+        // 第一次计算时间戳增量,时间戳增量为0
+        if (stamp) {
+            _last_stamp = stamp;
+        }
+        return 0;
+    }
+
+    int64_t ret = stamp - _last_stamp;
+    if (ret &gt;= 0) {
+        // 时间戳增量为正，返回之
+        _last_stamp = stamp;
+        // 在直播情况下，时间戳增量不得大于MAX_DELTA_STAMP，否则强制相对时间戳加1
+<span class="hl">        if (ret &gt; _max_delta) {</span>
+            needSync();
+            return _last_delta;
+        }
+        _last_delta = ret;
+        return ret;
+    }
+
+    // 时间戳增量为负，说明时间戳回环了或回退了
+    _last_stamp = stamp;
+    if (!enable_rollback || -ret &gt; _max_delta) {
+        // 不允许回退或者回退太多了, 强制时间戳加1
+        needSync();
+        return _last_delta;
+    }
+    return ret;
+}</code></pre>
+
+<ul>
+<li><code>_max_delta</code> 在构造函数里固定为 300（ms，<a class="src" data-path="src/Common/Stamp.cpp" data-line="27"></a>），<code>setMaxDelta</code> 在仓库里没有调用者。增量超过 300 ms 或回退时，本次增量用"上一次的正常增量"代替，并请求一次音视频同步。</li>
+<li><code>Stamp::revise</code>（<a class="src" data-path="src/Common/Stamp.cpp" data-line="113"></a>）在非回放模式下禁止 dts 输出回退；<code>revise_l</code> 做音视频同步：两路相对时间戳差超过 300 ms 时强制拉齐，但只在两路源 dts 相差小于 5 s（认为起点一致）或同步请求累积超过 3 次时才做。</li>
+<li>pts 和 dts 差超过 500 ms（<code>MAX_CTS</code>）时认为时间戳错乱，pts 直接等于 dts（<a class="src" data-path="src/Common/Stamp.cpp" data-line="227"></a>）。</li>
+<li>点播（<code>MultiMediaSourceMuxer</code> 构造时 <code>dur_sec &gt; 0.01</code>）会调 <code>setPlayBack()</code>，原样透传时间戳，允许回退（拖动）。</li>
+</ul>
+
+<div class="callout warn">
+<div class="title">低帧率流在 modify_stamp=2 下的问题（按代码推导，未实测）</div>
+<p>按上面的逻辑，如果帧间隔本来就大于 300 ms（比如 1 fps 的抓拍流、低帧率监控），每一帧的增量都会被判成"跳变"，用 <code>_last_delta</code>（初值 1）代替。没有音频做同步基准时，输出 dts 每帧只涨 1 ms，播放器会快进或卡住。遇到这类流可以考虑 <code>modify_stamp=0</code>（推流端时间戳可信时）或 <code>1</code>。</p>
+</div>
+
+<p><b>DtsGenerator</b>（<a class="src" data-path="src/Common/Stamp.cpp" data-line="244"></a>）解决的是 RTP 只有 pts 没有 dts 的问题：观察 pts 序列，统计两个"pts 增大的帧"之间夹了几帧（即 B 帧个数），之后用排序后的 pts 加一个偏移量作为 dts。没有 B 帧时 dts = pts；还没统计出来时先令 dts = pts，所以有 B 帧的流开头几帧 dts 可能回退。H264 / H265 / VP8 / VP9 / MP2V 的 RTP 解码器都用它。</p>
+
+<p><b>NtpStamp</b>（<a class="src" data-path="src/Common/Stamp.h" data-line="182"></a>）由 <code>RtpReceiver</code> 使用：用 RTCP SR 里的 NTP 时间和 RTP 时间戳的对应关系，把 RTP 时间戳换算成绝对时间，用于多路 RTP 之间的同步。</p>
+
+<h3>合并写：PacketCache 与 FlushPolicy</h3>
+
+<p>各协议源写环形缓冲时，不是一个包写一次，而是由 <code>PacketCache</code>（<a class="src" data-path="src/Common/PacketCache.h" data-line="45"></a>）攒成一批再写。环形缓冲的元素是"一批包"，发送时一次 <code>sendmsg</code> 发一批，减少系统调用和线程切换。何时结束一批由 <code>FlushPolicy</code> 决定：</p>
+
+<div class="code-title"><a class="src" data-path="src/Common/MediaSource.cpp" data-line="887">MediaSource.cpp:887</a> FlushPolicy::isFlushAble</div>
+<pre><code>bool FlushPolicy::isFlushAble(bool is_video, bool is_key, uint64_t new_stamp, size_t cache_size) {
+    bool flush_flag = false;
+    if (is_key &amp;&amp; is_video) {
+        // 遇到关键帧flush掉前面的数据，确保关键帧为该组数据的第一帧，确保GOP缓存有效
+<span class="hl">        flush_flag = true;</span>
+    } else {
+        GET_CONFIG(int, mergeWriteMS, General::kMergeWriteMS);
+        if (mergeWriteMS &lt;= 0) {
+            // 关闭了合并写或者合并写阈值小于等于0
+            flush_flag = isFlushAble_default(is_video, _last_stamp[is_video], new_stamp, cache_size);
+        } else {
+            flush_flag = isFlushAble_merge(is_video, _last_stamp[is_video], new_stamp, cache_size, mergeWriteMS);
+        }
+    }</code></pre>
+
+<ul>
+<li>关闭合并写（<code>mergeWriteMS=0</code>，默认）：时间戳一变就结束一批，即"一帧一批"；缓存满 1024 个包也会结束（<code>sendmsg</code> 一次最多 1024 个包）。</li>
+<li>开启合并写：时间戳增量超过 <code>mergeWriteMS</code> 才结束一批。吞吐更高，但每批最多晚 <code>mergeWriteMS</code> 发出。</li>
+<li>时间戳回退超过 500 ms（可能是 seek）时立即结束一批。</li>
+<li>关闭合并写时，非 RTP 的包（RTMP、TS、fMP4）在追加之后立即 flush，不等下一帧；RTP 包例外，除非开了 <code>[rtsp] lowLatency</code>，否则仍会攒满一帧再 flush——一帧的 RTP 包很多，逐包 flush 太费（<a class="src" data-path="src/Common/PacketCache.h" data-line="79"></a>）。</li>
+</ul>
+<p>使用者有 <code>RtspMediaSource</code>、<code>RtmpMediaSource</code>、<code>FMP4MediaSource</code> 和 RTP 代理的 <code>RtpCache</code>。</p>
+
+<h3>配置：GET_CONFIG、热加载与广播</h3>
+
+<p>所有配置项都是 <code>mINI::Instance()</code> 这张全局表里的字符串 key，key 常量和默认值都在 <code>config.cpp</code> 里（例如 <a class="src" data-path="src/Common/config.cpp" data-line="110">General 段默认值</a>）。代码里读配置统一用 <code>GET_CONFIG</code>：</p>
+
+<div class="code-title"><a class="src" data-path="src/Common/config.h" data-line="175">config.h:175</a> RELOAD_KEY / LISTEN_RELOAD_KEY / GET_CONFIG</div>
+<pre><code>#define ReloadConfigTag ((void *)(0xFF))
+#define RELOAD_KEY(arg, key)                                                                                           \
+    do {                                                                                                               \
+        decltype(arg) arg##_tmp = ::toolkit::mINI::Instance()[key];                                                    \
+        if (arg == arg##_tmp) {                                                                                        \
+            return;                                                                                                    \
+        }                                                                                                              \
+        arg = arg##_tmp;                                                                                               \
+        InfoL &lt;&lt; "reload config:" &lt;&lt; key &lt;&lt; "=" &lt;&lt; arg;                                                                \
+    } while (0)
+// ...
+#define LISTEN_RELOAD_KEY(arg, key, ...)                                                                               \
+    do {                                                                                                               \
+        static ::toolkit::onceToken s_token_listen([]() {                                                              \
+            ::toolkit::NoticeCenter::Instance().addListener(                                                           \
+                ReloadConfigTag, Broadcast::kBroadcastReloadConfig, [](BroadcastReloadConfigArgs) { __VA_ARGS__; });   \
+        });                                                                                                            \
+    } while (0)
+
+#define GET_CONFIG(type, arg, key)                                                                                     \
+<span class="hl">    static type arg##_storage_ = ::toolkit::mINI::Instance()[key];                                                     \</span>
+    static const type &amp;arg = arg##_storage_;                                                                           \
+    LISTEN_RELOAD_KEY(arg##_storage_, key, { RELOAD_KEY(arg##_storage_, key); });</code></pre>
+
+<ul>
+<li><b>每个 GET_CONFIG 调用点都是一个函数内 static 变量</b>，第一次执行时从全局表读值，之后直接用缓存，热路径上没有查表开销。</li>
+<li>同时用 <code>onceToken</code> 给这个变量注册一次 <code>kBroadcastReloadConfig</code> 监听；收到广播且值变了，就更新并打印 <code>reload config:key=value</code>。</li>
+<li>发热加载广播的入口：启动时的 <code>loadIniConfig</code>（<a class="src" data-path="src/Common/config.cpp" data-line="49"></a>）、MediaServer 收到 <code>SIGHUP</code> 时重新加载（<a class="src" data-path="server/main.cpp" data-line="507"></a>）、HTTP API <code>setServerConfig</code>（<a class="src" data-path="server/WebApi.cpp" data-line="929"></a>）。</li>
+<li>反过来也意味着：<b>没被执行过的 GET_CONFIG 不会提前读值</b>；以及<b>不是所有配置都能热生效</b>。例如 <code>ProtocolOption</code> 在构造时把 <code>protocol.*</code> 一次性拷进对象（<a class="src" data-path="src/Common/MediaSource.cpp" data-line="57"></a>），改 <code>[protocol]</code> 只影响之后新建的流；监听端口之类在启动时使用的配置也要重启才生效。</li>
+<li>线程安全（按代码推导）：广播在调用 <code>setServerConfig</code> 的线程里同步执行，赋值没有加锁，其他线程可能同时在读同一个 static 变量。对 int / bool 影响不大；对 <code>std::string</code> 理论上存在数据竞争。生产环境频繁热改字符串类配置要留意。</li>
+</ul>
+
+<p><b>广播（NoticeCenter）。</b><code>config.h</code> 的 <code>Broadcast</code> 命名空间定义了所有全局事件名和参数宏，例如 <code>kBroadcastMediaChanged</code>（<a class="src" data-path="src/Common/config.h" data-line="42"></a>）、<code>kBroadcastNotFoundStream</code>（<a class="src" data-path="src/Common/config.h" data-line="123"></a>）、<code>kBroadcastStreamNoneReader</code>（<a class="src" data-path="src/Common/config.h" data-line="128"></a>）。事件名字符串在 <a class="src" data-path="src/Common/config.cpp" data-line="59"></a> 起定义。<code>NOTICE_EMIT(参数宏, 事件名, 参数...)</code> 最终调用 ZLToolKit 的 <code>NoticeCenter::emitEvent</code>（<a class="src" data-path="3rdpart/ZLToolKit/src/Util/NoticeCenter.h" data-line="45"></a>）：先在锁内拷贝一份监听者表，再在<b>发送方线程同步</b>逐个调用。所以监听回调里不要做阻塞操作，需要异步就自己 <code>poller-&gt;async</code>。WebHook、集群回源、Python 插件都是挂在这些广播上的。</p>
+
+<h3>DevChannel 与其他小文件</h3>
+
+<p><b>DevChannel</b> 继承 <code>MultiMediaSourceMuxer</code>，给"自己采集 / 编码、想直接把裸流交给 zl 分发"的应用用，C API 的 <code>mk_media_*</code> 就是它的封装（<a class="src" data-path="api/source/mk_media.cpp" data-line="27"></a>、<a class="src" data-path="api/source/mk_media.cpp" data-line="257"></a>）。如果想在 RK3588 上把 MPP 编出来的 H264 直接喂给 zl、省掉 gst 推 RTSP 这一跳，走的就是这条路。</p>
+
+<div class="code-title"><a class="src" data-path="src/Common/Device.cpp" data-line="142">Device.cpp:142</a> DevChannel 的线程模型</div>
+<pre><code>bool DevChannel::inputFrame(const Frame::Ptr &amp;frame) {
+<span class="hl">    auto cached_frame = Frame::getCacheAbleFrame(frame);</span>
+    weak_ptr&lt;MultiMediaSourceMuxer&gt; weak_self = shared_from_this();
+    getOwnerPoller(MediaSource::NullMediaSource())-&gt;async([weak_self, cached_frame]() {
+        if (auto strong_self = weak_self.lock()) {
+            strong_self-&gt;MultiMediaSourceMuxer::inputFrame(cached_frame);
+        }
+    });
+    return true;
+}
+
+bool DevChannel::addTrack(const Track::Ptr &amp;track) {
+    bool ret;
+    getOwnerPoller(MediaSource::NullMediaSource())-&gt;sync([&amp;]() { ret = MultiMediaSourceMuxer::addTrack(track); });
+    return ret;
+}
+
+void DevChannel::addTrackCompleted() {
+    getOwnerPoller(MediaSource::NullMediaSource())-&gt;sync([&amp;]() { MultiMediaSourceMuxer::addTrackCompleted(); });
+}</code></pre>
+
+<ul>
+<li>可以在任意线程调 <code>inputH264</code> 等接口：数据先拷成可缓存帧，再投递到归属线程处理，所以调用返回后调用方可以立即复用自己的缓冲区。<code>inputFrame</code> 总是返回 true，不代表这一帧被接受了。</li>
+<li><code>inputH264(data, len, dts, pts)</code>（<a class="src" data-path="src/Common/Device.cpp" data-line="76"></a>）的 dts 传 0 时用内部计时器生成；数据会经 <code>Factory::getFrameFromPtr</code> 包装，H264Track 会自己按起始码拆分多个 NALU（见 <a href="02-frame-track-codec.html">02</a>）。</li>
+<li><code>inputAAC</code> 支持"带 ADTS 头""不带头但单独传头""都不传"三种调用方式；<code>inputYUV</code> 需要编译时开 <code>ENABLE_X264</code>，<code>inputPCM</code> 需要 <code>ENABLE_FAAC</code>，默认都关闭。</li>
+<li>源类型报告为 <code>device_chn</code>（<a class="src" data-path="src/Common/Device.cpp" data-line="163"></a>），<code>getMediaList</code> 里的 <code>originTypeStr</code> 能看到。</li>
+</ul>
+
+<p>其他小文件：</p>
+<ul>
+<li><b>Parser.h</b>：<code>Parser</code>（<a class="src" data-path="src/Common/Parser.h" data-line="64"></a>）解析 HTTP / RTSP / SIP 的请求行、头部和 body，头部用大小写不敏感的 <code>StrCaseMap</code>；<code>Parser::parseArgs</code>（<a class="src" data-path="src/Common/Parser.h" data-line="128"></a>）解析 <code>a=1&amp;b=2</code> 这类参数，SDP 的 fmtp 也用它（分隔符换成 <code>;</code>）；<code>RtspUrl</code> 解析带用户名密码的 rtsp 地址；<code>splitUrl</code> 拆 host 和 port，兼容 IPv6。</li>
+<li><b>macros.h</b>：<code>CHECK(exp, ...)</code> 失败时抛 <code>AssertFailedException</code>，release 下同样生效；<code>CHECK_RET</code> 捕获后打 Warn 日志并 return（<a class="src" data-path="src/Common/macros.h" data-line="37"></a>）。schema 常量 <code>rtsp/rtmp/ts/fmp4/hls/hls.fmp4/rtc</code> 和 <code>__defaultVhost__</code> 也在这里（<a class="src" data-path="src/Common/macros.h" data-line="65"></a>）。</li>
+<li><b>strCoding</b>：URL 编解码，HTTP 文件服务处理中文路径时用到。</li>
+<li><b>JemallocUtil</b>（<a class="src" data-path="src/Common/JemallocUtil.h" data-line="17"></a>）：只在定义了 <code>USE_JEMALLOC</code> 时有实际功能（CMake 选项 <code>ENABLE_JEMALLOC_STATIC</code> / <code>ENABLE_JEMALLOC_DUMP</code>）。<code>getStatistic</code> 接口会调用 <code>get_malloc_stats</code>（<a class="src" data-path="server/System.cpp" data-line="67"></a>）输出内存统计。</li>
+</ul>
+
+<h2>和其他模块的关系</h2>
+
+<div class="cards">
+<a class="card" href="02-frame-track-codec.html"><div class="card-title">02 帧、轨道与编码插件</div><div class="card-sub">Frame / Track / Factory</div><p>本页的 Track、Frame、"就绪"条件都在那里定义；MediaSink 只是调用 <code>ready()</code> 和 <code>clone()</code>。</p></a>
+<a class="card" href="03-rtsp.html"><div class="card-title">03 RTSP</div><div class="card-sub">RtspSession / RtspMediaSourceImp</div><p>本页主流程用的例子。directProxy、RTP 排序、RtspMuxer 都在那里展开。</p></a>
+<a class="card" href="04-rtmp-flv.html"><div class="card-title">04 RTMP 与 FLV</div><div class="card-sub">RtmpMediaSourceMuxer</div><p>子复用器之一，<code>rtmp_demand</code> 和 HTTP-FLV 共用 RTMP 源。</p></a>
+<a class="card" href="05-http.html"><div class="card-title">05 HTTP / WebSocket / HLS 拉流</div><div class="card-sub">HttpSession</div><p>HTTP 播放请求同样走 <code>findAsync</code>，按扩展名映射到 rtmp / ts / fmp4 / hls 源。</p></a>
+<a class="card" href="06-record.html"><div class="card-title">06 录制</div><div class="card-sub">Recorder / HlsRecorder / MP4Recorder</div><p><code>setupRecord</code>、<code>startRecord</code>、<code>mp4_as_player</code>、MP4 点播都在这里落地。</p></a>
+<a class="card" href="07-rtp-gb28181.html"><div class="card-title">07 RTP 代理与 GB28181</div><div class="card-sub">RtpProcess / RtpSender</div><p><code>startSendRtp</code> 的发送端、<code>gop_cache</code>、<code>RtpCache</code> 的合并写。</p></a>
+<a class="card" href="08-player-pusher.html"><div class="card-title">08 拉流、推流与代理</div><div class="card-sub">PlayerProxy</div><p>拉流代理是另一种生产者，也是 <code>MediaSourceEvent</code>；按需拉流靠 NotFound 广播触发。</p></a>
+<a class="card" href="09-webrtc.html"><div class="card-title">09 WebRTC</div><div class="card-sub">WebRtcTransport</div><p>WebRTC 播放从 rtsp 源读 RTP，所以 directProxy 下 SDP 带 SPS/PPS 而 RTP 不带时会出问题。</p></a>
+<a class="card" href="10-srt.html"><div class="card-title">10 SRT</div><div class="card-sub">SRT 推拉流</div><p>SRT 推流同样把 TS 解出 Frame 后交给 MultiMediaSourceMuxer。</p></a>
+<a class="card" href="11-c-api.html"><div class="card-title">11 C API</div><div class="card-sub">mk_media / mk_events</div><p><code>mk_media</code> 封装 DevChannel；<code>mk_events</code> 封装本页的各种广播。</p></a>
+<a class="card" href="12-mediaserver.html"><div class="card-title">12 MediaServer 主程序</div><div class="card-sub">main.cpp / WebApi / WebHook</div><p><code>loadIniConfig</code>、SIGHUP 热加载、HTTP API 与 hook 都在主程序里。</p></a>
+</div>
+
+<h2>相关配置项</h2>
+
+<p>默认值以 <code>conf/config.ini</code> 为准（已和 <code>config.cpp</code> 中的默认值核对一致）。<code>[protocol]</code> 段的值是"新建流时的默认值"，<code>on_publish</code> hook 和 <code>addStreamProxy</code> 等接口可以按流覆盖。</p>
+
+<table>
+<tr><th>配置项</th><th>默认值</th><th>作用</th><th>代码中读取的位置</th></tr>
+<tr><td><code>general.enableVhost</code></td><td>0</td><td>关闭时所有流都归 <code>__defaultVhost__</code></td><td><a class="src" data-path="src/Common/MediaSource.cpp" data-line="628"></a></td></tr>
+<tr><td><code>general.maxStreamWaitMS</code></td><td>15000</td><td>播放时流不存在，最多等多久</td><td><a class="src" data-path="src/Common/MediaSource.cpp" data-line="402"></a></td></tr>
+<tr><td><code>general.streamNoneReaderDelayMS</code></td><td>20000</td><td>无人观看持续多久后触发 <code>kBroadcastStreamNoneReader</code>；也是 <code>isEnabled</code> 的重新检查周期</td><td><a class="src" data-path="src/Common/MediaSource.cpp" data-line="673"></a>、<a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="932"></a></td></tr>
+<tr><td><code>general.mergeWriteMS</code></td><td>0</td><td>合并写窗口，0 表示关闭</td><td><a class="src" data-path="src/Common/MediaSource.cpp" data-line="894"></a>、<a class="src" data-path="src/Common/PacketCache.h" data-line="89"></a></td></tr>
+<tr><td><code>general.wait_track_ready_ms</code></td><td>10000</td><td>等 Track 就绪的总超时</td><td><a class="src" data-path="src/Common/MediaSink.cpp" data-line="140"></a></td></tr>
+<tr><td><code>general.wait_audio_track_data_ms</code></td><td>1000</td><td>音频 Track 一直没数据时多久后放弃音频</td><td><a class="src" data-path="src/Common/MediaSink.cpp" data-line="122"></a></td></tr>
+<tr><td><code>general.wait_add_track_ms</code></td><td>3000</td><td>只有一个 Track 时，等第二个 Track 的时长</td><td><a class="src" data-path="src/Common/MediaSink.cpp" data-line="168"></a></td></tr>
+<tr><td><code>general.unready_frame_cache</code></td><td>100</td><td>未就绪期间每个 Track 最多缓存的帧数</td><td><a class="src" data-path="src/Common/MediaSink.cpp" data-line="63"></a></td></tr>
+<tr><td><code>general.broadcast_player_count_changed</code></td><td>0</td><td>是否在观看人数变化时发广播（<code>on_player_count_changed</code> 类回调依赖它）</td><td><a class="src" data-path="src/Common/MediaSource.cpp" data-line="660"></a></td></tr>
+<tr><td><code>protocol.modify_stamp</code></td><td>2</td><td>时间戳模式：0 原样 / 1 系统时间 / 2 相对时间戳</td><td><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="872"></a></td></tr>
+<tr><td><code>protocol.enable_audio</code></td><td>1</td><td>转协议时是否保留音频</td><td><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="271"></a></td></tr>
+<tr><td><code>protocol.add_mute_audio</code></td><td>1</td><td>没有音频时补一路静音 AAC</td><td><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="272"></a></td></tr>
+<tr><td><code>protocol.auto_close</code></td><td>0</td><td>无人观看时直接关闭，不等 hook</td><td><a class="src" data-path="src/Common/MediaSource.cpp" data-line="706"></a></td></tr>
+<tr><td><code>protocol.continue_push_ms</code></td><td>15000</td><td>推流异常断开后保留源的时长（断连续推）</td><td><a class="src" data-path="src/Rtsp/RtspSession.cpp" data-line="282"></a></td></tr>
+<tr><td><code>protocol.paced_sender_ms</code></td><td>0</td><td>平滑发送的定时器周期，0 关闭</td><td><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="744"></a></td></tr>
+<tr><td><code>protocol.enable_rtsp / enable_rtmp / enable_ts / enable_fmp4 / enable_hls</code></td><td>1</td><td>是否创建对应子复用器</td><td><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="247"></a></td></tr>
+<tr><td><code>protocol.enable_hls_fmp4 / enable_mp4</code></td><td>0</td><td>fMP4 切片的 HLS、MP4 录制</td><td><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="256"></a></td></tr>
+<tr><td><code>protocol.hls_demand / rtsp_demand / rtmp_demand / ts_demand / fmp4_demand</code></td><td>0</td><td>按需打包：没人看就不打包</td><td><a class="src" data-path="src/Rtmp/RtmpMediaSourceMuxer.h" data-line="56"></a>（其他协议同理）</td></tr>
+<tr><td><code>protocol.mp4_as_player</code></td><td>0</td><td>MP4 录制算作一个观众</td><td><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="312"></a></td></tr>
+<tr><td><code>rtp_proxy.gop_cache</code></td><td>1</td><td>Frame 环形缓冲缓存的 GOP 数（小于 1 按 1 处理）</td><td><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="801"></a></td></tr>
+<tr><td><code>record.appName</code></td><td>record</td><td>此 app 下找不到流时尝试 MP4 点播；点播无人观看即关闭</td><td><a class="src" data-path="src/Common/MediaSource.cpp" data-line="637"></a>、<a class="src" data-path="src/Common/MediaSource.cpp" data-line="672"></a></td></tr>
+<tr><td><code>rtsp.directProxy</code></td><td>1</td><td>RTSP 输出直接转发原始 RTP，不重新打包</td><td><a class="src" data-path="src/Rtsp/RtspMediaSourceImp.cpp" data-line="78"></a></td></tr>
+<tr><td><code>rtsp.lowLatency</code></td><td>0</td><td>RTP 包是否逐包 flush（不攒一帧）</td><td><a class="src" data-path="src/Common/PacketCache.h" data-line="90"></a></td></tr>
+</table>
+
+<div class="callout">
+<div class="title">注释与默认值不符</div>
+<p><code>config.h</code> 中 <code>kStreamNoneReaderDelayMS</code> 的注释写"默认连续5秒无人观看"（<a class="src" data-path="src/Common/config.h" data-line="229"></a>），实际默认值是 20000 ms（<a class="src" data-path="src/Common/config.cpp" data-line="111"></a>，<code>config.ini</code> 也是 20000）。</p>
+</div>
+
+<h2>动手验证</h2>
+
+<p>以下命令按你的环境写：板子 ATK-DLRK3588，IP <code>192.168.1.63</code>，HTTP 端口 8080，RTSP 端口保持默认 554。<code>live/test</code> 请换成你 gst 推流实际用的 app/stream。</p>
+
+<h3>看注册表里有什么</h3>
+<pre><code>curl "http://192.168.1.63:8080/index/api/getMediaList?secret=你的secret"</code></pre>
+<p>一路 RTSP 推流在默认配置下会看到同一个 app/stream 出现多条：<code>rtsp</code>、<code>rtmp</code>、<code>ts</code>、<code>fmp4</code>、<code>hls</code>（各自对应一个 <code>MediaSource</code>）。重点看每条的 <code>readerCount</code>（这个协议的观众）、<code>totalReaderCount</code>（整路流的观众）、<code>originTypeStr</code>（<code>rtsp_push</code>）。</p>
+<p>分别在 Mac 上开两个播放器，再查一次，验证人数是怎么累加的：</p>
+<pre><code>ffplay rtsp://192.168.1.63/live/test
+ffplay http://192.168.1.63:8080/live/test.live.flv</code></pre>
+
+<h3>看日志里的注册顺序</h3>
+<p>MediaServer 用 <code>-l 0</code>（Trace 级别）启动，重新推一次流，按时间顺序应能看到：</p>
+<ol>
+<li><code>媒体注册:rtsp://...</code>——第一个 RTP 到达时 rtsp 源先注册。</li>
+<li><code>All track ready use XXXms</code>——Track 就绪耗时（Debug 级别）。如果接近 3000 ms，说明在等第二个 Track（<code>wait_add_track_ms</code>）；接近 10000 ms 说明有 Track 迟迟没就绪。</li>
+<li><code>Mute aac track added</code>（Trace 级别）——gst 只推了视频，zl 补了静音音频。</li>
+<li><code>stream: ... , codec info: H264[w/h/fps] mpeg4-generic[...]</code>——核对分辨率和帧率是否和 MPP 编码参数一致。</li>
+<li><code>媒体注册:rtmp://...</code>、<code>ts</code>、<code>fmp4</code>、<code>hls</code>……——其他协议源依次注册。</li>
+</ol>
+<p>停掉 gst 时（异常断开），日志会先出现会话断开，约 <code>continue_push_ms</code>（15 秒）后才出现各协议的 <code>媒体注销:</code>。这 15 秒内重新推流，播放器不会断。</p>
+
+<h3>验证热加载与 ProtocolOption 的生效时机</h3>
+<pre><code>curl "http://192.168.1.63:8080/index/api/getServerConfig?secret=你的secret"
+curl "http://192.168.1.63:8080/index/api/setServerConfig?secret=你的secret&amp;protocol.auto_close=1"</code></pre>
+<p>改完后日志会打印 <code>reload config:protocol.auto_close=1</code>——但只有执行过对应 GET_CONFIG 的地方才会打印。<code>[protocol]</code> 是在建流时读取的，所以<b>当前这路流不受影响</b>；断开 gst 重新推流后，关掉所有播放器，等 <code>streamNoneReaderDelayMS</code>（20 秒），会看到 <code>Auto close stream when none reader</code>，推流连接被断开。验证完记得改回 0。</p>
+
+<h3>看原始帧的时间戳</h3>
+<pre><code>curl "http://192.168.1.63:8080/index/api/addProbe?secret=你的secret&amp;vhost=__defaultVhost__&amp;app=live&amp;stream=test&amp;probe_ms=2000"</code></pre>
+<p><code>addProbe</code> 在 <code>onTrackFrame</code> 入口记录 2 秒内每一帧的 codec、dts、pts、大小、<code>key_frame</code>、<code>config_frame</code>，记录的是 <code>modify_stamp</code> 修正<b>之前</b>的值。用来确认 MPP 编码器的 GOP 长度、是否带 B 帧（pts 不单调）、推流端时间戳是否均匀。</p>
+
+<h3>常用日志关键字</h3>
+<table>
+<tr><th>关键字</th><th>级别</th><th>含义</th></tr>
+<tr><td><code>媒体注册:</code> / <code>媒体注销:</code></td><td>Info</td><td>源进出注册表</td></tr>
+<tr><td><code>收到媒体注册事件,回复播放器</code></td><td>Debug</td><td>播放器先到，流后到，等待成功</td></tr>
+<tr><td><code>All track ready use</code></td><td>Debug</td><td>Track 就绪耗时</td></tr>
+<tr><td><code>Track not ready for a long time, ignored</code></td><td>Warn</td><td>某个 Track 10 秒内没就绪被丢弃（例如 H264 一直没 SPS/PPS）</td></tr>
+<tr><td><code>receive no data for long</code></td><td>Warn</td><td>声明了音频但没有音频数据</td></tr>
+<tr><td><code>is too much, now cleared</code></td><td>Warn</td><td>未就绪期间缓存帧超过 <code>unready_frame_cache</code></td></tr>
+<tr><td><code>Auto close stream when none reader</code></td><td>Warn</td><td><code>auto_close</code> 触发关流</td></tr>
+<tr><td><code>OwnerPoller changed</code></td><td>Warn</td><td>流的归属线程变了（例如断连续推时换了会话）</td></tr>
+<tr><td><code>reload config:</code></td><td>Info</td><td>配置热加载生效</td></tr>
+<tr><td><code>Dts decrease</code> / <code>Force flush paced sender cache</code></td><td>Warn</td><td>平滑发送遇到时间戳回退或缓存过深</td></tr>
+</table>
+
+<h2>读源码建议顺序</h2>
+
+<ol>
+<li><a class="src" data-path="src/Common/MediaSource.h" data-line="398">MediaSource.h 的 MediaSource 类</a>：先只看接口和 <code>regist / unregist / find / findAsync</code> 的声明，建立"源 + 注册表"的概念。</li>
+<li><a class="src" data-path="src/Common/MediaSource.h" data-line="47">MediaSourceEvent</a> 与 <a class="src" data-path="src/Common/MediaSource.h" data-line="344">MediaSourceEventInterceptor</a>：搞清楚事件链。</li>
+<li><a class="src" data-path="src/Common/MediaSource.cpp" data-line="394">findAsync_l</a>、<a class="src" data-path="src/Common/MediaSource.cpp" data-line="517">regist</a>、<a class="src" data-path="src/Common/MediaSource.cpp" data-line="659">onReaderChanged</a>：注册、查找、无人观看三条主线。</li>
+<li><a class="src" data-path="src/Common/MediaSink.h" data-line="84">MediaSink</a> 和 <a class="src" data-path="src/Common/MediaSink.cpp" data-line="106">checkTrackIfReady</a>：Track 就绪判定。</li>
+<li><a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="235">MultiMediaSourceMuxer 构造函数</a> → <a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="741">onAllTrackReady</a> → <a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="880">onTrackFrame_l</a>：转协议主干。</li>
+<li>拿一个具体协议串起来：<a class="src" data-path="src/Rtsp/RtspMediaSourceImp.cpp" data-line="76">RtspMediaSourceImp::setProtocolOption</a> 和 <a class="src" data-path="src/Rtmp/RtmpMediaSourceMuxer.h" data-line="19">RtmpMediaSourceMuxer</a>。</li>
+<li>最后按需看 <code>Stamp.cpp</code>、<code>PacketCache.h</code>、<code>config.h</code> 的宏和 <code>Device.cpp</code>。</li>
+</ol>
+
+</main>
+</body>
+</html>

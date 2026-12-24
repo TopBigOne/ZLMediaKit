@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 640" width="960" height="640" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .t    { font-size: 13px; fill: #1f2328; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .life { stroke: #c4ccd4; stroke-width: 1; stroke-dasharray: 4 4; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="640" fill="#ffffff"/>
+  <rect class="box" x="25.0" y="40" width="190" height="46" rx="6"/>
+  <text class="tm" x="120.0" y="59.0" text-anchor="middle">ffmpeg / OBS</text>
+  <text class="s" x="120.0" y="75.0" text-anchor="middle">推流端</text>
+  <rect class="key" x="355.0" y="40" width="170" height="46" rx="6"/>
+  <text class="tm" x="440.0" y="59.0" text-anchor="middle">RtmpSession</text>
+  <text class="s" x="440.0" y="75.0" text-anchor="middle">zl 服务端</text>
+  <path class="life" d="M440,86 L440,568"/>
+  <path class="life" d="M120,86 L120,568"/>
+  <rect class="lane" x="60" y="102" width="440" height="22" rx="4"/>
+  <text class="s" x="280.0" y="117" text-anchor="middle">握手 C0C1 / S0S1S2 / C2（见图 2）</text>
+  <path class="ln" d="M123,146 L437,146"/>
+  <text class="sm" x="280.0" y="140" text-anchor="middle">connect {app, tcUrl, ...}</text>
+  <text class="s" x="454" y="144">onCmd_connect：tcUrl 取 vhost，app 字段取 app</text>
+  <text class="s" x="454" y="159">不做鉴权</text>
+  <path class="ln" d="M437,186 L123,186"/>
+  <text class="sm" x="280.0" y="180" text-anchor="middle">SetChunkSize(60000) / WinAckSize / PeerBW</text>
+  <text class="s" x="454" y="190">sendChunkSize / sendAcknowledgementSize / sendPeerBandwidth</text>
+  <path class="ln" d="M437,220 L123,220"/>
+  <text class="sm" x="280.0" y="214" text-anchor="middle">_result Connect.Success + onBWDone</text>
+  <text class="s" x="454" y="224">sendReply("_result", ...)</text>
+  <path class="ln" d="M123,254 L437,254"/>
+  <text class="sm" x="280.0" y="248" text-anchor="middle">releaseStream / FCPublish</text>
+  <text class="s" x="454" y="258">不在命令表里：静默忽略，不回复</text>
+  <path class="ln" d="M123,288 L437,288"/>
+  <text class="sm" x="280.0" y="282" text-anchor="middle">createStream</text>
+  <text class="s" x="454" y="292">onCmd_createStream</text>
+  <path class="ln" d="M437,322 L123,322"/>
+  <text class="sm" x="280.0" y="316" text-anchor="middle">_result (stream id = 1)</text>
+  <text class="s" x="454" y="326">固定 STREAM_MEDIA = 1，一条连接只推一路流</text>
+  <path class="ln" d="M123,356 L437,356"/>
+  <text class="sm" x="280.0" y="350" text-anchor="middle">publish "test?k=v" "live"</text>
+  <text class="s" x="454" y="354">onCmd_publish：解析 MediaInfo</text>
+  <text class="s" x="454" y="369">广播 kBroadcastMediaPublish（on_publish），等 invoker</text>
+  <path class="ln" d="M437,396 L123,396"/>
+  <text class="sm" x="280.0" y="390" text-anchor="middle">onStatus NetStream.Publish.Start</text>
+  <text class="s" x="454" y="394">invoker 切回会话线程：接管旧源或 new RtmpMediaSourceImp</text>
+  <text class="s" x="454" y="409">setProtocolOption(option)：按 hook 返回值建 MultiMediaSourceMuxer</text>
+  <path class="ln" d="M123,436 L437,436"/>
+  <text class="sm" x="280.0" y="430" text-anchor="middle">@setDataFrame onMetaData {...}</text>
+  <text class="s" x="454" y="440">setMetaData：先存进 _push_metadata</text>
+  <path class="lnb" d="M123,470 L437,470"/>
+  <text class="sm" x="280.0" y="464" text-anchor="middle">音视频 sequence header + 帧</text>
+  <text class="s" x="454" y="468">onRtmpChunk：首包时 setMetaData，补发缓存的配置帧</text>
+  <text class="s" x="454" y="483">_push_src-&gt;onWrite(packet)</text>
+  <path class="ln" d="M123,510 L437,510"/>
+  <text class="sm" x="280.0" y="504" text-anchor="middle">FCUnpublish / deleteStream</text>
+  <text class="s" x="454" y="514">onCmd_deleteStream：先置空 _push_src</text>
+  <path class="ln" d="M437,544 L123,544"/>
+  <text class="sm" x="280.0" y="538" text-anchor="middle">onStatus NetStream.Unpublish.Success</text>
+  <text class="s" x="454" y="548">然后抛异常关闭会话（不进入断连续推）</text>
+  <text class="s" x="20" y="588">异常断线走 onError：按 continue_push_ms 延迟释放源。鉴权期间提前到达的配置帧存进 _push_config_packets，其他媒体包丢弃。</text>
+</svg>

@@ -1,0 +1,103 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" width="960" height="540" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .rail { stroke: #8c959f; stroke-width: 1.2; fill: none; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="540" fill="#ffffff"/>
+  <text class="h" x="20" y="34">RtspDemuxer 调用</text>
+  <text class="h" x="230" y="34">按类型分派</text>
+  <text class="h" x="450" y="34">三种 RTP 载荷</text>
+  <text class="h" x="700" y="34">输出与丢包控制</text>
+  <rect class="key" x="20" y="170" width="170" height="60" rx="6"/>
+  <text class="tm" x="30" y="190">H264RtpDecoder</text>
+  <text class="sm" x="30" y="207">inputRtp(rtp)</text>
+  <text class="s" x="30" y="222">返回值标记 GOP 起点</text>
+  <rect class="box" x="20" y="280" width="170" height="60" rx="6"/>
+  <text class="tm" x="30" y="300">seq 不连续</text>
+  <text class="sm" x="30" y="317">_gop_dropped = true</text>
+  <text class="sm" x="30" y="332">start drop h264 gop</text>
+  <rect class="box" x="230" y="170" width="170" height="60" rx="6"/>
+  <text class="tm" x="240" y="190">decodeRtp</text>
+  <text class="sm" x="240" y="207">payload[0] &amp; 0x1F</text>
+  <text class="s" x="240" y="222">低 5 位是类型</text>
+  <rect class="box" x="230" y="280" width="170" height="60" rx="6"/>
+  <text class="tm" x="240" y="300">其他 type ≥ 25</text>
+  <text class="sm" x="240" y="317">_gop_dropped = true</text>
+  <text class="s" x="240" y="332">告警：不支持该类型</text>
+  <path class="ln" d="M190,200 L228,200"/>
+  <text class="s" x="196" y="192">①</text>
+  <path class="ln" d="M105,230 L105,278"/>
+  <text class="s" x="112" y="258">② 再检查 seq</text>
+  <path class="ln" d="M315,230 L315,278"/>
+  <rect class="box" x="450" y="60" width="210" height="60" rx="6"/>
+  <text class="tm" x="460" y="80">singleFrame</text>
+  <text class="sm" x="460" y="97">type 1~23：单 NALU 包</text>
+  <text class="s" x="460" y="112">补 00 00 00 01 后输出</text>
+  <rect class="box" x="450" y="150" width="210" height="60" rx="6"/>
+  <text class="tm" x="460" y="170">unpackStapA</text>
+  <text class="sm" x="460" y="187">type 24：STAP-A</text>
+  <text class="s" x="460" y="202">按 2 字节长度拆出多个 NALU</text>
+  <rect class="box" x="450" y="240" width="210" height="60" rx="6"/>
+  <text class="tm" x="460" y="260">mergeFu</text>
+  <text class="sm" x="460" y="277">type 28：FU-A</text>
+  <text class="s" x="460" y="292">分片拼回一个 NALU（见下）</text>
+  <path class="ln" d="M400,200 C425,200 425,90 448,90"/>
+  <path class="ln" d="M400,200 C425,200 425,180 448,180"/>
+  <path class="ln" d="M400,200 C425,200 425,270 448,270"/>
+  <path class="ln" d="M555,150 L555,122"/>
+  <text class="s" x="562" y="140">逐个调用</text>
+  <rect class="key" x="700" y="60" width="240" height="60" rx="6"/>
+  <text class="tm" x="710" y="80">outputFrame</text>
+  <text class="sm" x="710" y="97">DtsGenerator::getDts</text>
+  <text class="s" x="710" y="112">SEI / AUD 等可丢弃帧 dts = pts</text>
+  <rect class="box" x="700" y="150" width="240" height="60" rx="6"/>
+  <text class="tm" x="710" y="170">_gop_dropped ?</text>
+  <text class="s" x="710" y="187">为真：只放行 SPS / PPS</text>
+  <text class="s" x="710" y="202">收到关键帧时清除（new gop received）</text>
+  <rect class="box" x="700" y="240" width="240" height="45" rx="6"/>
+  <text class="tm" x="710" y="260">RtpCodec::inputFrame</text>
+  <text class="s" x="710" y="277">即 FrameDispatcher 分发给 delegate</text>
+  <rect class="key" x="700" y="315" width="240" height="60" rx="6"/>
+  <text class="tm" x="710" y="335">H264Track</text>
+  <text class="sm" x="710" y="352">inputFrame</text>
+  <text class="s" x="710" y="367">过滤 AUD、补参数集（图 5）</text>
+  <path class="ln" d="M660,90 L698,90"/>
+  <path class="ln" d="M660,270 H680 V106 H698"/>
+  <path class="ln" d="M820,120 L820,148"/>
+  <path class="ln" d="M820,210 L820,238"/>
+  <path class="lnb" d="M820,285 L820,313"/>
+  <rect class="lane" x="10" y="420" width="940" height="105" rx="8"/>
+  <text class="h" x="20" y="440">FU-A：一个 NALU 被切成多个 RTP 包（mergeFu）</text>
+  <rect class="box" x="20" y="452" width="290" height="60" rx="6"/>
+  <text class="tm" x="30" y="472">start_bit = 1</text>
+  <text class="s" x="30" y="489">写 00 00 00 01 + 还原的 NAL 头</text>
+  <text class="s" x="30" y="504">NAL 头 = indicator 高 3 位 | 原类型</text>
+  <rect class="box" x="335" y="452" width="290" height="60" rx="6"/>
+  <text class="tm" x="345" y="472">中间包 / 末尾包</text>
+  <text class="s" x="345" y="489">seq 必须连续，否则置 _fu_dropped</text>
+  <text class="s" x="345" y="504">清空缓冲，等下一个 start 包</text>
+  <rect class="box" x="650" y="452" width="290" height="60" rx="6"/>
+  <text class="tm" x="660" y="472">end_bit = 1</text>
+  <text class="s" x="660" y="489">outputFrame 输出整个 NALU</text>
+  <text class="s" x="660" y="504">置 _fu_dropped，下一帧必须从 start 开始</text>
+  <path class="ln" d="M310,482 L333,482"/>
+  <path class="ln" d="M625,482 L648,482"/>
+  <path class="ln" d="M555,300 L555,418"/>
+</svg>

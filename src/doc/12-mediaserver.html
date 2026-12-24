@@ -1,0 +1,952 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MediaServer 主程序 · zl 源码导读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+
+<h1>MediaServer 主程序</h1>
+<div class="page-meta">对应代码：<code>master@d6ee9d41</code> · 涉及目录：<code>server/</code>、<code>src/Shell/</code>、<code>src/Onvif/</code>，另引用 <code>src/Common/config.cpp</code>、<code>conf/config.ini</code></div>
+
+<p class="lead">
+你在板子上跑的 <code>/userdata/zlm/MediaServer</code> 就是 <code>server/</code> 目录编出来的程序。它本身不实现任何协议，只做三件事：按 <code>config.ini</code> 把 ZLMediaKit（zl）内核的各个协议服务起在对应端口上；提供 <code>/index/api/*</code> 这套 HTTP 管理接口（WebApi）；把内核里的推流、播放、流注册等事件转成 HTTP 回调发给你的业务服务器（WebHook）。
+这一页先从 <code>main</code> 走一遍启动过程，讲清 <code>-d</code> 为什么会出现两个进程，再拆 WebApi 的分发和鉴权、WebHook 的请求和重试，最后是 FFmpeg 拉流 / 截图、多画面拼接、telnet 调试控制台和 ONVIF 搜索这些附属功能。
+</p>
+
+<h2>这一块负责什么</h2>
+
+<p>zl 内核（<code>src/</code>、<code>ext-codec/</code>、<code>webrtc/</code>、<code>srt/</code>）提供的是"会话类 + 流管理 + 事件广播"，并不知道要监听哪些端口、谁有权推流。MediaServer 把这些拼起来：</p>
+<ul>
+  <li><b>进程管理</b>：命令行解析、日志、守护进程（<code>-d</code>）、崩溃栈、信号和配置热加载。</li>
+  <li><b>启动服务</b>：读 <code>rtsp.port</code>、<code>http.port</code> 等配置，为每个非 0 端口启动一个 <code>TcpServer</code> / <code>UdpServer</code>，挂上对应的会话类（<code>RtspSession</code>、<code>HttpSession</code> ……）。</li>
+  <li><b>WebApi</b>：监听内核的 HTTP 请求广播，把 <code>/index/api/xxx</code> 路由到具体实现，返回 <code>{code, msg, data}</code> 形式的 JSON。</li>
+  <li><b>WebHook</b>：监听内核的推流鉴权、播放鉴权、流注册、无人观看等广播，POST JSON 给你配置的 URL，按返回结果放行或拒绝。</li>
+  <li><b>附属功能</b>：<code>FFmpegSource</code>（起 ffmpeg 子进程拉流 / 截图）、<code>VideoStack</code>（多画面拼接）、<code>pyinvoker</code>（Python 插件）、<code>src/Shell</code>（telnet 控制台）、<code>src/Onvif</code>（ONVIF 设备搜索）。</li>
+</ul>
+
+<p>和 <a href="11-c-api.html">11 C API</a> 对比：两者都直接调内核，是平级关系。mk_api 里没有 WebApi 和 WebHook，事件以 C 回调给出；MediaServer 则把同一批事件变成 HTTP hook。<code>MediaServer</code> 不链接 <code>libmk_api</code>。</p>
+
+<h2>文件地图</h2>
+
+<table>
+<tr><th>文件</th><th>主要内容</th><th>入口 / 关键符号</th></tr>
+<tr><td><code>server/main.cpp</code></td><td>端口配置键的定义、命令行选项、<code>start_main</code> 启动与退出</td><td><a class="src" data-path="server/main.cpp" data-line="125">CMD_main</a>、<a class="src" data-path="server/main.cpp" data-line="233">start_main</a></td></tr>
+<tr><td><code>server/WebApi.h / .cpp</code></td><td>API 注册与分发、参数宏、鉴权、全部 <code>/index/api/*</code> 实现、拉流 / 推流代理的管理表</td><td><a class="src" data-path="server/WebApi.cpp" data-line="853">installWebApi</a>、<a class="src" data-path="server/WebApi.cpp" data-line="302">addHttpListener</a>、<a class="src" data-path="server/WebApi.cpp" data-line="801">check_secret</a></td></tr>
+<tr><td><code>server/WebHook.h / .cpp</code></td><td><code>hook.*</code>、<code>cluster.*</code> 配置；每种事件的监听器；HTTP 回调与重试</td><td><a class="src" data-path="server/WebHook.cpp" data-line="375">installWebHook</a>、<a class="src" data-path="server/WebHook.cpp" data-line="178">do_http_hook</a></td></tr>
+<tr><td><code>server/FFmpegSource.h / .cpp</code></td><td>用 ffmpeg 子进程拉流并推回本机；截图</td><td><a class="src" data-path="server/FFmpegSource.cpp" data-line="76">FFmpegSource::play</a>、<a class="src" data-path="server/FFmpegSource.cpp" data-line="452">FFmpegSnap::makeSnap</a></td></tr>
+<tr><td><code>server/Process.h / .cpp</code>、<code>ShellParser.h</code></td><td>启动 / 等待 / 杀死子进程；把命令行字符串拆成 argv</td><td><a class="src" data-path="server/Process.cpp" data-line="120">Process::run</a>、<a class="src" data-path="server/ShellParser.h" data-line="113">parse_shell_like</a></td></tr>
+<tr><td><code>server/System.h / .cpp</code></td><td>守护进程、崩溃时打印调用栈、调整 rlimit、执行 shell 命令</td><td><a class="src" data-path="server/System.cpp" data-line="135">startDaemon</a>、<a class="src" data-path="server/System.cpp" data-line="214">systemSetup</a>、<a class="src" data-path="server/System.cpp" data-line="86">sig_crash</a></td></tr>
+<tr><td><code>server/VideoStack.h / .cpp</code></td><td>多路拉流、解码、拼成一个画面、x264 编码成新流</td><td><a class="src" data-path="server/VideoStack.h" data-line="159">VideoStackManager</a>（需 <code>ENABLE_VIDEOSTACK</code> + <code>ENABLE_X264</code> + <code>ENABLE_FFMPEG</code>）</td></tr>
+<tr><td><code>server/pyinvoker.h / .cpp</code></td><td>内嵌 Python 解释器，用 Python 函数代替 hook</td><td><a class="src" data-path="server/pyinvoker.h" data-line="25">PythonInvoker</a>（需 <code>ENABLE_PYTHON</code>）</td></tr>
+<tr><td><code>src/Shell/</code></td><td>telnet 调试控制台；<code>media</code> 命令列出 / 踢掉流</td><td><a class="src" data-path="src/Shell/ShellSession.h" data-line="20">ShellSession</a>、<a class="src" data-path="src/Shell/ShellCMD.h" data-line="19">CMD_media</a></td></tr>
+<tr><td><code>src/Onvif/</code></td><td>WS-Discovery 组播搜索 ONVIF 设备；SOAP 取 RTSP 地址；自带 pugixml</td><td><a class="src" data-path="src/Onvif/Onvif.h" data-line="19">OnvifSearcher</a>、<a class="src" data-path="src/Onvif/SoapUtil.h" data-line="142">asyncGetStreamUri</a></td></tr>
+<tr><td><code>server/CMakeLists.txt</code></td><td>把 <code>server/*.cpp</code> 编成 <code>MediaServer</code>；<code>ENABLE_SERVER_LIB</code> 时编成静态库并定义 <code>DISABLE_MAIN</code>；<code>ENABLE_OBJCOPY</code> 时剥离调试信息到 <code>MediaServer.debug</code></td><td><a class="src" data-path="server/CMakeLists.txt" data-line="24"></a>、<a class="src" data-path="server/CMakeLists.txt" data-line="76"></a></td></tr>
+</table>
+
+<p><code>src/Shell</code> 和 <code>src/Onvif</code> 在 <code>src/</code> 下，被 <code>src/CMakeLists.txt</code> 的 <code>GLOB */*.cpp</code> 无条件编进 <code>zlmediakit</code> 静态库，但只有 MediaServer（<code>main.cpp</code> 和 <code>WebApi.cpp</code>）用到它们，所以放在这一页讲。</p>
+
+<h2>核心关系图</h2>
+
+<p>MediaServer 的各个部分之间几乎没有直接调用，都通过内核的 <code>NoticeCenter</code> 广播间接连接：会话类发出事件，WebApi / WebHook 作为监听者接住。</p>
+
+<div class="layers">
+  <div class="layer">
+    <div class="box">curl / 管理后台</div>
+    <div class="box">你的 hook 服务器</div>
+    <div class="box">ffplay / gst / 浏览器</div>
+  </div>
+  <div class="layer">
+    <div class="box key">main.cpp：start_main（进程、配置、端口）</div>
+  </div>
+  <div class="layer">
+    <div class="box key">WebApi：监听 kBroadcastHttpRequest</div>
+    <div class="box key">WebHook：监听推流 / 播放 / 注册等广播</div>
+    <div class="box">FFmpegSource / VideoStack / Onvif</div>
+  </div>
+  <div class="layer">
+    <div class="box">NoticeCenter 广播</div>
+    <div class="box">MediaSource 流管理</div>
+    <div class="box">PlayerProxy / PusherProxy</div>
+  </div>
+  <div class="layer">
+    <div class="box">会话类：RtspSession、RtmpSession、HttpSession、WebRtcSession、SrtSession、ShellSession</div>
+  </div>
+</div>
+
+<p>由此可以理解两个现象：一是 HTTP API 和普通的 HTTP 文件服务共用 <code>http.port</code>，WebApi 只是 <code>HttpSession</code> 的一个事件监听者；二是 hook 没开启时一切都"默认放行"，因为监听器发现 hook 地址为空就直接调用 invoker 允许。</p>
+
+<h2>启动流程：start_main</h2>
+
+<p><code>main</code> 只是调用 <code>start_main</code>（<a class="src" data-path="server/main.cpp" data-line="540"></a>）。整个启动顺序如下图，右下角的 <code>sem.wait()</code> 之后主线程就一直阻塞，所有业务都在 EventPoller 线程里运行。</p>
+
+<figure class="svg-fig">
+  <img src="assets/svg/12-startup.svg" alt="start_main 的顺序：解析命令行、加日志通道、-d 时 fork 守护进程、设置线程池、systemSetup、异步日志、加载配置、加载证书、读端口、安装 WebApi 和 WebHook、启动各端口、安装信号处理、sem.wait 阻塞、退出时卸载并发 on_server_exited">
+  <figcaption>图 1 · start_main 的执行顺序：左列做进程、日志、配置，右列起服务并等待退出</figcaption>
+</figure>
+
+<ol class="steps">
+  <li><b>解析命令行，加日志通道</b>（<a class="src" data-path="server/main.cpp" data-line="239"></a> ~ <a class="src" data-path="server/main.cpp" data-line="265"></a>）。控制台和文件两个日志通道在这里加上；文件日志默认写到可执行文件目录下的 <code>log/</code>。注意此时还没有设置 <code>AsyncLogWriter</code>，日志是同步写的。
+    <p>你加的 <code>PrintD("--------------sw--------2");</code> 在第 236 行，比添加日志通道还早。<code>Logger</code> 没有任何通道时会写到内部的默认控制台通道（<a class="src" data-path="3rdpart/ZLToolKit/src/Util/logger.cpp" data-line="130"></a>），所以这一行只会出现在终端上，不会进 <code>log/</code> 下的日志文件；板子上用 <code>&gt; /dev/null</code> 启动时就完全看不到。在 <code>-d</code> 模式下它由原始进程在 fork 之前打印，只打印一次，守护进程重启子进程时也不会再打印。</p>
+  </li>
+  <li><b>守护进程</b>：带 <code>-d</code> 时调用 <code>System::startDaemon</code>，详见下文<a href="#守护进程与崩溃栈">守护进程与崩溃栈</a>。
+<div class="code-title"><a class="src" data-path="server/main.cpp" data-line="268">main.cpp:268</a> 记下原始 pid，-d 时 fork</div>
+<pre><code>#if !defined(_WIN32)
+        pid_t pid = getpid();
+        bool kill_parent_if_failed = true;
+        if (bDaemon) {
+            // 启动守护进程
+<span class="hl">            System::startDaemon(kill_parent_if_failed);</span>
+        }
+#endif //! defined(_WIN32)</code></pre>
+    <p>从 <code>startDaemon</code> 返回的只有子进程；<code>pid</code> 是 fork 之前取的，所以在子进程里 <code>pid != getpid()</code>，它就是父进程的 pid，后面启动端口失败时用来杀父进程。</p>
+  </li>
+  <li><b>线程池与系统设置</b>：<code>EventPollerPool::setPoolSize(threads)</code>、CPU 亲和性（<a class="src" data-path="server/main.cpp" data-line="283"></a>），必须在第一次使用网络对象之前调用。源码注释提到，需要用 <code>getSnap</code>、<code>addFFmpegSource</code> 时可以关闭 CPU 亲和性（<code>--affinity 0</code>），不过 <code>Process</code> 在子进程里已经调用 <code>setThreadAffinity(-1)</code> 取消了绑核（<a class="src" data-path="server/Process.cpp" data-line="41"></a>）。然后 <code>System::systemSetup()</code> 把 core 文件和文件描述符上限调到最大，挂上崩溃处理（<a class="src" data-path="server/System.cpp" data-line="242"></a>），再设置异步日志（<a class="src" data-path="server/main.cpp" data-line="294"></a>）。</li>
+  <li><b>加载配置</b>：<code>loadIniConfig(g_ini_file)</code>，然后检查 <code>api.secret</code>：
+<div class="code-title"><a class="src" data-path="server/main.cpp" data-line="300">main.cpp:300</a> 默认 secret 会被换成随机值并写回文件</div>
+<pre><code>        loadIniConfig(g_ini_file.data());
+
+        auto &amp;secret = mINI::Instance()[API::kSecret];
+        if (secret == "035c73f7-bb6b-4889-a715-d9eb2d1925cc" || secret.empty()) {
+            // 使用默认secret被禁止启动
+<span class="hl">            secret = makeRandStr(32, true);</span>
+<span class="hl">            mINI::Instance().dumpFile(g_ini_file);</span>
+            WarnL &lt;&lt; "The " &lt;&lt; API::kSecret &lt;&lt; " is invalid, modified it to: " &lt;&lt; secret
+                  &lt;&lt; ", saved config file: " &lt;&lt; g_ini_file;
+        }</code></pre>
+    <p>所以板子上第一次启动后，<code>config.ini</code> 里的 secret 已经不是仓库里那个值了，要用 <code>grep ^secret= /userdata/zlm/config.ini</code> 查。<code>dumpFile</code> 会把整个配置表重新写一遍，文件里的注释格式会被规整。</p>
+    <p><code>loadIniConfig</code>（<a class="src" data-path="src/Common/config.cpp" data-line="25"></a>）先把文件解析到临时表，再逐键合并进全局表：已有的键覆盖，未知的键打 <code>WarnL "unknow config"</code> 后也加进去；最后广播 <code>kBroadcastReloadConfig</code>，所有 <code>GET_CONFIG</code> 静态变量随之刷新。文件不存在或解析失败时，把当前（默认）配置导出到该路径，所以 <code>-c</code> 指向一个不存在的文件会生成一份默认配置。</p>
+  </li>
+  <li><b>加载证书</b>：<code>-s</code> 指向文件就加载这一个，指向目录就加载目录下所有证书，最后加载的那个作为默认证书（<a class="src" data-path="server/main.cpp" data-line="312"></a>）。加载动作存进全局 <code>g_reload_certificates</code>，供 SIGHUP 时重新执行。</li>
+  <li><b>读端口、创建 Server 对象</b>（<a class="src" data-path="server/main.cpp" data-line="334"></a> ~ <a class="src" data-path="server/main.cpp" data-line="417"></a>）。端口只在这里读一次，之后改 <code>rtsp.port</code> 之类的配置不会生效，必须重启进程。</li>
+  <li><b>安装 WebApi 和 WebHook</b>（<a class="src" data-path="server/main.cpp" data-line="420"></a>）。<code>installWebHook</code> 的最后会发 <code>on_server_started</code> 并启动 keepalive 定时器（<a class="src" data-path="server/WebHook.cpp" data-line="866"></a>），这发生在端口启动<b>之前</b>：hook 服务器收到 started 时，MediaServer 其实还没开始监听。</li>
+  <li><b>启动各端口</b>：
+<div class="code-title"><a class="src" data-path="server/main.cpp" data-line="425">main.cpp:425</a> 端口为 0 就跳过；任何一个失败整个进程退出</div>
+<pre><code>        try {
+            // rtsp服务器，端口默认554
+            if (rtspPort) { rtspSrv-&gt;start&lt;RtspSession&gt;(rtspPort, listen_ip); }
+            // rtsps服务器，端口默认322
+            if (rtspsPort) { rtspSSLSrv-&gt;start&lt;RtspSessionWithSSL&gt;(rtspsPort, listen_ip); }
+            <span class="c">// ... rtmp / rtmps</span>
+            // http服务器，端口默认80
+<span class="hl">            if (httpPort) { httpSrv-&gt;start&lt;HttpSession&gt;(httpPort, listen_ip); }</span>
+            // https服务器，端口默认443
+            if (httpsPort) { httpsSrv-&gt;start&lt;HttpsSession&gt;(httpsPort, listen_ip); }
+            <span class="c">// ... shell / rtp_proxy / webrtc / srt</span>
+        } catch (std::exception &amp;ex) {
+            ErrorL &lt;&lt; "Start server failed: " &lt;&lt; ex.what();
+            sleep(1);
+#if !defined(_WIN32)
+<span class="hl">            if (pid != getpid() &amp;&amp; kill_parent_if_failed) {</span>
+                // 杀掉守护进程
+                kill(pid, SIGINT);
+            }
+#endif
+            return -1;
+        }</code></pre>
+    <p>注释里写 rtsps 默认 322，代码里的默认值其实是 332（<a class="src" data-path="server/main.cpp" data-line="87"></a>），<code>config.ini</code> 里则是 0（不开启）。板子上 80 端口被 nginx 占用时，<code>httpSrv-&gt;start</code> 抛异常，整个 MediaServer 退出，这就是要把 <code>http.port</code> 改成 8080 的原因。</p>
+  </li>
+  <li><b>安装信号处理并阻塞</b>：见下文<a href="#信号与热加载">信号与热加载</a>。<code>sem.wait()</code> 返回后依次 <code>unInstallWebApi</code>、<code>unInstallWebHook</code>、<code>onProcessExited</code>（发 <code>on_server_exited</code>），休眠 1 秒后 <code>return 0</code>（<a class="src" data-path="server/main.cpp" data-line="523"></a>）。</li>
+</ol>
+
+<h3>命令行参数</h3>
+
+<table>
+<tr><th>参数</th><th>默认值</th><th>作用</th><th>位置</th></tr>
+<tr><td><code>-d, --daemon</code></td><td>关闭</td><td>守护进程模式（非 Windows）</td><td><a class="src" data-path="server/main.cpp" data-line="131"></a></td></tr>
+<tr><td><code>-l, --level</code></td><td>1（LDebug）</td><td>日志等级 0~4 = LTrace~LError，同时作用于控制台和文件</td><td><a class="src" data-path="server/main.cpp" data-line="140"></a></td></tr>
+<tr><td><code>-m, --max_day</code></td><td>7</td><td>日志文件最多保留天数</td><td><a class="src" data-path="server/main.cpp" data-line="148"></a></td></tr>
+<tr><td><code>-c, --config</code></td><td>可执行文件目录 + <code>config.ini</code></td><td>配置文件路径；不存在时导出默认配置</td><td><a class="src" data-path="server/main.cpp" data-line="156"></a></td></tr>
+<tr><td><code>-s, --ssl</code></td><td>可执行文件目录 + <code>default.pem</code></td><td>证书文件或目录（p12 / pem）</td><td><a class="src" data-path="server/main.cpp" data-line="164"></a></td></tr>
+<tr><td><code>-t, --threads</code></td><td>CPU 核数</td><td>EventPoller 和后台 WorkThreadPool 的线程数</td><td><a class="src" data-path="server/main.cpp" data-line="172"></a></td></tr>
+<tr><td><code>--affinity</code></td><td>1</td><td>线程是否绑核</td><td><a class="src" data-path="server/main.cpp" data-line="180"></a></td></tr>
+<tr><td><code>-v, --version</code></td><td>—</td><td>打印编译时间和 git 信息后退出（需 <code>ENABLE_VERSION</code>）</td><td><a class="src" data-path="server/main.cpp" data-line="189"></a></td></tr>
+<tr><td><code>--log-slice</code> / <code>--log-size</code></td><td>100 / 256</td><td>日志切片最多个数 / 单个切片上限（MB）</td><td><a class="src" data-path="server/main.cpp" data-line="200"></a>、<a class="src" data-path="server/main.cpp" data-line="208"></a></td></tr>
+<tr><td><code>--log-dir</code></td><td>可执行文件目录 + <code>log/</code></td><td>日志目录</td><td><a class="src" data-path="server/main.cpp" data-line="216"></a></td></tr>
+</table>
+
+<p>"可执行文件目录"是 <code>exeDir()</code>，与当前工作目录无关。板子上就是 <code>/userdata/zlm/</code>。但 <code>config.ini</code> 里的相对路径（<code>./www</code>、<code>./www/snap/</code>、<code>./ffmpeg/ffmpeg.log</code>）是经 <code>File::absolutePath("", ...)</code> 换算的，以哪个目录为基准本页没有逐一核实；按 <code>BUILD_RK3588.md</code> 里先 <code>cd /userdata/zlm</code> 再启动，两者一致，不会出问题。</p>
+
+<h3>端口一览</h3>
+
+<p>端口配置键分散在几个地方：http / shell / rtsp / rtmp / rtp_proxy 在 <code>server/main.cpp</code> 顶部定义，rtc 在 <code>webrtc/WebRtcTransport.cpp</code>，srt 在 <code>srt/SrtTransport.cpp</code>。"代码默认"是没有配置文件时的值，<code>config.ini</code> 里写了的以文件为准：</p>
+
+<table>
+<tr><th>配置键</th><th>代码默认</th><th>config.ini</th><th>协议 / 会话类</th><th>启动位置</th></tr>
+<tr><td><code>http.port</code></td><td>80（<a class="src" data-path="server/main.cpp" data-line="64"></a>）</td><td>80（<a class="src" data-path="conf/config.ini" data-line="420"></a>），板子上改成 8080</td><td>TCP，<code>HttpSession</code>：API、HTTP-FLV、HLS、WebSocket、静态文件</td><td><a class="src" data-path="server/main.cpp" data-line="442"></a></td></tr>
+<tr><td><code>http.sslport</code></td><td>443</td><td>443（<a class="src" data-path="conf/config.ini" data-line="430"></a>）</td><td>TCP，<code>HttpsSession</code></td><td><a class="src" data-path="server/main.cpp" data-line="445"></a></td></tr>
+<tr><td><code>rtsp.port</code> / <code>rtsp.sslport</code></td><td>554 / 332</td><td>554 / 0（<a class="src" data-path="conf/config.ini" data-line="763"></a>、<a class="src" data-path="conf/config.ini" data-line="766"></a>）</td><td>TCP，<code>RtspSession</code>；RTP over UDP 另用随机端口</td><td><a class="src" data-path="server/main.cpp" data-line="428"></a></td></tr>
+<tr><td><code>rtmp.port</code> / <code>rtmp.sslport</code></td><td>1935 / 19350</td><td>1935 / 0（<a class="src" data-path="conf/config.ini" data-line="511"></a>、<a class="src" data-path="conf/config.ini" data-line="514"></a>）</td><td>TCP，<code>RtmpSession</code></td><td><a class="src" data-path="server/main.cpp" data-line="435"></a></td></tr>
+<tr><td><code>shell.port</code></td><td>9000（<a class="src" data-path="server/main.cpp" data-line="75"></a>）</td><td>0（<a class="src" data-path="conf/config.ini" data-line="784"></a>）</td><td>TCP，<code>ShellSession</code>（telnet 控制台）</td><td><a class="src" data-path="server/main.cpp" data-line="449"></a></td></tr>
+<tr><td><code>rtp_proxy.port</code></td><td>10000</td><td>10000（<a class="src" data-path="conf/config.ini" data-line="549"></a>）</td><td>UDP + TCP，<code>RtpServer</code>（GB28181）</td><td><a class="src" data-path="server/main.cpp" data-line="454"></a></td></tr>
+<tr><td><code>rtc.port</code> / <code>rtc.tcpPort</code></td><td>8000 / 8000（<a class="src" data-path="webrtc/WebRtcTransport.cpp" data-line="122"></a>）</td><td>8000 / 8000（<a class="src" data-path="conf/config.ini" data-line="640"></a>、<a class="src" data-path="conf/config.ini" data-line="647"></a>）</td><td>UDP / TCP，<code>WebRtcSession</code></td><td><a class="src" data-path="server/main.cpp" data-line="460"></a></td></tr>
+<tr><td><code>rtc.signalingPort</code> / <code>signalingSslPort</code> / <code>icePort</code> / <code>iceTcpPort</code></td><td>全部 0</td><td>全部 0（<a class="src" data-path="conf/config.ini" data-line="592"></a>）</td><td>WebSocket 信令、STUN/TURN</td><td><a class="src" data-path="server/main.cpp" data-line="465"></a></td></tr>
+<tr><td><code>srt.port</code></td><td>9000（<a class="src" data-path="srt/SrtTransport.cpp" data-line="25"></a>）</td><td>9000（<a class="src" data-path="conf/config.ini" data-line="724"></a>）</td><td>UDP，<code>SrtSession</code></td><td><a class="src" data-path="server/main.cpp" data-line="475"></a></td></tr>
+<tr><td><code>general.listen_ip</code></td><td><code>::</code></td><td><code>::</code>（<a class="src" data-path="conf/config.ini" data-line="244"></a>）</td><td>上面除信令、ICE 外的服务都绑这个地址</td><td><a class="src" data-path="server/main.cpp" data-line="334"></a></td></tr>
+</table>
+
+<p>两个容易误会的地方：<code>shell.port</code> 的代码默认是 9000，和 <code>srt.port</code> 的 9000 数字相同，但一个是 TCP、一个是 UDP，不冲突；如果你的 <code>config.ini</code> 来自老版本、缺了 <code>[shell] port=0</code>，telnet 控制台会悄悄开在 9000 上，且 hook 没开时任何人都能登录（见<a href="#shell-与-onvif">Shell 与 Onvif</a>）。</p>
+
+<h3>信号与热加载</h3>
+
+<div class="code-title"><a class="src" data-path="server/main.cpp" data-line="493">main.cpp:493</a> SIGINT/SIGTERM 退出，SIGHUP 重载配置和证书</div>
+<pre><code>        static semaphore sem;
+        signal(SIGINT, [](int) {
+            InfoL &lt;&lt; "SIGINT:exit";
+            signal(SIGINT, SIG_IGN); // 设置退出信号
+<span class="hl">            sem.post();</span>
+        }); // 设置退出信号
+
+        signal(SIGTERM,[](int) {
+            WarnL &lt;&lt; "SIGTERM:exit";
+            signal(SIGTERM, SIG_IGN);
+            sem.post();
+        });
+
+#if !defined(_WIN32)
+        signal(SIGHUP, [](int) {
+<span class="hl">            mediakit::loadIniConfig(g_ini_file.data());</span>
+            g_reload_certificates();
+        });
+#endif
+        <span class="c">// ... ENABLE_PYTHON：加载 python.plugin</span>
+        sem.wait();</code></pre>
+
+<ul>
+  <li><b>热加载有三条路</b>：<code>kill -HUP &lt;子进程 pid&gt;</code>；调用 <code>/index/api/setServerConfig</code>（改内存里的配置、广播 reload、写回文件，<a class="src" data-path="server/WebApi.cpp" data-line="896"></a>）；改 hook 相关配置时也可以直接改文件后发 SIGHUP。生效范围取决于读取方式：用 <code>GET_CONFIG</code> 读取的键会随 reload 刷新（<a class="src" data-path="src/Common/config.h" data-line="196"></a>），端口这种只在启动时读一次的键不会。</li>
+  <li><b>SIGHUP 的处理函数里做了文件 IO、加锁和广播</b>，这些都不是异步信号安全的操作。信号正好打断一个持有相关锁的线程时，理论上可能死锁。更稳妥的做法是用 <code>setServerConfig</code> 接口。</li>
+  <li><code>systemSetup</code> 先把 SIGHUP 设成忽略（<a class="src" data-path="server/System.cpp" data-line="246"></a>），这里又重新设成重载，后者生效。但 <code>-d</code> 模式下的父进程从来不会走到这两处（它一直停在 <code>startDaemon</code> 里），它对 SIGHUP 的处理方式是从启动它的 shell 继承来的：用 <code>nohup</code> 启动时是忽略，直接在终端里启动则是默认动作（终止进程）。所以没用 <code>nohup</code> 时，<code>pkill -HUP -f MediaServer</code> 会把父进程杀掉。</li>
+</ul>
+
+<h3>守护进程与崩溃栈</h3>
+
+<p><code>-d</code> 不是传统意义的 daemonize：没有 <code>setsid</code>、没有 <code>chdir</code>、没有重定向标准输出，只是 fork 一个子进程干活，父进程留下来当看门狗。</p>
+
+<figure class="svg-fig">
+  <img src="assets/svg/12-daemon.svg" alt="父进程在 startDaemon 里 fork 子进程，装好 SIGINT 和 SIGTERM 处理后 waitpid；子进程从 startDaemon 返回继续启动，退出或崩溃后父进程 sleep 3 秒再 fork；子进程首次启动端口失败时 kill 父进程">
+  <figcaption>图 2 · -d 守护进程模式：父进程只负责重启子进程，所有服务都在子进程里</figcaption>
+</figure>
+
+<div class="code-title"><a class="src" data-path="server/System.cpp" data-line="135">System.cpp:135</a> fork → 子进程返回，父进程 waitpid 循环</div>
+<pre><code>void System::startDaemon(bool &amp;kill_parent_if_failed) {
+    kill_parent_if_failed = true;
+#ifndef _WIN32
+    static pid_t pid;
+    do {
+<span class="hl">        pid = fork();</span>
+        if (pid == -1) {
+            WarnL &lt;&lt; "fork失败:" &lt;&lt; get_uv_errmsg();
+            <span class="c">// ... 休眠1秒再试</span>
+            sleep(1);
+            continue;
+        }
+
+        if (pid == 0) {
+            // 子进程
+<span class="hl">            return;</span>
+        }
+
+        // 父进程,监视子进程是否退出
+        DebugL &lt;&lt; "启动子进程:" &lt;&lt; pid;
+        signal(SIGINT, [](int) {
+            WarnL &lt;&lt; "收到主动退出信号,关闭父进程与子进程";
+            kill(pid, SIGINT);
+            exit(0);
+        });
+
+        signal(SIGTERM,[](int) {
+            WarnL &lt;&lt; "收到主动退出信号,关闭父进程与子进程";
+            kill(pid, SIGINT);
+            exit(0);
+        });
+
+        do {
+            int status = 0;
+<span class="hl">            if (waitpid(pid, &amp;status, 0) &gt;= 0) {</span>
+                WarnL &lt;&lt; "子进程退出";
+                // 休眠3秒再启动子进程
+                sleep(3);
+                <span class="c">// ... 重启子进程失败时不应该杀掉守护进程</span>
+<span class="hl">                kill_parent_if_failed = false;</span>
+                break;
+            }
+            DebugL &lt;&lt; "waitpid被中断:" &lt;&lt; get_uv_errmsg();
+        } while (true);
+    } while (true);
+#endif // _WIN32
+}</code></pre>
+
+<p>要点：</p>
+<ul>
+  <li><b>为什么 <code>pgrep -a MediaServer</code> 看到两个 <code>./MediaServer -d</code></b>：fork 不改变命令行，父子两个进程的 cmdline 一模一样。pid 小的是父进程（守护），pid 大的是子进程（干活）；子进程被重启过的话，它的 pid 会变，父进程不变。</li>
+  <li><b>父进程不打日志到异步线程</b>：父进程停在 <code>startDaemon</code>，没有执行 <code>systemSetup</code> 和 <code>setWriter(AsyncLogWriter)</code>，也就没有崩溃栈处理。它的 "启动子进程"、"子进程退出" 日志会同步写进同一个 <code>log/</code> 目录。</li>
+  <li><b>首次启动失败杀父进程</b>：第一次 fork 时 <code>kill_parent_if_failed</code> 为 true，子进程启动端口失败就 <code>kill(父, SIGINT)</code>，父进程的处理函数再杀子进程并退出，整个程序结束——这是你遇到 80 端口被占时 MediaServer 起不来的过程。父进程重启出来的子进程继承到的是 false，之后再失败只会被父进程每 3 秒重试一次。</li>
+  <li><b>restartServer 只在 <code>-d</code> 下有效</b>：<code>/index/api/restartServer</code> 1 秒后给自己发 SIGINT，再过 3 秒强制 <code>exit(0)</code>（<a class="src" data-path="server/WebApi.cpp" data-line="964"></a>）。有父进程时它会被重新拉起；没有 <code>-d</code> 时进程直接退出。</li>
+  <li><b>停止</b>：<code>pkill -f "MediaServer -d"</code> 同时匹配父子两个进程，都收到 SIGTERM。父进程转发 SIGINT 给子进程后 <code>exit(0)</code>，子进程 <code>sem.post</code> 后走正常退出流程。</li>
+</ul>
+
+<p><b>崩溃栈</b>：<code>systemSetup</code> 把 SIGSEGV、SIGABRT 交给 <code>sig_crash</code>（<a class="src" data-path="server/System.cpp" data-line="86"></a>）。它用 <code>backtrace</code> 取栈，在 Linux 上对每一帧再调用 <code>addr2line -C -f -e &lt;可执行文件&gt;</code> 尝试解析出函数名和行号，结果写到 <code>exeDir()/crash.&lt;pid&gt;</code>（<a class="src" data-path="server/System.cpp" data-line="127"></a>）并打印到 stderr，然后恢复默认处理让进程真正崩溃。板子上的影响：</p>
+<ul>
+  <li>崩溃文件在 <code>/userdata/zlm/crash.&lt;子进程 pid&gt;</code>，崩溃后父进程 3 秒内拉起新的子进程，服务会自己恢复，只看 <code>pgrep</code> 不一定发现崩溃过，要留意这个文件和日志里的"子进程退出"。</li>
+  <li>你的交叉编译用了 <code>-O3 -g0</code> 和 <code>-DENABLE_OBJCOPY=OFF</code>，可执行文件里没有调试信息，<code>addr2line</code> 只能给出 <code>??</code>。板子上的 Buildroot 有没有 <code>addr2line</code> 也未核实。需要定位崩溃时，在 Mac 上用带调试信息的同版本产物和交叉工具链的 <code>addr2line</code> 解析 crash 文件里的地址。</li>
+  <li><code>sig_crash</code> 在信号处理函数里调用 <code>System::execute</code>（popen）、分配内存、写文件，本身也不是异步信号安全的，极端情况下会卡在崩溃处理里，此时父进程的 <code>waitpid</code> 也不会返回（未实测）。</li>
+</ul>
+
+<h2>HTTP API：WebApi</h2>
+
+<p>WebApi 不是一个独立的 HTTP 服务器。<code>HttpSession</code> 每收到一个请求，先广播 <code>kBroadcastHttpRequest</code>（<a class="src" data-path="src/Http/HttpSession.cpp" data-line="934"></a>），WebApi 的监听器按 URL 在 API 表里查，命中就接管这个请求；没命中就什么都不做，<code>HttpSession</code> 继续按静态文件 / 直播流处理。</p>
+
+<figure class="svg-fig">
+  <img src="assets/svg/12-api-flow.svg" alt="HttpSession 广播 kBroadcastHttpRequest，WebApi 监听器在 s_map_api 中查找 URL，命中后 consumed 置 true，可选包装调试 invoker，然后 async 到下一轮事件循环执行 toApi 包装、CHECK_SECRET、CHECK_ARGS、业务代码，最后 invoker 回复 JSON；ApiRetException 回复后关闭连接，其他异常回复 -400">
+  <figcaption>图 3 · 一个 /index/api/xxx 请求的处理路径：全程在 HttpSession 所在的 poller 线程，但分两轮事件循环</figcaption>
+</figure>
+
+<h3>注册与分发</h3>
+
+<p>所有 API 存在一张静态表 <code>s_map_api</code> 里（<a class="src" data-path="server/WebApi.cpp" data-line="102"></a>），键比较时不区分大小写。<code>installWebApi()</code> 先调 <code>addHttpListener()</code> 挂监听器，再用 <code>api_regist</code> 逐个注册约 80 个接口。</p>
+
+<div class="code-title"><a class="src" data-path="server/WebApi.cpp" data-line="306">WebApi.cpp:306</a> 查表、标记已消费、投递到下一轮循环执行</div>
+<pre><code>    NoticeCenter::Instance().addListener(&amp;web_api_tag, Broadcast::kBroadcastHttpRequest, [](BroadcastHttpRequestArgs) {
+<span class="hl">        auto it = s_map_api.find(parser.url());</span>
+        if (it == s_map_api.end()) {
+            return;
+        }
+        // 该api已被消费
+<span class="hl">        consumed = true;</span>
+
+        if(api_debug){
+            <span class="c">// ... 用一个打印请求 / 响应的 newInvoker 替换 invoker</span>
+        }
+        auto helper = static_cast&lt;SocketHelper &amp;&gt;(sender).shared_from_this();
+        // 在本poller线程下一次事件循环时执行http api，防止占用NoticeCenter的锁
+<span class="hl">        helper-&gt;getPoller()-&gt;async([it, parser, invoker, helper]() {</span>
+            try {
+                it-&gt;second(parser, invoker, *helper);
+            } catch (ApiRetException &amp;ex) {
+                responseApi(ex.code(), ex.what(), invoker, &amp;ex);
+<span class="hl">                helper-&gt;getPoller()-&gt;async([helper, ex]() { helper-&gt;shutdown(SockException(Err_shutdown, ex.what())); }, false);</span>
+            }
+#ifdef ENABLE_MYSQL
+            catch (SqlException &amp;ex) {
+                responseApi(API::SqlFailed, StrPrinter &lt;&lt; "操作数据库失败:" &lt;&lt; ex.what() &lt;&lt; ":" &lt;&lt; ex.getSql(), invoker, &amp;ex);
+            }
+#endif // ENABLE_MYSQL
+            catch (std::exception &amp;ex) {
+                responseApi(API::Exception, ex.what(), invoker);
+            }
+        },false);
+    });</code></pre>
+
+<ul>
+  <li><b>为什么 async 一下</b>：<code>NoticeCenter</code> 分发广播时持有自己的锁，API 实现可能很重，也可能再发广播。延到下一轮事件循环执行就不会长时间占着广播。仍然是同一个线程，所以 API 实现里访问这个连接是安全的；但访问别的流要切到流的归属线程（下面几条实现路径都这么做）。</li>
+  <li><b><code>apiDebug=1</code>（默认）</b>：每个 API 请求的方法、URL、头、请求体和 4 KB 以内的响应都会以 Debug 级别打到日志里。排查接口问题很方便，但请求里的 <code>secret</code> 也会原样进日志。</li>
+  <li><b>异常即回复</b>：<code>CHECK_ARGS</code>、<code>CHECK_SECRET</code> 和业务代码都用抛异常的方式返回错误。注意 <code>ApiRetException</code>（包括鉴权失败、缺参数、"流不存在"之类）在回复后会<b>关闭这个 HTTP 连接</b>，keep-alive 的客户端下一次请求要重新连接。</li>
+</ul>
+
+<h3>参数与返回格式</h3>
+
+<p><code>api_regist</code> 有 6 个重载（<a class="src" data-path="server/WebApi.h" data-line="200"></a> ~ <a class="src" data-path="server/WebApi.h" data-line="217"></a>），按参数形式和是否异步组合：</p>
+<table>
+<tr><th>宏</th><th>参数对象 <code>allArgs</code></th><th>谁调用 invoker</th></tr>
+<tr><td><code>API_ARGS_MAP</code></td><td><code>ArgsMap</code>：URL 参数 + form / JSON 一层展开（<a class="src" data-path="server/WebApi.cpp" data-line="261">getAllArgs</a>）</td><td>包装函数，在你的代码返回后自动回复 <code>val</code></td></tr>
+<tr><td><code>API_ARGS_MAP_ASYNC</code></td><td>同上</td><td>你自己，可以在任意线程、稍后调用</td></tr>
+<tr><td><code>API_ARGS_JSON</code> / <code>_ASYNC</code></td><td><code>ArgsJson</code>：请求体必须是 <code>application/json</code>，支持嵌套</td><td>同上两种</td></tr>
+<tr><td><code>API_ARGS_STRING</code> / <code>_ASYNC</code></td><td><code>ArgsString</code>：原始请求体（例如 WebRTC 的 SDP）</td><td>同上两种</td></tr>
+</table>
+
+<div class="code-title"><a class="src" data-path="server/WebApi.cpp" data-line="140">WebApi.cpp:140</a> 包装函数：先填 code=0，同步版在返回后自动回复</div>
+<pre><code>static HttpApi toApi(const function&lt;void(API_ARGS_MAP_ASYNC)&gt; &amp;cb) {
+    return [cb](const Parser &amp;parser, const HttpSession::HttpResponseInvoker &amp;invoker, SockInfo &amp;sender) {
+        GET_CONFIG(string, charSet, Http::kCharSet);
+        HttpSession::KeyValue headerOut;
+        headerOut["Content-Type"] = string("application/json; charset=") + charSet;
+
+        Json::Value val;
+<span class="hl">        val["code"] = API::Success;</span>
+
+        // 参数解析成map
+        auto args = getAllArgs(parser);
+        cb(sender, headerOut, ArgsMap(parser, args), val, invoker);
+    };
+}
+
+static HttpApi toApi(const function&lt;void(API_ARGS_MAP)&gt; &amp;cb) {
+    return toApi([cb](API_ARGS_MAP_ASYNC) {
+        cb(API_ARGS_VALUE);
+<span class="hl">        invoker(200, headerOut, val.toStyledString());</span>
+    });
+}</code></pre>
+
+<p>几条规则：</p>
+<ul>
+  <li><b>所有 API 都支持 GET 和 POST</b>，HTTP 状态码几乎总是 200，成败看 JSON 里的 <code>code</code>：0 成功、-1 业务失败、-100 鉴权失败、-200 SQL、-300 参数错误、-400 代码异常、-500 未找到（<a class="src" data-path="server/WebApi.h" data-line="47"></a>）。失败时 <code>msg</code> 是原因。</li>
+  <li><b>参数优先级</b>：<code>getAllArgs</code> 先放 form / JSON 请求体，再用 URL 参数覆盖同名键（<a class="src" data-path="server/WebApi.cpp" data-line="286"></a>）。<code>allArgs["key"]</code> 在 args 里找不到时还会去 URL 参数和 <b>HTTP 头</b>里找（<a class="src" data-path="server/WebApi.h" data-line="124"></a>），所以 <code>secret</code> 也可以放在请求头里。</li>
+  <li><b>JSON 请求体只展开一层</b>：<code>getAllArgs</code> 对每个顶层键调用 <code>asString()</code>，嵌套对象或数组会抛异常，被 catch 后只打一条警告，整个请求体的参数都丢了。需要嵌套参数的接口（如 <code>stack/start</code>）用 <code>API_ARGS_JSON</code> 注册。</li>
+  <li><b>缺参数</b>：<code>CHECK_ARGS("vhost","app")</code> 检查的是"非空"，任何一个为空就抛 <code>InvalidArgsException("Required parameter missed: ...")</code>（<a class="src" data-path="server/WebApi.h" data-line="231"></a>）。</li>
+</ul>
+
+<h3>鉴权</h3>
+
+<div class="code-title"><a class="src" data-path="server/WebApi.cpp" data-line="801">WebApi.cpp:801</a> IP 白名单 → 登录 cookie → secret 参数</div>
+<pre><code>template &lt;typename T&gt;
+void check_secret(toolkit::SockInfo &amp;sender, mediakit::HttpSession::KeyValue &amp;headerOut, const HttpAllArgs&lt;T&gt; &amp;allArgs, Json::Value &amp;val) {
+    GET_CONFIG(std::string, api_secret, API::kSecret);
+
+    auto ip = sender.get_peer_ip();
+<span class="hl">    if (!HttpFileManager::isIPAllowed(ip)) {</span>
+        throw AuthException("Your ip is not allowed to access the service.");
+    }
+
+    try {
+        auto logined_cookie = HttpCookieManager::Instance().getCookie(kLoginedCookieName, allArgs.getParser().getHeader());
+        if (!logined_cookie) {
+            <span class="c">// ... 没有登录 cookie：下发一个 ZLM_UNLOGIN cookie</span>
+            throw AuthException("Please login first", headerOut, val);
+        }
+        // 优先cookie登陆鉴权
+    } catch (...) {
+        try {
+            // cookie登陆鉴权失败了再比对secret
+            CHECK_ARGS("secret");
+<span class="hl">            if (api_secret != allArgs["secret"]) {</span>
+                throw AuthException("Incorrect secret");
+            }
+            val.removeMember("cookie");
+            return;
+        } catch (...) {
+            // 未提供secret或secret不匹配，这个异常隐藏
+        }
+        // secret鉴权模式失败，抛出要求cookie登录的异常
+        throw;
+    }
+}</code></pre>
+
+<ul>
+  <li><b>第一道是 IP 白名单</b>：<code>http.allow_ip_range</code>，默认包含 <code>::1</code>、<code>127.0.0.1</code> 和三个私网段（<a class="src" data-path="conf/config.ini" data-line="463"></a>）。你的 Mac 在 192.168.x.x，在白名单内；白名单为空字符串表示不限制。不在白名单里的 IP，secret 对了也会被拒绝。</li>
+  <li><b>第二道是登录 cookie，第三道是 secret</b>：<code>/index/api/login</code>（<a class="src" data-path="server/WebApi.cpp" data-line="2543"></a>）成功后下发 <code>ZLM_LOGINED</code> cookie，有效期 24 小时，这是给网页管理后台用的。脚本和 curl 一般直接带 <code>secret</code>。两者都不满足时，返回的错误消息是 "Please login first"，不是 "Incorrect secret"——secret 错误的异常被故意吞掉了，排查时不要被这个消息误导。</li>
+  <li><b>本机访问也要 secret</b>：<code>WebApi.h</code> 的注释（<a class="src" data-path="server/WebApi.h" data-line="236"></a>）和 <code>config.ini</code> 的注释（<a class="src" data-path="conf/config.ini" data-line="20"></a>）都说 127.0.0.1 不检查密钥，但上面的实现里没有这个分支，注释已过时。</li>
+  <li><b>不检查 secret 的接口</b>：<code>/index/api/webrtc</code>、<code>whip</code>、<code>whep</code> 等给播放器用的接口，以及 <code>login</code> 本身不调用 <code>CHECK_SECRET()</code>；管理类接口都会调用。<code>getApiList</code> 也要 secret。</li>
+</ul>
+
+<h3>接口分类</h3>
+
+<p>完整列表可以用 <code>getApiList</code> 拿到。按用途分：</p>
+<table>
+<tr><th>类别</th><th>接口</th><th>说明</th></tr>
+<tr><td>服务器</td><td><code>getServerConfig</code>、<code>setServerConfig</code>、<code>restartServer</code>、<code>version</code>、<code>getThreadsLoad</code>、<code>getWorkThreadsLoad</code>、<code>getStatistic</code>、<code>getApiList</code></td><td><code>getServerConfig</code> 不返回 secret；<code>setServerConfig</code> 忽略不存在的键，并禁止修改 <code>ffmpeg.bin</code>、<code>ffmpeg.snap</code>、<code>api.downloadRoot</code>（<a class="src" data-path="server/WebApi.cpp" data-line="915"></a>）</td></tr>
+<tr><td>流查询与控制</td><td><code>getMediaList</code>、<code>isMediaOnline</code>、<code>getMediaInfo</code>、<code>getMediaPlayerList</code>、<code>close_stream(s)</code>、<code>setStreamSpeed</code>、<code>pauseStream</code>、<code>seekStream</code>、<code>addProbe</code>、<code>broadcastMessage</code></td><td>见 <a href="01-mediasource.html">01</a></td></tr>
+<tr><td>会话</td><td><code>getAllSession</code>、<code>kick_session(s)</code></td><td>列出 / 踢掉 TCP 连接</td></tr>
+<tr><td>拉流 / 推流代理</td><td><code>addStreamProxy</code>、<code>delStreamProxy</code>、<code>listStreamProxy</code>、<code>getProxyInfo</code>、<code>addStreamPusherProxy</code>、<code>delStreamPusherProxy</code>、<code>listStreamPusherProxy</code>、<code>getProxyPusherInfo</code></td><td>见 <a href="08-player-pusher.html">08</a></td></tr>
+<tr><td>FFmpeg</td><td><code>addFFmpegSource</code>、<code>delFFmpegSource</code>、<code>listFFmpegSource</code>、<code>getSnap</code>、<code>deleteSnapDirectory</code></td><td>见下文</td></tr>
+<tr><td>录制与点播</td><td><code>startRecord</code>、<code>stopRecord</code>、<code>isRecording</code>、<code>startRecordTask</code>、<code>setRecordSpeed</code>、<code>seekRecordStamp</code>、<code>getMP4RecordFile</code>、<code>deleteRecordDirectory</code>、<code>loadMP4File</code>、<code>downloadFile</code></td><td>见 <a href="06-record.html">06</a></td></tr>
+<tr><td>RTP / GB28181</td><td><code>openRtpServer(Multiplex)</code>、<code>connectRtpServer</code>、<code>closeRtpServer</code>、<code>listRtpServer</code>、<code>updateRtpServerSSRC</code>、<code>getRtpInfo</code>、<code>startSendRtp(Passive/Talk)</code>、<code>stopSendRtp</code>、<code>listRtpSender</code>、<code>pauseRtpCheck</code>、<code>resumeRtpCheck</code></td><td>需 <code>ENABLE_RTPPROXY</code>，见 <a href="07-rtp-gb28181.html">07</a></td></tr>
+<tr><td>WebRTC</td><td><code>webrtc</code>、<code>whip</code>、<code>whep</code>、<code>addWebrtcRoomKeeper</code> 等</td><td>需 <code>ENABLE_WEBRTC</code>，见 <a href="09-webrtc.html">09</a></td></tr>
+<tr><td>其他</td><td><code>searchOnvifDevice</code>、<code>getStreamUrl</code>、<code>stack/start</code>、<code>stack/reset</code>、<code>stack/stop</code>、<code>login</code>、<code>logout</code>、<code>downloadBin</code></td><td>见下文</td></tr>
+</table>
+
+<h3>几条实现路径</h3>
+
+<p><b>getMediaList</b>：遍历全局流表，按 schema / vhost / app / stream 过滤。只命中一路流时，切到这路流的归属线程再生成 JSON，因为丢包率等统计只能在归属线程里安全读取：</p>
+<div class="code-title"><a class="src" data-path="server/WebApi.cpp" data-line="1048">WebApi.cpp:1048</a> getMediaList：单路流在归属线程里取数据</div>
+<pre><code>    api_regist("/index/api/getMediaList",[](API_ARGS_MAP_ASYNC){
+        CHECK_SECRET();
+        // 获取所有MediaSource列表
+        std::list&lt;MediaSource::Ptr&gt; lst;
+        MediaSource::for_each_media([&amp;](const MediaSource::Ptr &amp;media) {
+            lst.emplace_back(media);
+        }, allArgs["schema"], allArgs["vhost"], allArgs["app"], allArgs["stream"]);
+
+        if (lst.size() == 1) {
+            // 如果是搜索单一流，那么在它的归属线程中执行，用于获取丢包率参数
+            auto front = std::move(lst.front());
+<span class="hl">            front-&gt;getOwnerPoller()-&gt;async([=]() mutable {</span>
+                val["data"].append(makeMediaSourceJson(*front));
+                invoker(200, headerOut, val.toStyledString());
+            });
+        } else {
+            for (auto &amp;media : lst) {
+                val["data"].append(makeMediaSourceJson(*media));
+            }
+            invoker(200, headerOut, val.toStyledString());
+        }
+    });</code></pre>
+<p>你 gst 推一路 RTSP 上来，<code>getMediaList</code> 会返回多条记录（rtsp、rtmp、ts、fmp4、hls ……各一条），因为每种协议各有一个 <code>MediaSource</code>，详见 <a href="01-mediasource.html">01</a>。加 <code>schema=rtsp</code> 只看一条。</p>
+
+<p><b>addStreamProxy</b>：</p>
+<div class="code-title"><a class="src" data-path="server/WebApi.cpp" data-line="1338">WebApi.cpp:1338</a> addStreamProxy：所有参数透传给 PlayerProxy，换一个 poller 执行</div>
+<pre><code>    api_regist("/index/api/addStreamProxy",[](API_ARGS_MAP_ASYNC){
+        CHECK_SECRET();
+        CHECK_ARGS("vhost","app","stream","url");
+
+        mINI args;
+        for (auto &amp;pr : allArgs.args) {
+            args.emplace(pr.first, pr.second);
+        }
+
+<span class="hl">        ProtocolOption option(allArgs);</span>
+        auto retry_count = allArgs["retry_count"].empty()? -1: allArgs["retry_count"].as&lt;int&gt;();
+
+        std::string vhost = DEFAULT_VHOST;
+        if (!allArgs["vhost"].empty()) {
+            vhost = allArgs["vhost"];
+        }
+        auto tuple = MediaTuple { vhost, allArgs["app"], allArgs["stream"], "" };
+<span class="hl">        EventPollerPool::Instance().getPoller(false)-&gt;async([=]() mutable {</span>
+            addStreamProxy(tuple,
+                           allArgs["url"],
+                           retry_count,
+                           allArgs["force"],
+                           option,
+                           allArgs["timeout_sec"],
+                           args,
+                           [invoker,val,headerOut](const SockException &amp;ex,const string &amp;key) mutable {
+                               if (ex) {
+                                   val["code"] = API::OtherFailed;
+                                   val["msg"] = ex.what();
+                               } else {
+                                   val["data"]["key"] = key;
+                               }
+                               invoker(200, headerOut, val.toStyledString());
+                           });
+        });
+    });</code></pre>
+<ul>
+  <li><code>ProtocolOption option(allArgs)</code>：请求里的 <code>enable_hls</code>、<code>enable_mp4</code>、<code>enable_audio</code> 等同名参数会覆盖 <code>[protocol]</code> 默认值；所有参数还会原样拷进 <code>PlayerProxy</code> 的选项表，所以 <code>rtp_type</code> 之类的播放器选项也能直接传。</li>
+  <li><code>retry_count</code> 不传是 -1，表示无限重试；<code>getPoller(false)</code> 表示不优先用当前线程，把拉流分散到别的 poller。</li>
+  <li>真正的逻辑在 <code>addStreamProxy</code> 函数（<a class="src" data-path="server/WebApi.cpp" data-line="661"></a>）：用 <code>vhost/app/stream</code> 作 key 查 <code>s_player_proxy</code> 表，已存在就返回 "This stream already exists"；否则创建 <code>PlayerProxy</code>，第一次播放结果回来才回复 HTTP。<code>force=1</code> 时即使第一次失败也返回成功，并保留代理继续重试；默认失败时把代理从表里删掉。代理被关闭（如 <code>close_stream</code>）时也会从表里删除。</li>
+  <li>所以这个接口的响应时间取决于源站，源站不通时要等到超时（<code>timeout_sec</code>，否则用播放器默认超时）。</li>
+</ul>
+
+<p><b>startRecord</b>：</p>
+<div class="code-title"><a class="src" data-path="server/WebApi.cpp" data-line="1847">WebApi.cpp:1847</a> startRecord：在流的归属线程里 setupRecord</div>
+<pre><code>    api_regist("/index/api/startRecord",[](API_ARGS_MAP_ASYNC){
+        CHECK_SECRET();
+        CHECK_ARGS("type","vhost","app","stream");
+
+<span class="hl">        auto src = MediaSource::find(allArgs["vhost"], allArgs["app"], allArgs["stream"] );</span>
+        if (!src) {
+            throw ApiRetException("can not find the stream", API::NotFound);
+        }
+
+        src-&gt;getOwnerPoller()-&gt;async([=]() mutable {
+<span class="hl">            auto result = src-&gt;setupRecord((Recorder::type)allArgs["type"].as&lt;int&gt;(), true, allArgs["customized_path"], allArgs["max_second"].as&lt;size_t&gt;());</span>
+            val["result"] = result;
+            val["code"] = result ? API::Success : API::OtherFailed;
+            val["msg"] = result ? "success" :  "start record failed";
+            invoker(200, headerOut, val.toStyledString());
+        });
+    });</code></pre>
+<p><code>type</code> 取值：0 HLS、1 MP4、2 HLS-fMP4、3 fMP4、4 TS。<code>MediaSource::find</code> 不带 schema，找到任意一种协议的源即可，录制本身挂在 <code>MultiMediaSourceMuxer</code> 上。录制细节见 <a href="06-record.html">06</a>。</p>
+
+<p><b>getSnap</b>：截图结果按 URL 的 MD5 缓存在 <code>snapRoot/&lt;md5&gt;/&lt;时间戳&gt;.jpeg</code>：</p>
+<div class="code-title"><a class="src" data-path="server/WebApi.cpp" data-line="2127">WebApi.cpp:2127</a> getSnap：先找缓存，没有就起 ffmpeg 截图</div>
+<pre><code>    api_regist("/index/api/getSnap", [](API_ARGS_MAP_ASYNC){
+        CHECK_SECRET();
+        CHECK_ARGS("url", "timeout_sec", "expire_sec");
+        GET_CONFIG(string, snap_root, API::kSnapRoot);
+
+        bool have_old_snap = false, res_old_snap = false;
+        int expire_sec = allArgs["expire_sec"];
+<span class="hl">        auto scan_path = File::absolutePath(MD5(allArgs["url"]).hexdigest(), snap_root) + "/";</span>
+        <span class="c">// ... 扫描目录：未过期的截图直接返回；过期的改名为新文件名，留作兜底</span>
+        // 启动FFmpeg进程，开始截图，生成临时文件，截图成功后替换为正式文件
+        auto new_snap_tmp = new_snap + ".tmp";
+<span class="hl">        FFmpegSnap::makeSnap(allArgs["async"], allArgs["url"], new_snap_tmp, allArgs["timeout_sec"], [invoker, allArgs, new_snap, new_snap_tmp](bool success, const string &amp;err_msg) {</span>
+            if (!success) {
+                // 生成截图失败，可能残留空文件
+                File::delete_file(new_snap_tmp);
+            } else {
+                // 临时文件改成正式文件
+                File::delete_file(new_snap);
+                rename(new_snap_tmp.data(), new_snap.data());
+            }
+            responseSnap(new_snap, allArgs.parser.getHeader(), invoker, err_msg);
+        });
+    });</code></pre>
+<ul>
+  <li>没有旧截图时先创建一个空的 <code>.jpeg</code>（<a class="src" data-path="server/WebApi.cpp" data-line="2177"></a>），并发请求扫描到它时会当作"未过期"直接返回这个空文件，用来避免同时起多个 ffmpeg。</li>
+  <li>回复逻辑在 <code>responseSnap</code>（<a class="src" data-path="server/WebApi.cpp" data-line="2094"></a>）：截图成功返回 JPEG；失败时，如果进程启动以来从没成功过，直接把 <b>ffmpeg 的日志</b>当作 <code>text/plain</code> 返回（排错很有用）；成功过一次之后再失败，返回 <code>api.defaultSnap</code> 指定的默认图片。</li>
+  <li>返回的是图片本身，不是 JSON。截图默认通过外部 ffmpeg 进程完成，见下一节。</li>
+</ul>
+
+<h2>WebHook</h2>
+
+<p>WebHook 把内核的广播翻译成 HTTP POST。<code>installWebHook()</code> 不管 <code>hook.enable</code> 是否打开，都会注册全部监听器；每个监听器在事件发生时再检查 <code>hook.enable</code> 和对应 URL，所以开关和 URL 都可以运行时修改，不用重启。</p>
+
+<figure class="svg-fig">
+  <img src="assets/svg/12-webhook.svg" alt="RtspSession 同步广播推流事件，WebHook 监听器在 hook 未开启时直接放行，否则调用 do_http_hook，HttpRequester POST JSON 给 hook 服务器，收到响应后 parse_http_response 判断重试或失败，再调用 invoker，invoker 切回连接线程决定是否允许推流">
+  <figcaption>图 4 · on_publish 的时序：广播是同步的，HTTP 请求是异步的，invoker 把结果带回连接所在线程</figcaption>
+</figure>
+
+<h3>事件与 hook 地址</h3>
+
+<div class="code-title"><a class="src" data-path="server/WebHook.cpp" data-line="378">WebHook.cpp:378</a> on_publish 监听器：hook 没开就直接放行</div>
+<pre><code>    NoticeCenter::Instance().addListener(&amp;web_hook_tag, Broadcast::kBroadcastMediaPublish, [](BroadcastMediaPublishArgs) {
+#if defined(ENABLE_PYTHON)
+        if (PythonInvoker::Instance().on_publish(type, args, invoker, sender)) {
+            return;
+        }
+#endif
+
+        GET_CONFIG(string, hook_publish, Hook::kOnPublish);
+<span class="hl">        if (!hook_enable || hook_publish.empty()) {</span>
+<span class="hl">            invoker("", ProtocolOption());</span>
+            return;
+        }
+        // 异步执行该hook api，防止阻塞NoticeCenter
+        auto body = make_json(args);
+        body["ip"] = sender.get_peer_ip();
+        body["port"] = sender.get_peer_port();
+        body["id"] = sender.getIdentifier();
+        body["originType"] = (int)type;
+        body["originTypeStr"] = getOriginTypeString(type);
+        // 执行hook
+        do_http_hook(hook_publish, body, [invoker](const Value &amp;obj, const string &amp;err) mutable {
+            if (err.empty()) {
+                // 推流鉴权成功
+<span class="hl">                invoker(err, ProtocolOption(jsonToMini(obj)));</span>
+            } else {
+                // 推流鉴权失败
+                invoker(err, ProtocolOption());
+            }
+        });
+    });</code></pre>
+
+<p>其他监听器都是这个模式：Python 插件优先 → 检查开关和 URL → 组 body → <code>do_http_hook</code> → 在回调里调 invoker。<code>on_publish</code> 的特别之处在于响应 JSON 会被转成 <code>ProtocolOption</code>，你的 hook 服务器可以按流返回 <code>enable_hls</code>、<code>enable_mp4</code>、<code>enable_audio</code> 等字段，单独控制这一路流的转协议和录制。</p>
+
+<table>
+<tr><th>配置键（hook.）</th><th>内核广播</th><th>hook 关闭或 URL 为空时</th><th>你的响应怎么用</th></tr>
+<tr><td><code>on_publish</code></td><td><code>kBroadcastMediaPublish</code></td><td>允许推流，用 <code>[protocol]</code> 默认值</td><td><code>code=0</code> 允许，其余字段作为 <code>ProtocolOption</code></td></tr>
+<tr><td><code>on_play</code></td><td><code>kBroadcastMediaPlayed</code></td><td>允许播放（<a class="src" data-path="server/WebHook.cpp" data-line="420"></a>）</td><td><code>code=0</code> 允许</td></tr>
+<tr><td><code>on_http_access</code></td><td><code>kBroadcastHttpAccess</code></td><td>只按 <code>http.allow_ip_range</code> 判断（<a class="src" data-path="server/WebHook.cpp" data-line="796"></a>）</td><td><code>err</code>（空为允许）、<code>path</code>、<code>second</code>（缓存秒数）</td></tr>
+<tr><td><code>on_rtsp_realm</code></td><td><code>kBroadcastOnGetRtspRealm</code></td><td>不启用 RTSP 专属鉴权</td><td><code>realm</code> 非空时进入 RTSP 摘要认证</td></tr>
+<tr><td><code>on_rtsp_auth</code></td><td><code>kBroadcastOnRtspAuth</code></td><td>认证失败（随机密码，<a class="src" data-path="server/WebHook.cpp" data-line="498"></a>）</td><td><code>encrypted</code>、<code>passwd</code></td></tr>
+<tr><td><code>on_stream_changed</code></td><td><code>kBroadcastMediaChanged</code></td><td>无动作</td><td>只是通知；只对 <code>stream_changed_schemas</code> 里的协议发送</td></tr>
+<tr><td><code>on_stream_not_found</code></td><td><code>kBroadcastNotFoundStream</code></td><td>播放器等待流注册，直到 <code>maxStreamWaitMS</code></td><td><code>close=true</code> 时立即关闭播放器；你也可以趁这时调 <code>addStreamProxy</code> 实现按需拉流</td></tr>
+<tr><td><code>on_stream_none_reader</code></td><td><code>kBroadcastStreamNoneReader</code></td><td>不关闭（<code>protocol.auto_close=1</code> 时内核自己关）</td><td><code>close=true</code> 时关闭这路流（<a class="src" data-path="server/WebHook.cpp" data-line="720"></a>）</td></tr>
+<tr><td><code>on_record_mp4</code> / <code>on_record_ts</code></td><td><code>kBroadcastRecordMP4</code> / <code>kBroadcastRecordTs</code></td><td>无动作</td><td>通知；body 是文件信息</td></tr>
+<tr><td><code>on_shell_login</code></td><td><code>kBroadcastShellLogin</code></td><td><b>允许任何用户名密码登录</b>（<a class="src" data-path="server/WebHook.cpp" data-line="662"></a>）</td><td><code>code=0</code> 允许</td></tr>
+<tr><td><code>on_flow_report</code></td><td><code>kBroadcastFlowReport</code></td><td>无动作</td><td>通知；连接断开时上报流量（超过 <code>general.flowThreshold</code>）</td></tr>
+<tr><td><code>on_send_rtp_stopped</code> / <code>on_rtp_server_timeout</code></td><td>RTP 相关广播</td><td>无动作</td><td>通知</td></tr>
+<tr><td><code>on_server_started</code> / <code>on_server_exited</code></td><td>—（<code>installWebHook</code> / <code>onProcessExited</code> 直接调用）</td><td>不发送</td><td>通知；started 的 body 是整张配置表</td></tr>
+<tr><td><code>on_server_keepalive</code></td><td>—（定时器）</td><td>不发送</td><td>通知；body 是统计信息，间隔 <code>alive_interval</code></td></tr>
+</table>
+
+<h3>do_http_hook：请求、超时与重试</h3>
+
+<div class="code-title"><a class="src" data-path="server/WebHook.cpp" data-line="178">WebHook.cpp:178</a> 每个 hook 都带 mediaServerId 和自增 hook_index；只对"没拿到有效响应"重试</div>
+<pre><code>void do_http_hook(const string &amp;url, const ArgsType &amp;body, const function&lt;void(const Value &amp;, const string &amp;)&gt; &amp;func, uint32_t retry) {
+    GET_CONFIG(string, mediaServerId, General::kMediaServerId);
+    GET_CONFIG(float, hook_timeoutSec, Hook::kTimeoutSec);
+    GET_CONFIG(float, retry_delay, Hook::kRetryDelay);
+
+<span class="hl">    const_cast&lt;ArgsType &amp;&gt;(body)["mediaServerId"] = mediaServerId;</span>
+<span class="hl">    const_cast&lt;ArgsType &amp;&gt;(body)["hook_index"] = (Json::UInt64)(s_hook_index++);</span>
+
+    auto requester = std::make_shared&lt;HttpRequester&gt;();
+    requester-&gt;setMethod("POST");
+    auto bodyStr = to_string(body);
+    requester-&gt;setBody(bodyStr);
+    requester-&gt;addHeader("Content-Type", getContentType(body));
+    <span class="c">// ... body 里有 vhost 时加 X-VHOST 头</span>
+    Ticker ticker;
+    requester-&gt;startRequester(url, [url, func, bodyStr, body, requester, ticker, retry](const SockException &amp;ex, const Parser &amp;res) mutable {
+        onceToken token(nullptr, [&amp;]() mutable { requester.reset(); });
+        parse_http_response(ex, res, [&amp;](const Value &amp;obj, const string &amp;err, bool should_retry) {
+            if (!err.empty()) {
+                // hook失败
+                WarnL &lt;&lt; "hook " &lt;&lt; url &lt;&lt; " " &lt;&lt; ticker.elapsedTime() &lt;&lt; "ms,failed" &lt;&lt; err &lt;&lt; ":" &lt;&lt; bodyStr;
+
+<span class="hl">                if (retry-- &gt; 0 &amp;&amp; should_retry) {</span>
+                    requester-&gt;getPoller()-&gt;doDelayTask(MAX(retry_delay, 0.0) * 1000, [url, body, func, retry] {
+                        do_http_hook(url, body, func, retry);
+                        return 0;
+                    });
+                    // 重试不需要触发回调
+                    return;
+                }
+
+            } else if (ticker.elapsedTime() &gt; 500) {
+                <span class="c">// ... 成功但超过 500ms：打 Debug 日志</span>
+            }
+
+            if (func) {
+                func(obj, err);
+            }
+        });
+    }, hook_timeoutSec);
+}</code></pre>
+
+<p><code>parse_http_response</code>（<a class="src" data-path="server/WebHook.cpp" data-line="104"></a>）决定是否重试：</p>
+<ul>
+  <li><b>会重试</b>：网络错误（连不上、超时）、HTTP 状态码不是 200、响应不是合法 JSON、<code>code</code> 不是整数。间隔 <code>hook.retry_delay</code>（3 秒），次数 <code>hook.retry</code>（1 次）。</li>
+  <li><b>不重试</b>：<code>code</code> 是整数但不为 0，视为"鉴权失败"（日志里是 <code>[auth failed]</code>），直接把错误交给回调。</li>
+  <li><b>重试期间对方在等</b>：推流 / 播放鉴权的客户端要一直等到 hook 有结论。默认最坏情况是 10 秒超时 + 3 秒间隔 + 10 秒超时，约 23 秒后才被拒绝；RTSP 客户端等这么久通常自己先超时了。hook 服务器挂掉时，所有推流和播放都会这样卡住，这就是 hook 默认关闭的原因。</li>
+  <li><b>回调在哪个线程</b>：<code>func</code> 在 <code>HttpRequester</code> 所在的 poller 里执行，不是推流连接的线程。各会话类的 invoker 内部会 <code>async</code> 切回自己的线程（例如 <code>RtspSession</code> 的 <code>PublishAuthInvoker</code>），所以 WebHook 里可以直接调。</li>
+</ul>
+
+<h3>无人观看与按需拉流</h3>
+
+<p>两个最有用的 hook 组合：</p>
+<ul>
+  <li><b>按需拉流</b>：播放一路不存在的流时内核广播 <code>kBroadcastNotFoundStream</code>，播放器最多等待 <code>general.maxStreamWaitMS</code>（15 秒）。WebHook 的监听器（<a class="src" data-path="server/WebHook.cpp" data-line="580"></a>）发 <code>on_stream_not_found</code>，你的服务器在这期间调 <code>addStreamProxy</code> 把流拉起来，等待中的播放器就能播到。配了 <code>cluster.origin_url</code> 时这一步被集群溯源接管，不发 hook。</li>
+  <li><b>无人观看关流</b>：最后一个观众离开 <code>general.streamNoneReaderDelayMS</code>（20 秒）后广播 <code>kBroadcastStreamNoneReader</code>。<code>protocol.auto_close=1</code> 时内核自己关；否则发 <code>on_stream_none_reader</code>，你回复 <code>{"code":0,"close":true}</code> 才关（<a class="src" data-path="server/WebHook.cpp" data-line="678"></a>）。注意推流的流被关闭，意味着断开推流端连接。</li>
+</ul>
+
+<h2>FFmpegSource 与截图</h2>
+
+<p><code>addFFmpegSource</code> 用于 zl 自己处理不了的输入（如需要转码的源）：起一个 ffmpeg 子进程，把 <code>src_url</code> 转码后推到 <code>dst_url</code>，<code>dst_url</code> 通常是本机的 RTMP / RTSP 地址，推上来后就是一路普通的流。</p>
+
+<div class="code-title"><a class="src" data-path="server/FFmpegSource.cpp" data-line="97">FFmpegSource.cpp:97</a> 用命令模板拼出命令行，交给 Process 执行</div>
+<pre><code>        if (!toolkit::start_with(ffmpeg_cmd, "%s")) {
+            throw std::invalid_argument("ffmpeg cmd template must start with '%s'");
+        }
+
+        char cmd[2048] = { 0 };
+<span class="hl">        snprintf(cmd, sizeof(cmd), ffmpeg_cmd.data(), File::absolutePath("", ffmpeg_bin).data(), src_url.data(), dst_url.data());</span>
+        auto log_file = ffmpeg_log.empty() ? "" : File::absolutePath("", ffmpeg_log);
+<span class="hl">        _process.run(cmd, log_file);</span>
+        _cmd = cmd;
+        InfoL &lt;&lt; cmd;</code></pre>
+
+<ul>
+  <li><b>命令模板</b>：默认用 <code>ffmpeg.cmd</code>，三个 <code>%s</code> 依次是 ffmpeg 路径、src_url、dst_url。请求里传 <code>ffmpeg_cmd_key</code> 可以选用 <code>config.ini</code> 里自定义的另一个模板，找不到就用默认模板。默认模板是 <code>libx264</code> 软编码，在 RK3588 上占 CPU 很高。</li>
+  <li><b>怎么判断成功</b>：<code>dst_url</code> 指向本机（127.0.0.1、localhost 或本机网卡 IP）时只允许 rtmp / rtsp / srt（<a class="src" data-path="server/FFmpegSource.cpp" data-line="111"></a>），然后用 <code>findAsync</code> 等这路流注册上来，等到才回复成功；推到别的服务器时无法确认，只按进程是否还活着判断。</li>
+  <li><b>保活</b>：每个 <code>FFmpegSource</code> 有一个 1 秒定时器（<a class="src" data-path="server/FFmpegSource.cpp" data-line="240"></a>），推给自己的流消失或 ffmpeg 进程退出就重新拉起；<code>ffmpeg.restart_sec</code> 大于 0 时还会定期主动重启。管理表 <code>s_ffmpeg_src</code> 以 <code>dst_url</code> 的 MD5 为 key（<a class="src" data-path="server/WebApi.cpp" data-line="1392"></a>）。</li>
+</ul>
+
+<p><b>截图</b>（<code>FFmpegSnap::makeSnap</code>，<a class="src" data-path="server/FFmpegSource.cpp" data-line="452"></a>）有两种方式：</p>
+<ul>
+  <li><b>进程内解码</b>：编译时开了 <code>ENABLE_FFMPEG</code>、请求带 <code>async=1</code>、并且 url 的主机是 127.0.0.1 / localhost 或带 <code>self=1</code> 参数时，直接从本机的这路流取帧，用 <code>FFmpegDecoder</code> 在后台线程解出第一帧存成图片（<a class="src" data-path="server/FFmpegSource.cpp" data-line="383"></a>），不起子进程。</li>
+  <li><b>外部 ffmpeg</b>：其他情况都在 <code>WorkThreadPool</code> 里起一个 <code>ffmpeg.snap</code> 命令（<code>-frames:v 1</code>），超时就杀掉进程；进程退出码为 0 且文件非空才算成功（<a class="src" data-path="server/FFmpegSource.cpp" data-line="500"></a>）。你板子的编译没有开 <code>ENABLE_FFMPEG</code>（根 CMakeLists 默认 OFF），所以截图只能走这条路，板子上必须有 ffmpeg。</li>
+</ul>
+
+<div class="callout warn">
+<div class="title">ffmpeg.bin 必须是完整路径</div>
+<p><code>Process</code> 最终用 <code>execv(argv[0], ...)</code> 启动子进程（<a class="src" data-path="server/Process.cpp" data-line="105"></a>），<code>execv</code> 不会搜索 <code>PATH</code>，所以 <code>ffmpeg.bin</code> 必须是绝对路径或 <code>./</code> 开头的相对路径，写成 <code>ffmpeg</code> 会启动失败。代码默认值来自启动时 <code>which ffmpeg</code> 的结果，但 <code>config.ini</code> 里写的是 <code>/usr/bin/ffmpeg</code>（<a class="src" data-path="conf/config.ini" data-line="40"></a>），以文件为准。这个键不能用 <code>setServerConfig</code> 修改，要改文件后重启或发 SIGHUP。板子上 <code>/usr/bin/ffmpeg</code> 是否存在未核实。</p>
+</div>
+
+<p>子进程的输出重定向到 <code>ffmpeg.log</code> 加上子进程 pid 的文件（默认 <code>./ffmpeg/ffmpeg.log.&lt;pid&gt;</code>，<a class="src" data-path="server/Process.cpp" data-line="63"></a>），文件开头会打印解析出来的每个 argv，execv 失败的原因也在里面。这些日志文件不会被自动清理。</p>
+
+<h2>VideoStack 多画面拼接</h2>
+
+<p><code>VideoStack</code> 把多路流拉进来、解码、按网格拼成一个画面，再用 x264 编码成一路新流，常用于监控墙。编译条件是 <code>ENABLE_VIDEOSTACK</code>、<code>ENABLE_X264</code>、<code>ENABLE_FFMPEG</code> 同时打开（<a class="src" data-path="server/VideoStack.h" data-line="2"></a>），三者默认都是 OFF，你板子上的 MediaServer 里没有这组接口。</p>
+
+<ul>
+  <li><b>接口</b>：<code>/index/api/stack/start</code>、<code>stack/reset</code> 用 JSON 请求体（<a class="src" data-path="server/WebApi.cpp" data-line="2605"></a>），<code>stack/stop</code> 传 <code>id</code>。必填 <code>id</code>、<code>width</code>、<code>height</code>、<code>row</code>、<code>col</code>，可选 <code>gaph</code> / <code>gapv</code>（间距）、二维数组 <code>url[row][col]</code>、<code>span</code>（合并单元格，<a class="src" data-path="server/VideoStack.cpp" data-line="545"></a> 会校验范围）。</li>
+  <li><b>拉流</b>：每个 url 一个 <code>StackPlayer</code>（<a class="src" data-path="server/VideoStack.cpp" data-line="200"></a>），同一个 url 在多个画面里复用同一个播放器；断线后按 2 秒到 60 秒的递增间隔重连（<a class="src" data-path="server/VideoStack.cpp" data-line="289"></a>），断线期间显示 <code>novideo.yuv</code> 背景图。</li>
+  <li><b>输出</b>：拼接结果写进一个 <code>DevChannel</code>（<code>app=live</code>，<code>stream=id</code>，<a class="src" data-path="server/VideoStack.cpp" data-line="314"></a>），由一个独立的 <code>std::thread</code> 按帧率调用 <code>inputYUV</code>，内部 x264 软编码（<a class="src" data-path="server/VideoStack.cpp" data-line="367"></a>）。和 <a href="11-c-api.html">11</a> 里 <code>mk_media_input_yuv</code> 是同一个入口。</li>
+  <li>在 RK3588 上，多路软解 + 1080p x264 软编码负担很重；要做拼接，更合适的是用 RGA / MPP 在你自己的程序里拼好、硬编码后通过 mk_api 喂给 zl。</li>
+</ul>
+
+<h2>Process / System / ShellParser</h2>
+
+<ul>
+  <li><b><code>Process</code></b>（<a class="src" data-path="server/Process.h" data-line="25"></a>）：Linux 上用 <code>clone(CLONE_FS | SIGCHLD)</code> 配 8 MB 栈启动子进程（<a class="src" data-path="server/Process.cpp" data-line="167"></a>），其他 Unix 用 <code>fork</code>，Windows 用 <code>CreateProcess</code>。子进程里先取消 CPU 绑核、关闭 core 文件、恢复默认信号处理（<a class="src" data-path="server/Process.cpp" data-line="38"></a>），再重定向输出、拆命令行、<code>execv</code>。<code>run()</code> 开头会先 <code>kill(2000)</code> 掉上一个进程。</li>
+  <li><b><code>ShellParser.h</code></b>：<code>parse_shell_like</code>（<a class="src" data-path="server/ShellParser.h" data-line="113"></a>）按 shell 规则处理引号和转义，把命令字符串拆成参数数组，<code>make_argv</code>（<a class="src" data-path="server/ShellParser.h" data-line="199"></a>）转成 <code>execv</code> 需要的 <code>char *[]</code>。不经过 <code>/bin/sh</code>，所以命令模板里不能用管道、重定向和环境变量展开，url 里的 <code>&amp;</code> 也不会被 shell 解释。</li>
+  <li><b><code>System</code></b>（<a class="src" data-path="server/System.h" data-line="16"></a>）：前面讲过的 <code>startDaemon</code>、<code>systemSetup</code>、<code>sig_crash</code>，以及 <code>System::execute</code>（popen 执行命令取输出，用于 <code>which ffmpeg</code> 和 <code>addr2line</code>）。</li>
+</ul>
+
+<h2>Python 插件</h2>
+
+<p><code>pyinvoker</code> 用 pybind11 在进程里嵌入 Python 解释器，需要 <code>ENABLE_PYTHON</code>（根 <code>CMakeLists.txt</code> 默认 OFF，<a class="src" data-path="server/pyinvoker.h" data-line="5"></a>）。<code>config.ini</code> 里没有 <code>[python]</code> 段，<code>python.plugin</code> 的代码默认值为空，即不加载（<a class="src" data-path="server/main.cpp" data-line="118"></a>）。</p>
+<ul>
+  <li>启动最后一步（<code>sem.wait</code> 之前）如果 <code>python.plugin</code> 非空，就 <code>import</code> 这个模块，查找 <code>on_publish</code>、<code>on_play</code> 等同名函数并调用它的 <code>on_start</code>（<a class="src" data-path="server/pyinvoker.cpp" data-line="662"></a>）。模块搜索路径默认是可执行文件目录下的 <code>python</code> 和 <code>pymkui/backend</code>（<a class="src" data-path="server/pyinvoker.cpp" data-line="579"></a>）。</li>
+  <li>WebHook 的每个监听器开头都先问 Python：函数返回 True 表示已处理，WebHook 就不再发 HTTP hook。所以 Python 插件相当于一个进程内的 hook 服务器，没有网络往返，但 Python 函数是在 zl 的网络线程里同步执行的，同样不能阻塞。</li>
+  <li><code>mk_loader</code> 内嵌模块（<a class="src" data-path="server/pyinvoker.cpp" data-line="252"></a>）把一部分 C++ 能力暴露给 Python。</li>
+</ul>
+
+<h2>Shell 与 Onvif</h2>
+
+<h3>Shell：telnet 调试控制台</h3>
+
+<p><code>shell.port</code> 非 0 时启动 <code>ShellSession</code>。连接建立后先要求输入用户名和密码，登录时广播 <code>kBroadcastShellLogin</code>（<a class="src" data-path="src/Shell/ShellSession.cpp" data-line="136"></a>），没人监听则拒绝。MediaServer 里 WebHook 总在监听，而 <code>hook.enable=0</code> 或 <code>on_shell_login</code> 为空时它直接放行（<a class="src" data-path="server/WebHook.cpp" data-line="660"></a>）。结论：<b>开了 shell 端口又没配 hook，任何人用任意用户名密码都能登录</b>。</p>
+<p>登录后可用的命令只有 ZLToolKit 自带的 <code>help</code>、<code>exit</code>、<code>quit</code>、<code>clear</code>，以及这里注册的 <code>media</code>（<a class="src" data-path="src/Shell/ShellSession.cpp" data-line="24"></a>）：<code>media -l</code> 列出流，<code>media -k -s test</code> 踢掉匹配的流，可用 <code>-S</code>（schema）、<code>-v</code>、<code>-a</code>、<code>-s</code> 过滤（<a class="src" data-path="src/Shell/ShellCMD.h" data-line="19"></a>）。一行超过 <code>shell.maxReqSize</code>（1024 字节）会断开，5 分钟无操作超时。功能比 HTTP API 少得多，平时用 API 就够了。</p>
+
+<h3>Onvif：设备搜索</h3>
+
+<ul>
+  <li><code>/index/api/searchOnvifDevice?timeout_ms=3000</code>（<a class="src" data-path="server/WebApi.cpp" data-line="2498"></a>）：<code>OnvifSearcher</code> 在每个网卡上绑定 UDP <code>onvif.port</code>（3702），向组播地址 <code>239.255.255.250:3702</code> 发 WS-Discovery Probe（<a class="src" data-path="src/Onvif/Onvif.cpp" data-line="72"></a>）；给了 <code>subnet_prefix</code>（如 <code>192.168.1</code>）时还会向 .1 ~ .254 逐个单播（<a class="src" data-path="src/Onvif/Onvif.cpp" data-line="122"></a>）。收到的 ProbeMatch 解析出设备的 <code>XAddrs</code> 和 <code>Scopes</code>，超时后一次性返回列表。</li>
+  <li><code>/index/api/getStreamUrl?onvif_url=...</code>（<a class="src" data-path="server/WebApi.cpp" data-line="2519"></a>）：通过 SOAP 调设备的媒体服务取 RTSP 地址；第一次失败且提供了 <code>user_name</code> / <code>passwd</code> 时带认证重试一次。拿到地址后再 <code>addStreamProxy</code> 拉进来。</li>
+  <li>XML 解析用的是 <code>src/Onvif/</code> 里自带的 pugixml，没有外部依赖。</li>
+</ul>
+
+<h2>关键实现细节与已知问题</h2>
+
+<p>以下问题按当前代码 <code>master@d6ee9d41</code> 成立：</p>
+<table>
+<tr><th>问题</th><th>位置</th><th>影响 / 建议</th></tr>
+<tr><td>注释说 127.0.0.1 访问 API 不需要 secret，实现里没有这个分支</td><td><a class="src" data-path="server/WebApi.h" data-line="236"></a>、<a class="src" data-path="conf/config.ini" data-line="20"></a></td><td>本机脚本也要带 secret</td></tr>
+<tr><td>secret 错误时返回的是 "Please login first"</td><td><a class="src" data-path="server/WebApi.cpp" data-line="831"></a></td><td>看到这个消息先检查 secret</td></tr>
+<tr><td>注释写 rtsps 默认 322，代码默认 332</td><td><a class="src" data-path="server/main.cpp" data-line="429"></a>、<a class="src" data-path="server/main.cpp" data-line="87"></a></td><td>以代码为准；config.ini 里是 0</td></tr>
+<tr><td><code>on_server_started</code> 在端口启动之前发出</td><td><a class="src" data-path="server/main.cpp" data-line="422"></a></td><td>hook 服务器收到后立即回调 API 可能连不上，应稍后重试</td></tr>
+<tr><td>keepalive 定时器只在 <code>installWebHook</code> 时创建一次</td><td><a class="src" data-path="server/WebHook.cpp" data-line="279"></a></td><td>启动时没开 hook、之后用 <code>setServerConfig</code> 打开，keepalive 不会开始发送，要重启；<code>alive_interval</code> 改了也不会生效</td></tr>
+<tr><td><code>hook.alive_interval</code> 代码默认 30，config.ini 是 10</td><td><a class="src" data-path="server/WebHook.cpp" data-line="83"></a>、<a class="src" data-path="conf/config.ini" data-line="366"></a></td><td>以文件为准</td></tr>
+<tr><td>开了 shell 端口、没配 <code>on_shell_login</code> 时任何人都能登录</td><td><a class="src" data-path="server/WebHook.cpp" data-line="662"></a></td><td>保持 <code>shell.port=0</code></td></tr>
+<tr><td><code>ffmpeg.bin</code> 经 <code>execv</code> 启动，不搜索 PATH</td><td><a class="src" data-path="server/Process.cpp" data-line="105"></a></td><td>写绝对路径</td></tr>
+<tr><td>SIGHUP、SIGSEGV 的处理函数里做了文件 IO、加锁、popen</td><td><a class="src" data-path="server/main.cpp" data-line="507"></a>、<a class="src" data-path="server/System.cpp" data-line="86"></a></td><td>非异步信号安全，热加载优先用 API</td></tr>
+<tr><td><code>restartServer</code> 不带 <code>-d</code> 时等于关机</td><td><a class="src" data-path="server/WebApi.cpp" data-line="964"></a></td><td>板子上是 <code>-d</code> 启动，可以用</td></tr>
+<tr><td>端口类配置只在启动时读一次</td><td><a class="src" data-path="server/main.cpp" data-line="335"></a></td><td><code>setServerConfig</code> 改端口会写进文件，但要重启才生效</td></tr>
+<tr><td><code>ApiRetException</code> 回复后关闭连接</td><td><a class="src" data-path="server/WebApi.cpp" data-line="355"></a></td><td>客户端的连接复用会被打断，属正常现象</td></tr>
+</table>
+
+<h2>在板子上运行</h2>
+
+<p>对照 <code>BUILD_RK3588.md</code> 第 4 节的做法（推送到 <code>/userdata/zlm</code>，<code>nohup ./MediaServer -d &gt; /dev/null 2&gt;&amp;1 &amp; sleep 1</code> 启动），代码层面会发生这些事：</p>
+<table>
+<tr><th>现象 / 文件</th><th>原因</th></tr>
+<tr><td><code>pgrep -a MediaServer</code> 有两个 <code>./MediaServer -d</code></td><td>父进程是守护进程（停在 <code>startDaemon</code> 的 <code>waitpid</code>），子进程提供服务；两者 cmdline 相同</td></tr>
+<tr><td>第一次启动后 <code>config.ini</code> 的 secret 变了</td><td>默认 secret 被换成 32 位随机串并 <code>dumpFile</code> 写回（<a class="src" data-path="server/main.cpp" data-line="303"></a>）</td></tr>
+<tr><td>80 端口被 nginx 占用时整个程序退出</td><td>子进程 <code>httpSrv-&gt;start</code> 抛异常，首次启动时 <code>kill(父, SIGINT)</code></td></tr>
+<tr><td>日志在 <code>/userdata/zlm/log/</code></td><td><code>--log-dir</code> 默认 <code>exeDir()/log/</code>；控制台输出被重定向到 <code>/dev/null</code></td></tr>
+<tr><td>你加的 <code>PrintD("--------------sw--------2")</code> 看不到</td><td>它在添加任何日志通道之前执行，只写默认控制台通道，即 stdout，而 stdout 被重定向到了 <code>/dev/null</code></td></tr>
+<tr><td>崩溃后服务 3 秒左右自动恢复，目录下多了 <code>crash.&lt;pid&gt;</code></td><td>父进程 <code>waitpid</code> 返回后 sleep 3 秒重新 fork；<code>sig_crash</code> 写栈文件，但 <code>-g0</code> 编译时解析不出行号</td></tr>
+<tr><td><code>getSnap</code> 返回一段文本而不是图片</td><td>外部 ffmpeg 启动失败或截图失败，返回的是 ffmpeg 日志；先确认板子上有 ffmpeg，并把 <code>ffmpeg.bin</code> 改成实际路径</td></tr>
+<tr><td>修改 <code>config.ini</code> 后不生效</td><td>普通配置：<code>pkill -HUP -f "MediaServer -d"</code>（父进程因 nohup 忽略 SIGHUP，子进程重载），或用 <code>setServerConfig</code>；端口类：重启</td></tr>
+</table>
+
+<p>关于启动命令末尾的 <code>sleep 1</code>：<code>BUILD_RK3588.md</code> 记录了实测结论（没有它就起不来）。从代码看，父进程不会执行 <code>systemSetup</code> 里的 <code>signal(SIGHUP, SIG_IGN)</code>，它对会话结束的反应完全取决于从 shell 继承的信号设置和进程组，这里的具体机制本页没有在板子上核实。</p>
+
+<h2>和其他模块的关系</h2>
+<ul>
+  <li><a href="01-mediasource.html">01 流的骨架</a>：<code>getMediaList</code>、<code>close_stream</code>、无人观看和 not_found 事件都建立在 <code>MediaSource</code> 的注册表和事件上。</li>
+  <li><a href="02-frame-track-codec.html">02 帧、轨道与编码插件</a>：<code>getMediaInfo</code> 返回的 track 信息、<code>addProbe</code>。</li>
+  <li><a href="03-rtsp.html">03 RTSP</a>、<a href="04-rtmp-flv.html">04 RTMP 与 FLV</a>：<code>RtspSession</code> / <code>RtmpSession</code> 是 on_publish、on_play、on_rtsp_realm 等事件的发出者。</li>
+  <li><a href="05-http.html">05 HTTP</a>：WebApi 挂在 <code>HttpSession</code> 的 <code>kBroadcastHttpRequest</code> 上；<code>on_http_access</code>、<code>allow_ip_range</code>、cookie 管理都在 HTTP 模块。</li>
+  <li><a href="06-record.html">06 录制</a>：<code>startRecord</code>、<code>on_record_mp4</code>、<code>loadMP4File</code>。</li>
+  <li><a href="07-rtp-gb28181.html">07 RTP 与 GB28181</a>：<code>openRtpServer</code> 一族接口和 <code>rtp_proxy.port</code>。</li>
+  <li><a href="08-player-pusher.html">08 拉流、推流与代理</a>：<code>addStreamProxy</code> 背后的 <code>PlayerProxy</code>。</li>
+  <li><a href="09-webrtc.html">09 WebRTC</a>、<a href="10-srt.html">10 SRT</a>：<code>/index/api/webrtc</code>、<code>whip</code>、<code>whep</code> 以及 rtc / srt 端口。</li>
+  <li><a href="11-c-api.html">11 C API</a>：同一套内核的另一个使用者，事件出口是 C 回调；<code>VideoStack</code> 用的 <code>DevChannel::inputYUV</code> 与 <code>mk_media_input_yuv</code> 相同。</li>
+</ul>
+
+<h2>相关配置项</h2>
+
+<p>默认值取 <code>conf/config.ini</code>；括号里注明代码默认值不同的情况。</p>
+<table>
+<tr><th>配置项</th><th>默认值</th><th>作用</th><th>代码中读取的位置</th></tr>
+<tr><td><code>api.apiDebug</code></td><td>1</td><td>把每个 API 请求和响应打到 Debug 日志</td><td><a class="src" data-path="server/WebApi.cpp" data-line="303"></a></td></tr>
+<tr><td><code>api.secret</code></td><td>035c73f7-...（启动时会被换成随机值）</td><td>API 密钥</td><td><a class="src" data-path="server/WebApi.cpp" data-line="803"></a>、<a class="src" data-path="server/main.cpp" data-line="302"></a></td></tr>
+<tr><td><code>api.snapRoot</code></td><td>./www/snap/</td><td>截图缓存目录</td><td><a class="src" data-path="server/WebApi.cpp" data-line="2130"></a></td></tr>
+<tr><td><code>api.defaultSnap</code></td><td>./www/logo.png</td><td>截图失败（且之前成功过）时返回的图片</td><td><a class="src" data-path="server/WebApi.cpp" data-line="2100"></a></td></tr>
+<tr><td><code>http.allow_ip_range</code></td><td>::1、127.0.0.1、三个私网段</td><td>API 和 HTTP 访问的 IP 白名单，空为不限</td><td><a class="src" data-path="src/Http/HttpFileManager.cpp" data-line="129"></a></td></tr>
+<tr><td><code>http.port</code> 等端口</td><td>见<a href="#端口一览">端口一览</a></td><td>只在启动时读取</td><td><a class="src" data-path="server/main.cpp" data-line="334"></a></td></tr>
+<tr><td><code>general.mediaServerId</code></td><td>your_server_id（代码默认是 16 位随机串）</td><td>附在每个 hook 的 body 里，区分多台服务器</td><td><a class="src" data-path="server/WebHook.cpp" data-line="179"></a></td></tr>
+<tr><td><code>hook.enable</code></td><td>0</td><td>总开关</td><td><a class="src" data-path="server/WebHook.cpp" data-line="376"></a></td></tr>
+<tr><td><code>hook.on_*</code></td><td>全部为空</td><td>各事件的回调地址，为空则走默认行为</td><td>各监听器内的 <code>GET_CONFIG</code>，如 <a class="src" data-path="server/WebHook.cpp" data-line="385"></a></td></tr>
+<tr><td><code>hook.timeoutSec</code></td><td>10</td><td>单次 hook 请求超时（秒）</td><td><a class="src" data-path="server/WebHook.cpp" data-line="180"></a></td></tr>
+<tr><td><code>hook.retry</code> / <code>hook.retry_delay</code></td><td>1 / 3.0</td><td>没拿到有效响应时的重试次数和间隔</td><td><a class="src" data-path="server/WebHook.cpp" data-line="228"></a>、<a class="src" data-path="server/WebHook.cpp" data-line="181"></a></td></tr>
+<tr><td><code>hook.alive_interval</code></td><td>10.0（代码默认 30.0）</td><td>keepalive 间隔（秒），只在启动时读</td><td><a class="src" data-path="server/WebHook.cpp" data-line="286"></a></td></tr>
+<tr><td><code>hook.stream_changed_schemas</code></td><td>rtsp/rtmp/fmp4/ts/hls/hls.fmp4</td><td>哪些协议的注册 / 注销发 on_stream_changed</td><td><a class="src" data-path="server/WebHook.cpp" data-line="527"></a></td></tr>
+<tr><td><code>general.streamNoneReaderDelayMS</code></td><td>20000</td><td>无人观看多久后触发 none_reader 事件</td><td>内核读取，见 <a href="01-mediasource.html">01</a></td></tr>
+<tr><td><code>general.maxStreamWaitMS</code></td><td>15000</td><td>播放不存在的流时最多等待多久（按需拉流的时间窗）</td><td>内核读取，见 <a href="01-mediasource.html">01</a></td></tr>
+<tr><td><code>cluster.origin_url</code></td><td>空</td><td>源站地址；非空时 not_found 改为集群溯源，不发 hook</td><td><a class="src" data-path="server/WebHook.cpp" data-line="567"></a></td></tr>
+<tr><td><code>ffmpeg.bin</code></td><td>/usr/bin/ffmpeg（代码默认 <code>which ffmpeg</code> 的结果）</td><td>ffmpeg 路径，需绝对路径；API 不可改</td><td><a class="src" data-path="server/FFmpegSource.cpp" data-line="77"></a></td></tr>
+<tr><td><code>ffmpeg.cmd</code> / <code>ffmpeg.snap</code></td><td>见 config.ini 第 44、48 行</td><td>拉流转推 / 截图的命令模板，必须以 <code>%s</code> 开头</td><td><a class="src" data-path="server/FFmpegSource.cpp" data-line="78"></a>、<a class="src" data-path="server/FFmpegSource.cpp" data-line="462"></a></td></tr>
+<tr><td><code>ffmpeg.log</code></td><td>./ffmpeg/ffmpeg.log</td><td>子进程日志前缀，实际文件名后加 <code>.pid</code></td><td><a class="src" data-path="server/FFmpegSource.cpp" data-line="79"></a></td></tr>
+<tr><td><code>ffmpeg.restart_sec</code></td><td>0</td><td>大于 0 时定期重启 ffmpeg 进程</td><td><a class="src" data-path="server/FFmpegSource.cpp" data-line="242"></a></td></tr>
+<tr><td><code>shell.maxReqSize</code></td><td>1024</td><td>telnet 一行的最大长度</td><td><a class="src" data-path="src/Shell/ShellSession.cpp" data-line="33"></a></td></tr>
+<tr><td><code>onvif.port</code></td><td>3702</td><td>ONVIF 搜索时本地绑定的 UDP 端口</td><td><a class="src" data-path="src/Onvif/Onvif.cpp" data-line="76"></a></td></tr>
+<tr><td><code>python.plugin</code></td><td>（config.ini 无此键，代码默认空）</td><td>要加载的 Python 模块名</td><td><a class="src" data-path="server/main.cpp" data-line="516"></a></td></tr>
+</table>
+
+<h2>动手验证与调试</h2>
+
+<p>下面的命令都在 Mac 上执行，板子 IP 192.168.1.63，HTTP 端口 8080。<code>你的secret</code> 换成板子上 <code>grep ^secret= /userdata/zlm/config.ini</code> 的结果。流地址以 <code>live/test</code> 为例，按你 gst 推流时实际的 app / stream 修改。</p>
+
+<h3>查看进程和日志</h3>
+<pre><code>adb shell 'pgrep -a MediaServer'                    # 两行 ./MediaServer -d，pid 小的是父进程
+adb shell 'ls -t /userdata/zlm/log | head -3'       # 最新的日志文件
+adb shell 'tail -f /userdata/zlm/log/$(ls -t /userdata/zlm/log | head -1)'
+adb shell 'ls /userdata/zlm/crash.* 2&gt;/dev/null'    # 有没有崩溃过</code></pre>
+
+<h3>调用 API</h3>
+<pre><code>Z=http://192.168.1.63:8080/index/api
+S='secret=你的secret'
+
+# 服务器配置（不含 secret）
+curl -s -G "$Z/getServerConfig" --data-urlencode "$S" | head -40
+
+# 当前所有流；只看 rtsp 那一条
+curl -s -G "$Z/getMediaList" --data-urlencode "$S"
+curl -s -G "$Z/getMediaList" --data-urlencode "$S" -d schema=rtsp -d app=live -d stream=test
+
+# 把自己的 RTSP 流再拉一份成 proxy/test，返回 key=__defaultVhost__/proxy/test
+curl -s -G "$Z/addStreamProxy" --data-urlencode "$S" \
+     -d vhost=__defaultVhost__ -d app=proxy -d stream=test \
+     --data-urlencode "url=rtsp://127.0.0.1/live/test"
+curl -s -G "$Z/delStreamProxy" --data-urlencode "$S" --data-urlencode "key=__defaultVhost__/proxy/test"
+
+# 录 MP4（type=1），录完 stopRecord
+curl -s -G "$Z/startRecord" --data-urlencode "$S" -d type=1 -d vhost=__defaultVhost__ -d app=live -d stream=test
+curl -s -G "$Z/stopRecord"  --data-urlencode "$S" -d type=1 -d vhost=__defaultVhost__ -d app=live -d stream=test
+
+# 截图：成功是 JPEG，失败多半是 ffmpeg 日志
+curl -s -G "$Z/getSnap" --data-urlencode "$S" -d timeout_sec=10 -d expire_sec=1 \
+     --data-urlencode "url=rtsp://127.0.0.1/live/test" -o snap.jpg; file snap.jpg
+
+# 踢掉一路流（force=1 即使有人在看也关）
+curl -s -G "$Z/close_streams" --data-urlencode "$S" -d app=live -d stream=test -d force=1</code></pre>
+<p>故意把 secret 写错，会看到 <code>{"code":-100,"msg":"Please login first",...}</code>，并且 curl 显示连接被服务器关闭。<code>apiDebug=1</code> 时板子日志里能看到每个请求的完整内容。</p>
+
+<h3>在 Mac 上接收 hook</h3>
+<p>先在 Mac 上起一个最简单的 hook 服务器，打印收到的内容并统一回复 <code>code=0</code>：</p>
+<div class="code-title">示例（非仓库代码）：hook_server.py</div>
+<pre><code>import json
+from http.server import BaseHTTPRequestHandler, HTTPServer
+
+class Hook(BaseHTTPRequestHandler):
+    def do_POST(self):
+        n = int(self.headers.get('Content-Length', 0))
+        body = json.loads(self.rfile.read(n) or b'{}')
+        print(self.path, json.dumps(body, ensure_ascii=False))
+        resp = json.dumps({"code": 0, "msg": "ok"}).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Content-Length', str(len(resp)))
+        self.end_headers()
+        self.wfile.write(resp)
+
+HTTPServer(('0.0.0.0', 9999), Hook).serve_forever()</code></pre>
+<pre><code>python3 hook_server.py
+
+# 另一个终端：打开 hook，把 on_publish / on_play / on_stream_changed 指向 Mac（换成 Mac 的局域网 IP）
+H=http://&lt;Mac 的 IP&gt;:9999
+curl -s -G "$Z/setServerConfig" --data-urlencode "$S" -d hook.enable=1 \
+     --data-urlencode "hook.on_publish=$H/on_publish" \
+     --data-urlencode "hook.on_play=$H/on_play" \
+     --data-urlencode "hook.on_stream_changed=$H/on_stream_changed"</code></pre>
+<p>然后重新用 gst 推流、用 ffplay 播放，<code>hook_server.py</code> 会依次打印 on_publish、on_stream_changed（每种协议一条）、on_play，每条 body 里都有 <code>mediaServerId</code> 和递增的 <code>hook_index</code>。几个值得做的实验：</p>
+<ul>
+  <li>把回复改成 <code>{"code": 1, "msg": "deny"}</code>：推流被拒，板子日志里是 <code>[auth failed]</code>，不会重试。</li>
+  <li>停掉 <code>hook_server.py</code> 再推流：日志里先出现 <code>[network err]</code>，3 秒后重试一次仍失败才拒绝，推流端会卡一段时间。</li>
+  <li>on_publish 回复 <code>{"code":0,"enable_mp4":1}</code>：这一路推流会自动录 MP4。</li>
+  <li><code>setServerConfig</code> 会把改动写回 <code>config.ini</code>。做完实验记得 <code>-d hook.enable=0</code> 关掉，否则 Mac 上的服务器不在时所有推流都会被拒。</li>
+</ul>
+
+<h3>在 Mac 上本地跑 MediaServer</h3>
+<pre><code>cd release/darwin/Release
+./MediaServer -l 0 -c ./config.ini      # 前台运行，Trace 级日志直接打在终端
+# 你加的 PrintD("--------------sw--------2") 会出现在第一行附近
+# 另一个终端
+curl -s -G http://127.0.0.1/index/api/getApiList --data-urlencode "secret=你的secret"</code></pre>
+<p>Mac 上 80 端口通常需要 root，可以先用 <code>-c</code> 指向一个把 <code>http.port</code> 改成 8080 的配置文件。用 <code>-d</code> 跑起来再 <code>ps</code>，同样能看到两个进程。</p>
+
+<h2>读源码建议顺序</h2>
+<ol>
+  <li><code>server/main.cpp</code> 的 <code>start_main</code>：从头读到 <code>sem.wait()</code>，对照<a href="#端口一览">端口一览</a>表。</li>
+  <li><code>server/System.cpp</code> 的 <code>startDaemon</code>、<code>systemSetup</code>、<code>sig_crash</code>：理解 <code>-d</code> 的两个进程和崩溃文件。</li>
+  <li><code>server/WebApi.h</code>：<code>ApiErr</code>、几种异常、<code>HttpAllArgs</code> 和参数宏。再读 <code>WebApi.cpp</code> 开头到 <code>installWebApi</code> 之前的部分：<code>toApi</code>、<code>getAllArgs</code>、<code>addHttpListener</code>、<code>check_secret</code>。</li>
+  <li>在 <code>installWebApi</code> 里挑你常用的接口读：<code>getMediaList</code>、<code>close_streams</code>、<code>addStreamProxy</code>、<code>startRecord</code>、<code>getSnap</code>。</li>
+  <li><code>server/WebHook.cpp</code>：<code>parse_http_response</code>、<code>do_http_hook</code>，然后 <code>installWebHook</code> 里的 on_publish、on_play、not_found、none_reader 四个监听器。</li>
+  <li><code>server/FFmpegSource.cpp</code> + <code>Process.cpp</code>：需要 ffmpeg 转码或截图时再读。</li>
+  <li><code>src/Shell</code>、<code>src/Onvif</code>、<code>VideoStack</code>、<code>pyinvoker</code>：按需。</li>
+</ol>
+
+</main>
+</body>
+</html>

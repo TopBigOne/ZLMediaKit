@@ -1,0 +1,135 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 470" width="960" height="470" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="470" fill="#ffffff"/>
+
+  <!-- 控制 -->
+  <rect class="lane" x="10" y="10" width="940" height="98" rx="8"/>
+  <text class="h" x="22" y="30">控制：开端口、交换端口和 SSRC</text>
+
+  <rect class="box" x="20" y="38" width="210" height="62" rx="6"/>
+  <text class="tm" x="30" y="58">SIP 平台（zl 之外）</text>
+  <text class="s"  x="30" y="75">收到"看某路摄像头"的请求</text>
+  <text class="s"  x="30" y="92">分配 SSRC</text>
+
+  <rect class="box" x="255" y="38" width="210" height="62" rx="6"/>
+  <text class="tm" x="265" y="58">openRtpServer</text>
+  <text class="s"  x="265" y="75">port=0 时随机取一对端口</text>
+  <text class="s"  x="265" y="92">同一个 key 不能重复开</text>
+
+  <rect class="box" x="490" y="38" width="210" height="62" rx="6"/>
+  <text class="tm" x="500" y="58">RtpServer::start</text>
+  <text class="s"  x="500" y="75">UDP Socket + RtcpHelper</text>
+  <text class="s"  x="500" y="92">流结束 → 从表中删除、关端口</text>
+
+  <rect class="box" x="725" y="38" width="215" height="62" rx="6"/>
+  <text class="tm" x="735" y="58">INVITE 的 SDP</text>
+  <text class="s"  x="735" y="75">把端口和 SSRC 告诉设备</text>
+  <text class="s"  x="735" y="92">设备开始推流</text>
+
+  <path class="ln" d="M230,69 L253,69"/>
+  <path class="ln" d="M465,69 L488,69"/>
+  <path class="ln" d="M700,69 L723,69"/>
+
+  <!-- 数据 -->
+  <rect class="lane" x="10" y="122" width="940" height="310" rx="8"/>
+  <text class="h" x="22" y="142">数据：都在 RtpServer 所在的 poller 线程里</text>
+
+  <!-- 第一行，从右往左 -->
+  <rect class="box" x="725" y="152" width="215" height="62" rx="6"/>
+  <text class="tm" x="735" y="172">设备 / 下级平台</text>
+  <text class="s"  x="735" y="189">PS over RTP，PT 一般为 96</text>
+  <text class="s"  x="735" y="206">UDP，或 TCP 被动连进来</text>
+
+  <rect class="box" x="490" y="152" width="210" height="62" rx="6"/>
+  <text class="tm" x="500" y="172">Socket onRead</text>
+  <text class="s"  x="500" y="189">指定了 ssrc 时不符就丢</text>
+  <text class="s"  x="500" y="206">首个合法包后 bindPeerAddr</text>
+
+  <rect class="box" x="255" y="152" width="210" height="62" rx="6"/>
+  <text class="tm" x="265" y="172">RtcpHelper::onRecvRtp</text>
+  <text class="s"  x="265" y="189">交给唯一的 RtpProcess</text>
+  <text class="s"  x="265" y="206">inputRtp 抛异常就关流</text>
+
+  <rect class="key" x="20" y="152" width="210" height="62" rx="6"/>
+  <text class="tm" x="30" y="172">RtpProcess::inputRtp</text>
+  <text class="s"  x="30" y="189">首包触发 on_publish 鉴权</text>
+  <text class="s"  x="30" y="206">无人观看时在解码前就丢</text>
+
+  <path class="lnb" d="M830,100 L830,150"/>
+  <path class="lnb" d="M725,183 L702,183"/>
+  <path class="lnb" d="M490,183 L467,183"/>
+  <path class="lnb" d="M255,183 L232,183"/>
+
+  <!-- 第二行，从左往右 -->
+  <rect class="box" x="20" y="252" width="210" height="62" rx="6"/>
+  <text class="tm" x="30" y="272">GB28181Process</text>
+  <text class="s"  x="30" y="289">首次见到某个 PT 时建排序器</text>
+  <text class="s"  x="30" y="306">RtpReceiverImp 按 seq 排序</text>
+
+  <rect class="box" x="255" y="252" width="210" height="62" rx="6"/>
+  <text class="tm" x="265" y="272">CommonRtpDecoder</text>
+  <text class="s"  x="265" y="289">时间戳相同的负载拼在一起</text>
+  <text class="s"  x="265" y="306">时间戳一变就输出一段</text>
+
+  <rect class="box" x="490" y="252" width="210" height="62" rx="6"/>
+  <text class="tm" x="500" y="272">onRtpDecode</text>
+  <text class="s"  x="500" y="289">首段 checkTS：188 倍数且 0x47</text>
+  <text class="s"  x="500" y="306">不是 TS 就当 PS</text>
+
+  <rect class="box" x="725" y="252" width="215" height="62" rx="6"/>
+  <text class="tm" x="735" y="272">DecoderImp + PSDecoder</text>
+  <text class="sm" x="735" y="289">ps_demuxer_input</text>
+  <text class="s"  x="735" y="306">PSM → Track，PES → Frame</text>
+
+  <path class="lnb" d="M125,214 L125,250"/>
+  <path class="lnb" d="M230,283 L253,283"/>
+  <path class="lnb" d="M465,283 L488,283"/>
+  <path class="lnb" d="M700,283 L723,283"/>
+
+  <!-- 第三行，从右往左 -->
+  <rect class="box" x="725" y="352" width="215" height="62" rx="6"/>
+  <text class="tm" x="735" y="372">RtpProcess::inputFrame</text>
+  <text class="s"  x="735" y="389">鉴权前存进 _cached_func</text>
+  <text class="s"  x="735" y="406">最多缓存 10 秒</text>
+
+  <rect class="ring" x="490" y="352" width="210" height="62" rx="6"/>
+  <text class="tm" x="500" y="372">MultiMediaSourceMuxer</text>
+  <text class="s"  x="500" y="389">鉴权通过后创建</text>
+  <text class="s"  x="500" y="406">先回放缓存的 Track 和帧</text>
+
+  <rect class="box" x="255" y="352" width="210" height="62" rx="6"/>
+  <text class="tm" x="265" y="372">各协议 MediaSource</text>
+  <text class="sm" x="265" y="389">rtsp/rtmp/ts/fmp4/hls</text>
+  <text class="s"  x="265" y="406">日志：媒体注册:…</text>
+
+  <rect class="box" x="20" y="352" width="210" height="62" rx="6"/>
+  <text class="tm" x="30" y="372">播放器</text>
+  <text class="sm" x="30" y="389">rtsp://板子/rtp/&lt;id&gt;</text>
+  <text class="s"  x="30" y="406">app 默认 rtp</text>
+
+  <path class="lnb" d="M830,314 L830,350"/>
+  <path class="lnb" d="M725,383 L702,383"/>
+  <path class="lnb" d="M490,383 L467,383"/>
+  <path class="lnb" d="M255,383 L232,383"/>
+
+  <text class="s" x="20" y="455">蓝色箭头是媒体数据的路径。超时、断开、鉴权失败都会让 RtpProcess 触发 onDetach，进而删掉这个 RtpServer。</text>
+</svg>

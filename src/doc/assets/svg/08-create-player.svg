@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 450" width="960" height="450" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .err  { fill: #fff1f0; stroke: #cf222e; stroke-width: 1; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .bus  { stroke: #8c959f; stroke-width: 1.2; fill: none; }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="450" fill="#ffffff"/>
+
+  <text class="h" x="20" y="24">输入</text>
+  <text class="h" x="262" y="24">判断条件（自上而下，先命中先返回）</text>
+  <text class="h" x="520" y="24">new 出来的对象</text>
+  <text class="h" x="780" y="24">说明</text>
+
+  <!-- 输入 -->
+  <rect class="key" x="20" y="182" width="210" height="64" rx="6"/>
+  <text class="tm" x="30" y="202">PlayerBase::createPlayer</text>
+  <text class="sm" x="30" y="219">(poller, url, schema)</text>
+  <text class="s"  x="30" y="236">取 :// 前缀，去掉 ? 之后的部分</text>
+
+  <!-- 总线 -->
+  <path class="bus" d="M230,214 L250,214"/>
+  <path class="bus" d="M250,53 L250,377"/>
+
+  <!-- 行：y 中心 = 53 + 36*i -->
+  <path class="ln" d="M250,53 L518,53"/>
+  <text class="sm" x="262" y="48">rtsps</text>
+  <rect class="box" x="520" y="40" width="240" height="26" rx="5"/>
+  <text class="tm" x="530" y="57">TcpClientWithSSL&lt;RtspPlayerImp&gt;</text>
+
+  <path class="ln" d="M250,89 L518,89"/>
+  <text class="sm" x="262" y="84">rtsp</text>
+  <rect class="key" x="520" y="76" width="240" height="26" rx="5"/>
+  <text class="tm" x="530" y="93">RtspPlayerImp</text>
+
+  <path class="ln" d="M250,125 L518,125"/>
+  <text class="sm" x="262" y="120">rtmps</text>
+  <rect class="box" x="520" y="112" width="240" height="26" rx="5"/>
+  <text class="tm" x="530" y="129">TcpClientWithSSL&lt;RtmpPlayerImp&gt;</text>
+
+  <path class="ln" d="M250,161 L518,161"/>
+  <text class="sm" x="262" y="156">rtmp</text>
+  <rect class="key" x="520" y="148" width="240" height="26" rx="5"/>
+  <text class="tm" x="530" y="165">RtmpPlayerImp</text>
+
+  <path class="ln" d="M250,197 L518,197"/>
+  <text class="sm" x="262" y="192">http(s) 且 .m3u8 或 schema=hls</text>
+  <rect class="box" x="520" y="184" width="240" height="26" rx="5"/>
+  <text class="tm" x="530" y="201">HlsPlayerImp</text>
+
+  <path class="ln" d="M250,233 L518,233"/>
+  <text class="sm" x="262" y="228">http(s) 且 .ts 或 schema=ts</text>
+  <rect class="box" x="520" y="220" width="240" height="26" rx="5"/>
+  <text class="tm" x="530" y="237">TsPlayerImp</text>
+
+  <path class="ln" d="M250,269 L518,269"/>
+  <text class="sm" x="262" y="264">http(s) 且 .flv 或 schema=flv</text>
+  <rect class="box" x="520" y="256" width="240" height="26" rx="5"/>
+  <text class="tm" x="530" y="273">FlvPlayerImp</text>
+
+  <path class="ln" d="M250,305 L518,305"/>
+  <text class="sm" x="262" y="300">srt（ENABLE_SRT）</text>
+  <rect class="box" x="520" y="292" width="240" height="26" rx="5"/>
+  <text class="tm" x="530" y="309">SrtPlayerImp</text>
+
+  <path class="ln" d="M250,341 L518,341"/>
+  <text class="sm" x="262" y="336">webrtc / webrtcs（ENABLE_WEBRTC）</text>
+  <rect class="box" x="520" y="328" width="240" height="26" rx="5"/>
+  <text class="tm" x="530" y="345">WebRtcProxyPlayerImp</text>
+
+  <path class="ln" d="M250,377 L518,377"/>
+  <text class="s" x="262" y="372">都不满足（包括 http 的 .mp4 等）</text>
+  <rect class="err" x="520" y="364" width="240" height="26" rx="5"/>
+  <text class="tm" x="530" y="381">throw invalid_argument</text>
+
+  <!-- 说明列 -->
+  <rect class="box" x="780" y="40" width="165" height="62" rx="6"/>
+  <text class="s" x="790" y="60">前缀比较不区分大小写</text>
+  <text class="s" x="790" y="77">TLS 版本只是在外面</text>
+  <text class="s" x="790" y="94">套一层 TcpClientWithSSL</text>
+
+  <rect class="box" x="780" y="202" width="165" height="62" rx="6"/>
+  <text class="s" x="790" y="222">http(s) 只看后缀；后缀</text>
+  <text class="s" x="790" y="239">不标准时用 schema 参数</text>
+  <text class="s" x="790" y="256">指定 hls / ts / flv</text>
+
+  <rect class="ring" x="780" y="328" width="165" height="62" rx="6"/>
+  <text class="tm" x="790" y="347">release_func</text>
+  <text class="s"  x="790" y="364">回到 poller 线程先</text>
+  <text class="s"  x="790" y="381">teardown 再 delete</text>
+
+  <text class="s" x="20" y="425">schema 参数来自 (*this)[Client::kSchema]。返回值是 shared_ptr&lt;PlayerBase&gt;，删除器为 release_func；MediaPlayer::play 拿它当 _delegate。</text>
+</svg>

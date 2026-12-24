@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 390" width="960" height="390" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <style>
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .t    { font-size: 13px; fill: #1f2328; }
+      .tb   { font-size: 13px; fill: #1f2328; font-weight: 600; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .mono { font-family: Menlo, Consolas, monospace; }
+      .h    { font-size: 13px; fill: #57606a; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="390" fill="#ffffff"/>
+
+  <!-- 列标题 -->
+  <text class="h" x="20"  y="48">输入（推流 / 拉流代理）</text>
+  <text class="h" x="230" y="48">解复用</text>
+  <text class="h" x="460" y="48">一进多出</text>
+  <text class="h" x="690" y="48">各协议 MediaSource / 录制</text>
+
+  <!-- 输入 -->
+  <rect class="box" x="20" y="70"  width="170" height="36" rx="6"/>
+  <text class="t" x="30" y="85">RTSP 推流</text><text class="s mono" x="30" y="100">RtspSession</text>
+  <rect class="box" x="20" y="116" width="170" height="36" rx="6"/>
+  <text class="t" x="30" y="131">RTMP 推流</text><text class="s mono" x="30" y="146">RtmpSession</text>
+  <rect class="box" x="20" y="162" width="170" height="36" rx="6"/>
+  <text class="t" x="30" y="177">WebRTC 推流</text><text class="s mono" x="30" y="192">WebRtcPusher</text>
+  <rect class="box" x="20" y="208" width="170" height="36" rx="6"/>
+  <text class="t" x="30" y="223">SRT 推流</text><text class="s mono" x="30" y="238">SrtTransportImp</text>
+  <rect class="box" x="20" y="254" width="170" height="36" rx="6"/>
+  <text class="t" x="30" y="269">GB28181 / RTP</text><text class="s mono" x="30" y="284">RtpProcess</text>
+  <rect class="box" x="20" y="300" width="170" height="36" rx="6"/>
+  <text class="t" x="30" y="315">拉流代理</text><text class="s mono" x="30" y="330">PlayerProxy</text>
+
+  <path class="ln" d="M190,88 C210,88 210,203 228,203"/>
+  <path class="ln" d="M190,134 C210,134 210,203 228,203"/>
+  <path class="ln" d="M190,180 C210,180 210,203 228,203"/>
+  <path class="ln" d="M190,226 C210,226 210,203 228,203"/>
+  <path class="ln" d="M190,272 C210,272 210,203 228,203"/>
+  <path class="ln" d="M190,318 C210,318 210,203 228,203"/>
+
+  <!-- 解复用 -->
+  <rect class="box" x="230" y="146" width="190" height="114" rx="8"/>
+  <text class="tb" x="244" y="170">各协议的解复用器</text>
+  <text class="s mono" x="244" y="192">RtspDemuxer</text>
+  <text class="s mono" x="244" y="208">RtmpDemuxer</text>
+  <text class="s mono" x="244" y="224">DecoderImp (TS / PS)</text>
+  <text class="t" x="244" y="248">输出 Track + Frame</text>
+
+  <path class="ln" d="M420,203 L458,203"/>
+
+  <!-- 一进多出 -->
+  <rect class="key" x="460" y="120" width="190" height="166" rx="8"/>
+  <text class="tb mono" x="472" y="146" font-size="12.5">MultiMediaSourceMuxer</text>
+  <text class="t" x="472" y="176">同一帧交给每个</text>
+  <text class="t" x="472" y="196">协议的复用器</text>
+  <text class="s" x="472" y="224">由 ProtocolOption 决定</text>
+  <text class="s" x="472" y="240">创建哪些（enable_* / *_demand）</text>
+  <text class="s" x="472" y="268">先经 MediaSink 等 Track 就绪</text>
+
+  <path class="ln" d="M650,203 C670,203 670,88 688,88"/>
+  <path class="ln" d="M650,203 C670,203 670,134 688,134"/>
+  <path class="ln" d="M650,203 C670,203 670,180 688,180"/>
+  <path class="ln" d="M650,203 C670,203 670,226 688,226"/>
+  <path class="ln" d="M650,203 C670,203 670,272 688,272"/>
+  <path class="ln" d="M650,203 C670,203 670,318 688,318"/>
+
+  <!-- 输出 -->
+  <rect class="box" x="690" y="70"  width="250" height="36" rx="6"/>
+  <text class="t mono" x="700" y="85" font-size="12.5">RtspMediaSource</text><text class="s" x="700" y="100">RTSP 播放、WebRTC 播放</text>
+  <rect class="box" x="690" y="116" width="250" height="36" rx="6"/>
+  <text class="t mono" x="700" y="131" font-size="12.5">RtmpMediaSource</text><text class="s" x="700" y="146">RTMP 播放、HTTP-FLV / WS-FLV</text>
+  <rect class="box" x="690" y="162" width="250" height="36" rx="6"/>
+  <text class="t mono" x="700" y="177" font-size="12.5">TSMediaSource</text><text class="s" x="700" y="192">HTTP-TS / WS-TS、SRT 播放</text>
+  <rect class="box" x="690" y="208" width="250" height="36" rx="6"/>
+  <text class="t mono" x="700" y="223" font-size="12.5">FMP4MediaSource</text><text class="s" x="700" y="238">HTTP-fMP4 / WS-fMP4</text>
+  <rect class="box" x="690" y="254" width="250" height="36" rx="6"/>
+  <text class="t mono" x="700" y="269" font-size="12.5">HlsRecorder</text><text class="s" x="700" y="284">m3u8 + 切片（HLS 播放）</text>
+  <rect class="box" x="690" y="300" width="250" height="36" rx="6"/>
+  <text class="t mono" x="700" y="315" font-size="12.5">MP4Recorder</text><text class="s" x="700" y="330">MP4 录制文件</text>
+
+  <text class="s" x="20" y="372">每一路流在每种协议下各注册一个 MediaSource，播放器按 schema + vhost/app/stream 查找后挂读取器。</text>
+</svg>

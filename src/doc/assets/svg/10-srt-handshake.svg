@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 689" width="960" height="689" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .note { fill: #ffffff; stroke: #d0d7de; stroke-width: 1; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .life { stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 4 4; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .dash { stroke-dasharray: 5 3; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="689" fill="#ffffff"/>
+  <rect class="lane" x="10" y="66" width="940" height="207" rx="8"/>
+  <rect class="lane" x="10" y="283" width="940" height="257" rx="8"/>
+  <rect class="lane" x="10" y="550" width="940" height="127" rx="8"/>
+  <path class="life" d="M110,54 L110,681"/>
+  <path class="life" d="M420,54 L420,681"/>
+  <path class="life" d="M750,54 L750,681"/>
+  <rect class="box" x="15" y="10" width="190" height="44" rx="6"/>
+  <text class="tm" x="110" y="29" text-anchor="middle">Caller</text>
+  <text class="s" x="110" y="45" text-anchor="middle">ffmpeg / OBS / SrtCaller</text>
+  <rect class="box" x="335" y="10" width="170" height="44" rx="6"/>
+  <text class="tm" x="420" y="29" text-anchor="middle">SrtSession</text>
+  <text class="s" x="420" y="45" text-anchor="middle">UDP 9000，每个对端一个</text>
+  <rect class="key" x="620" y="10" width="260" height="44" rx="6"/>
+  <text class="tm" x="750" y="29" text-anchor="middle">SrtTransportImp</text>
+  <text class="s" x="750" y="45" text-anchor="middle">SrtTransport 子类</text>
+  <rect x="18" y="71" width="254" height="18" fill="#fbfcfd"/>
+  <text class="h" x="22" y="84">① Induction：服务器回一个 syn cookie</text>
+  <text class="s" x="265" y="108" text-anchor="middle">HANDSHAKE type=INDUCTION</text>
+  <text class="s" x="265" y="123" text-anchor="middle">（caller 的 socket id、初始 seq、MTU）</text>
+  <path class="ln" d="M114,130 L416,130"/>
+  <text class="sm" x="585" y="154" text-anchor="middle">querySrtTransport → new SrtTransportImp</text>
+  <path class="ln" d="M424,161 L746,161"/>
+  <rect class="note" x="596" y="173" width="307" height="55" rx="4"/>
+  <text class="tm" x="606" y="190">handleHandshakeInduction</text>
+  <text class="tm" x="606" y="205">generateSynCookie → registerSelfHandshake</text>
+  <text class="s" x="606" y="220">每 200ms 重发一次应答</text>
+  <text class="s" x="430" y="250" text-anchor="middle">INDUCTION 应答：version=5，ext=0x4A17，syn_cookie</text>
+  <path class="ln dash" d="M746,257 L114,257"/>
+  <rect x="18" y="288" width="376" height="18" fill="#fbfcfd"/>
+  <text class="h" x="22" y="301">② Conclusion：带 cookie、Stream ID、HSREQ，可选 KMREQ</text>
+  <text class="s" x="265" y="325" text-anchor="middle">HANDSHAKE type=CONCLUSION</text>
+  <text class="s" x="265" y="340" text-anchor="middle">Stream ID = #!::r=live/test,m=publish</text>
+  <path class="ln" d="M114,347 L416,347"/>
+  <text class="sm" x="585" y="371" text-anchor="middle">同一会话：直接交给 _transport</text>
+  <path class="ln" d="M424,378 L746,378"/>
+  <rect class="note" x="615" y="390" width="269" height="55" rx="4"/>
+  <text class="tm" x="625" y="407">handleHandshakeConclusion</text>
+  <text class="s" x="625" y="422">delay = 握手 RTT × latencyMul（≥120ms）</text>
+  <text class="s" x="625" y="437">校验加密 → registerSelf(socket_id)</text>
+  <text class="s" x="430" y="467" text-anchor="middle">CONCLUSION 应答：zl 的 socket id，HSRSP，KMRSP</text>
+  <path class="ln dash" d="M746,474 L114,474"/>
+  <rect class="key" x="604" y="486" width="291" height="40" rx="4"/>
+  <text class="tm" x="614" y="503">onHandShakeFinished → parseStreamid</text>
+  <text class="s" x="614" y="518">m=publish → emitOnPublish，否则 emitOnPlay</text>
+  <rect x="18" y="555" width="73" height="18" fill="#fbfcfd"/>
+  <text class="h" x="22" y="568">③ 数据阶段</text>
+  <text class="s" x="430" y="592" text-anchor="middle">DATA（dst_socket_id = zl 的 socket id，载荷是 TS）</text>
+  <path class="lnb" d="M114,599 L746,599"/>
+  <text class="s" x="430" y="623" text-anchor="middle">ACK / NAK / KEEPALIVE</text>
+  <path class="ln dash" d="M746,630 L114,630"/>
+  <text class="s" x="430" y="654" text-anchor="middle">ACKACK（用来算 RTT）</text>
+  <path class="ln" d="M114,661 L746,661"/>
+</svg>

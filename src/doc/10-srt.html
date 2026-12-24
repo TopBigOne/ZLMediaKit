@@ -1,0 +1,732 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SRT · zl 源码导读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+
+<h1>SRT</h1>
+<div class="page-meta">对应代码：<code>master@d6ee9d41</code> · 涉及目录：<code>srt/</code>（另引用 <code>server/main.cpp</code>、<code>src/Player/PlayerBase.cpp</code>、<code>src/Pusher/PusherBase.cpp</code>）</div>
+
+<p class="lead">
+ZLMediaKit（zl）的 <code>srt/</code> 是一份自己写的 SRT 协议实现，没有链接 libsrt。服务端只做 listener：在 UDP 9000 端口等 ffmpeg、OBS 这类 caller 连进来，根据 Stream ID 决定是推流还是拉流；载荷只认 MPEG-TS。另有一个 <code>SrtCaller</code> 让 zl 作为 caller 去别的 SRT 服务器拉流或推流。
+本篇按“握手 → 收包与 ACK/NAK → 推流进 Muxer → 从 TS 源播放”的顺序读，最后列出几个读代码时发现的实现差异和坑。
+</p>
+
+<h2>职责与位置</h2>
+
+<p>先说结论：<b>一个 SRT 连接在 zl 里是一个 <code>SrtTransportImp</code>，它把收到的 TS 交给 <code>DecoderImp</code> 解复用再进 <code>MultiMediaSourceMuxer</code>（推流），或者从 <code>TSMediaSource</code> 的环里读 TS 发出去（播放）</b>。所以 SRT 推上来的流能用任何协议播放，任何协议推上来的流也能用 SRT 播放，前提是开着 TS 复用（<code>[protocol] enable_ts=1</code>，默认开）。</p>
+
+<p>术语各一句话：</p>
+<table>
+<tr><th>术语</th><th>一句话解释</th></tr>
+<tr><td>SRT</td><td>Secure Reliable Transport：在 UDP 上做按序号重传和按时间戳的延迟控制，适合公网传直播流。</td></tr>
+<tr><td>caller / listener</td><td>主动发起连接的一方叫 caller（ffmpeg、OBS），等连接的叫 listener（zl 的 9000 端口）。</td></tr>
+<tr><td>socket id</td><td>每端给连接分配的 32 位编号。数据包和控制包头里的 Destination Socket ID 是“对方给我分配的编号”，zl 靠它找到连接。</td></tr>
+<tr><td>Induction / Conclusion</td><td>SRT v5 握手的两个阶段：第一阶段服务器回一个 SYN cookie，第二阶段 caller 带着 cookie 和扩展信息（Stream ID、延迟、加密）正式建连。</td></tr>
+<tr><td>Stream ID</td><td>握手里带的一段字符串，zl 用它表示 vhost / app / stream 和推拉方向，格式 <code>#!::r=app/stream,m=publish</code>。</td></tr>
+<tr><td>ACK / ACKACK / NAK</td><td>接收方定期发 ACK 确认收到的最大连续序号，发送方回 ACKACK 用于测 RTT；NAK 列出丢失的序号区间要求重传。</td></tr>
+<tr><td>TSBPD / latency</td><td>Timestamp-Based Packet Delivery：接收端按发送时间戳加一个固定延迟（latency）交付数据，留出重传时间。</td></tr>
+<tr><td>TLPKTDROP</td><td>Too-Late Packet Drop：缺的包等过了 latency 还没补上，就放弃它，继续交付后面的包。</td></tr>
+<tr><td>KM / passphrase</td><td>Key Material：用 passphrase 派生的密钥加密后的会话密钥，在握手里交换；数据用 AES-CTR 加密。</td></tr>
+</table>
+
+<div class="layers">
+  <div class="layer">
+    <div class="box"><b>server/main.cpp</b><small>UDP 9000，setOnCreateSocket 按包选线程</small></div>
+    <div class="box"><b>PlayerBase / PusherBase</b><small>srt:// URL → SrtPlayerImp / SrtPusherImp</small></div>
+  </div>
+  <div class="layer">
+    <div class="box"><b>SrtSession</b><small>每个对端地址一个，只转交数据</small></div>
+    <div class="box"><b>SrtCaller</b><small>客户端握手与收发（SrtPlayer / SrtPusher 的基类）</small></div>
+  </div>
+  <div class="layer">
+    <div class="box key"><b>SrtTransportImp</b><small>Stream ID 解析、鉴权、接 DecoderImp / TSMediaSource</small></div>
+  </div>
+  <div class="layer">
+    <div class="box"><b>SrtTransport</b><small>服务端协议状态机：握手、ACK/NAK、重传、加密、保活</small></div>
+    <div class="box"><b>SrtTransportManager</b><small>socket id → transport；syn cookie → 握手中的 transport</small></div>
+  </div>
+  <div class="layer">
+    <div class="box"><b>Packet · HSExt · Ack</b><small>报文编解码</small></div>
+    <div class="box"><b>PacketRecvQueue · PacketSendQueue</b><small>收发缓冲</small></div>
+    <div class="box"><b>Crypto</b><small>AES-CTR，依赖 OpenSSL</small></div>
+    <div class="box"><b>Statistic</b><small>收包速率、链路容量估计（填进 ACK）</small></div>
+  </div>
+</div>
+
+<p>配置在 <code>conf/config.ini</code> 的 <code>[srt]</code> 段（<a class="src" data-path="conf/config.ini" data-line="716"></a>），只有 5 项，见文末。<code>ENABLE_SRT</code> 默认 ON，srt 是一个不依赖第三方库的静态库（<a class="src" data-path="srt/CMakeLists.txt" data-line="26"></a>）；只有加密要用 OpenSSL，没开 <code>ENABLE_OPENSSL</code> 时一旦需要加密，<code>Crypto</code> 构造函数会直接抛异常（<a class="src" data-path="srt/Crypto.cpp" data-line="400"></a>）。</p>
+
+<h2>文件地图</h2>
+<table>
+<tr><th>文件</th><th>主要类</th><th>职责</th></tr>
+<tr><td><code>SrtSession.hpp/.cpp</code></td><td><code>SrtSession</code></td><td>UDP 会话：首包时找到 transport，之后把数据交给它；处理会话级超时和迁移</td></tr>
+<tr><td><code>SrtTransport.hpp/.cpp</code></td><td><code>SrtTransport</code>、<code>SrtTransportManager</code></td><td>服务端协议主体：握手、数据收发、ACK/NAK/ACKACK、KM、超时；配置项定义</td></tr>
+<tr><td><code>SrtTransportImp.hpp/.cpp</code></td><td><code>SrtTransportImp</code></td><td>业务层：解析 Stream ID、推流鉴权和解复用、播放找 TS 源</td></tr>
+<tr><td><code>Packet.hpp/.cpp</code></td><td><code>DataPacket</code>、<code>ControlPacket</code>、<code>HandshakePacket</code>、<code>NAKPacket</code> 等</td><td>报文格式；SYN cookie 生成</td></tr>
+<tr><td><code>HSExt.hpp/.cpp</code></td><td><code>HSExtMessage</code>、<code>HSExtStreamID</code>、<code>HSExtKeyMaterial</code></td><td>握手扩展：HSREQ/HSRSP、Stream ID、KMREQ/KMRSP</td></tr>
+<tr><td><code>Ack.hpp/.cpp</code></td><td><code>ACKPacket</code>、<code>ACKACKPacket</code></td><td>ACK 报文</td></tr>
+<tr><td><code>PacketQueue.hpp/.cpp</code></td><td><code>PacketRecvQueue</code>（及旧的 <code>PacketQueue</code>）</td><td>接收缓冲：按序号排序、交付、丢弃、统计缺口</td></tr>
+<tr><td><code>PacketSendQueue.hpp/.cpp</code></td><td><code>PacketSendQueue</code></td><td>发送缓冲：等 ACK 确认、供 NAK 重传</td></tr>
+<tr><td><code>Crypto.hpp/.cpp</code></td><td><code>Crypto</code>、<code>AesCtrCryptoContext</code></td><td>passphrase → KEK，解包 / 生成 SEK，AES-CTR 加解密</td></tr>
+<tr><td><code>Statistic.hpp/.cpp</code></td><td><code>PacketRecvRateContext</code>、<code>EstimatedLinkCapacityContext</code></td><td>ACK 里携带的速率和容量估计</td></tr>
+<tr><td><code>NackContext.hpp/.cpp</code></td><td><code>NackContext</code></td><td>实际没有用到：<code>SrtTransport</code> 里的成员被注释掉了（<a class="src" data-path="srt/SrtTransport.hpp" data-line="138"></a>）</td></tr>
+<tr><td><code>SrtCaller.h/.cpp</code>、<code>SrtPlayer*</code>、<code>SrtPusher*</code></td><td><code>SrtCaller</code>、<code>SrtUrl</code>、<code>SrtPlayerImp</code>、<code>SrtPusher</code></td><td>zl 作为 caller：<code>srt://</code> 拉流代理和推流代理</td></tr>
+<tr><td><code>srt.md</code></td><td>—</td><td>功能说明和 ffmpeg / OBS / VLC 用法</td></tr>
+</table>
+
+<h2>类关系</h2>
+<pre class="diagram">
+  toolkit::Session                    SrtTransport  (enable_shared_from_this)
+        ^                                  ^
+   SrtSession ---- _transport ------&gt; SrtTransportImp  + SockInfo + MediaSinkInterface + MediaSourceEvent
+        ^                                  |   _decoder  : DecoderImp (decoder_ts)   -- push
+        |                                  |   _muxer    : MultiMediaSourceMuxer     -- push
+        +---- _selected_session &lt;----------+   _ts_reader: TSMediaSource ring reader -- play
+                                           |
+                                           +-- _recv_buf : PacketRecvQueue
+                                           +-- _send_buf : PacketSendQueue
+                                           +-- _crypto   : Crypto (optional)
+
+  SrtTransportManager : _map&lt;socket_id, weak_ptr&gt;   _handshake_map&lt;syn_cookie, weak_ptr&gt;
+
+  SrtCaller (client) ---&gt; SrtPlayer : PlayerBase ---&gt; SrtPlayerImp (via PlayerImp)
+                     ---&gt; SrtPusher : PusherBase ---&gt; SrtPusherImp
+</pre>
+<p>注意 <code>SrtSession</code> 和 <code>SrtTransport</code> 互相强引用（session 持有 <code>_transport</code>，transport 持有 <code>_selected_session</code>）。这个环在 <a class="src" data-path="srt/SrtSession.cpp" data-line="53">SrtSession::onError</a> 里通过 <code>std::move(_transport)</code> 打破。</p>
+
+<h2>主流程一：握手</h2>
+
+<figure class="svg-fig">
+  <img src="assets/svg/10-srt-handshake.svg" alt="caller 发 INDUCTION，SrtSession 新建 SrtTransportImp，回带 syn cookie 的应答；caller 发带 Stream ID 的 CONCLUSION，SrtTransportImp 计算延迟、校验加密、按 socket id 登记，回 CONCLUSION 应答并调用 onHandShakeFinished，随后进入数据阶段">
+  <figcaption>图 1 · SRT 握手：Induction 拿 cookie，Conclusion 建立连接，然后开始收发数据</figcaption>
+</figure>
+
+<ol class="steps">
+  <li><b>选线程</b>：和 WebRTC 一样，<code>UdpServer</code> 为每个对端地址建一个连接型 UDP socket。建之前调用 <code>SrtSession::queryPoller</code>：如果这个包能找到已有的 transport（数据包、CONCLUSION、其他控制包），就把 socket 建在它的线程上；找不到（典型是 INDUCTION）就留在当前线程。</li>
+</ol>
+
+<div class="code-title"><a class="src" data-path="server/main.cpp" data-line="404">main.cpp:404</a> SRT 的 setOnCreateSocket：找不到 transport 不丢包，而是当作握手第一阶段</div>
+<pre><code>        srtSrv-&gt;setOnCreateSocket([](const EventPoller::Ptr &amp;poller, const Buffer::Ptr &amp;buf, struct sockaddr *, int) {
+            if (!buf) {
+                return Socket::createSocket(poller, false);
+            }
+<span class="hl">            auto new_poller = SRT::SrtSession::queryPoller(buf);</span>
+            if (!new_poller) {
+                // 握手第一阶段
+<span class="hl">                return Socket::createSocket(poller, false);</span>
+            }
+            return Socket::createSocket(new_poller, false);
+        });</code></pre>
+
+<ol class="steps" start="2">
+  <li><b>按包类型找 transport</b>：<a class="src" data-path="srt/SrtTransportImp.cpp" data-line="28">querySrtTransport</a> 是查找规则的唯一实现，<code>queryPoller</code>（传 null poller，只查不建）和 <a class="src" data-path="srt/SrtSession.cpp" data-line="30">SrtSession::onRecv</a>（传当前 poller，INDUCTION 时新建）都调用它。<code>SrtSession</code> 只在第一个包时查一次，之后同一个对端地址的包都直接交给这个 transport。</li>
+</ol>
+
+<div class="code-title"><a class="src" data-path="srt/SrtTransportImp.cpp" data-line="28">SrtTransportImp.cpp:28</a> querySrtTransport：数据包按 socket id，INDUCTION 新建，CONCLUSION 按 cookie</div>
+<pre><code>SrtTransport::Ptr querySrtTransport(uint8_t *data, size_t size, const EventPoller::Ptr&amp; poller) {
+    if (DataPacket::isDataPacket(data, size)) {
+        uint32_t socket_id = DataPacket::getSocketID(data, size);
+<span class="hl">        return SrtTransportManager::Instance().getItem(socket_id);</span>
+    }
+
+    if (HandshakePacket::isHandshakePacket(data, size)) {
+        auto type = HandshakePacket::getHandshakeType(data, size);
+        if (type == HandshakePacket::HS_TYPE_INDUCTION) {
+            // 握手第一阶段
+<span class="hl">            return poller ? std::make_shared&lt;SrtTransportImp&gt;(poller) : nullptr;</span>
+        }
+
+        if (type == HandshakePacket::HS_TYPE_CONCLUSION) {
+            // 握手第二阶段
+            uint32_t sync_cookie = HandshakePacket::getSynCookie(data, size);
+<span class="hl">            return SrtTransportManager::Instance().getHandshakeItem(sync_cookie);</span>
+        }
+    }
+
+    uint32_t socket_id = ControlPacket::getSocketID(data, size);
+<span class="hl">    return SrtTransportManager::Instance().getItem(socket_id);</span>
+}</code></pre>
+
+<ol class="steps" start="3">
+  <li><b>Induction</b>：<a class="src" data-path="srt/SrtTransport.cpp" data-line="163">handleHandshakeInduction</a> 记下 caller 的初始序号、MTU、窗口和 socket id，回一个 version=5、扩展字段 <code>0x4A17</code>（SRT 的魔数）的应答，带上用对端地址、端口和分钟级时间戳做 MD5 得到的 SYN cookie（<a class="src" data-path="srt/Packet.cpp" data-line="515">generateSynCookie</a>）。同时用 cookie 把自己登记进握手表，并启动一个每 200ms 重发应答的定时器——UDP 上的应答可能丢。</li>
+</ol>
+
+<div class="code-title"><a class="src" data-path="srt/SrtTransport.cpp" data-line="197">SrtTransport.cpp:197</a> handleHandshakeInduction：生成 cookie，登记握手表，定时重发</div>
+<pre><code>    _peer_socket_id = pkt.srt_socket_id;
+    HandshakePacket::Ptr res = std::make_shared&lt;HandshakePacket&gt;();
+    res-&gt;dst_socket_id = _peer_socket_id;
+    res-&gt;timestamp = DurationCountMicroseconds(_start_timestamp.time_since_epoch());
+    res-&gt;mtu = _mtu;
+    res-&gt;max_flow_window_size = _max_window_size;
+    res-&gt;initial_packet_sequence_number = _init_seq_number;
+    res-&gt;version = 5;
+    res-&gt;encryption_field = HandshakePacket::NO_ENCRYPTION;
+    res-&gt;extension_field = 0x4A17;
+    res-&gt;handshake_type = HandshakePacket::HS_TYPE_INDUCTION;
+    res-&gt;srt_socket_id = _peer_socket_id;
+<span class="hl">    res-&gt;syn_cookie = HandshakePacket::generateSynCookie(addr, _start_timestamp);</span>
+    _sync_cookie = res-&gt;syn_cookie;
+    memcpy(res-&gt;peer_ip_addr, pkt.peer_ip_addr, sizeof(pkt.peer_ip_addr));
+    _handleshake_res = res;
+    res-&gt;storeToData();
+
+<span class="hl">    registerSelfHandshake();</span>
+    sendControlPacket(res, true);
+<span class="hl">    _handleshake_timer = std::make_shared&lt;Timer&gt;(0.2,[this]()-&gt;bool{</span>
+        sendControlPacket(_handleshake_res, true);
+        return true;
+    },getPoller());</code></pre>
+
+<ol class="steps" start="4">
+  <li><b>Conclusion</b>：<a class="src" data-path="srt/SrtTransport.cpp" data-line="223">handleHandshakeConclusion</a> 做四件事：算接收延迟；取出 Stream ID；按 passphrase 决定是否接受加密；建收发缓冲并改用 socket id 登记。</li>
+</ol>
+
+<div class="code-title"><a class="src" data-path="srt/SrtTransport.cpp" data-line="235">SrtTransport.cpp:235</a> handleHandshakeConclusion：延迟、加密校验、建缓冲</div>
+<pre><code>        uint32_t srt_flag = 0xbf;
+<span class="hl">        uint16_t delay = DurationCountMicroseconds(_now - _induction_ts) * getLatencyMul() / 1000;</span>
+        if (delay &lt;= 120) {
+            delay = 120;
+        }
+        <span class="c">// ...</span>
+        if (sid) {
+            _stream_id = sid-&gt;streamid;
+        }
+        if (req) {
+            if (req-&gt;srt_flag != srt_flag) {
+                WarnL &lt;&lt; "  flag " &lt;&lt; req-&gt;srt_flag;
+            }
+            srt_flag = req-&gt;srt_flag;
+<span class="hl">            delay = delay &lt;= req-&gt;recv_tsbpd_delay ? req-&gt;recv_tsbpd_delay : delay;</span>
+        }
+
+<span class="hl">        if (!keyMaterial &amp;&amp; getPassphrase().empty()) {</span>
+            //nop
+<span class="hl">        } else if (keyMaterial &amp;&amp; !getPassphrase().empty()) {</span>
+            _crypto = std::make_shared&lt;SRT::Crypto&gt;(getPassphrase());
+            if (!_crypto-&gt;loadFromKeyMaterial(keyMaterial)) {
+                sendRejectPacket(SRT_REJ_BADSECRET, addr);
+                onShutdown(SockException(Err_other, StrPrinter &lt;&lt; "handshake fail, reject resaon: " &lt;&lt; SRT::getRejectReason(SRT_REJ_BADSECRET)));
+                return;
+            }
+        } else {
+<span class="hl">            sendRejectPacket(SRT_REJ_UNSECURE, addr);</span>
+            onShutdown(SockException(Err_other, StrPrinter &lt;&lt; "handshake fail, reject resaon: " &lt;&lt; SRT::getRejectReason(SRT_REJ_UNSECURE)));
+            return;
+        }
+        <span class="c">// ...</span>
+        _handleshake_res = res;
+        unregisterSelfHandshake();
+        registerSelf();
+        sendControlPacket(res, true);
+        TraceL &lt;&lt; " buf size = " &lt;&lt; res-&gt;max_flow_window_size &lt;&lt; " init seq =" &lt;&lt; _init_seq_number
+               &lt;&lt; " latency=" &lt;&lt; delay;
+<span class="hl">        _recv_buf = std::make_shared&lt;PacketRecvQueue&gt;(getPktBufSize(), _init_seq_number, delay * 1e3,srt_flag);</span>
+        _send_buf = std::make_shared&lt;PacketSendQueue&gt;(getPktBufSize(), delay * 1e3,srt_flag);
+        _send_packet_seq_number = _init_seq_number;
+        _buf_delay = delay;
+<span class="hl">        onHandShakeFinished(_stream_id, addr);</span></code></pre>
+
+<p>延迟的算法值得注意：<code>_now - _induction_ts</code> 是从收到 INDUCTION 到收到 CONCLUSION 的时间，大约就是一个 RTT；乘以 <code>latencyMul</code>（默认 4）得到毫秒数，最少 120ms，再和 caller 在 HSREQ 里要求的接收延迟取大。所以<b>延迟由网络 RTT 和对端配置共同决定，<code>[srt]</code> 里没有直接设置延迟的项</b>。延迟用在两个地方：接收缓冲多久放弃缺口、发送缓冲最多保留多久的包。</p>
+
+<p>加密规则（<a class="src" data-path="srt/SrtTransport.cpp" data-line="263"></a>）：</p>
+<table>
+<tr><th>caller 带了 KM？</th><th>zl 配了 passPhrase？</th><th>结果</th></tr>
+<tr><td>否</td><td>否</td><td>不加密，正常建连</td></tr>
+<tr><td>是</td><td>是</td><td>用 passPhrase 解出密钥；解不开回 <code>SRT_REJ_BADSECRET</code></td></tr>
+<tr><td>否</td><td>是</td><td>回 <code>SRT_REJ_UNSECURE</code></td></tr>
+<tr><td>是</td><td>否</td><td>回 <code>SRT_REJ_UNSECURE</code></td></tr>
+</table>
+<p>只支持 AES-CTR（<a class="src" data-path="srt/Crypto.cpp" data-line="409">createCtx</a>），对端选了 AES-GCM 会失败。</p>
+
+<ol class="steps" start="5">
+  <li><b>握手完成</b>：<a class="src" data-path="srt/SrtTransportImp.cpp" data-line="53">onHandShakeFinished</a> 解析 Stream ID，<code>m=publish</code> 时建 TS 解码器并发起推流鉴权，否则发起播放鉴权。</li>
+</ol>
+
+<div class="code-title"><a class="src" data-path="srt/SrtTransportImp.cpp" data-line="53">SrtTransportImp.cpp:53</a> onHandShakeFinished：Stream ID 决定推还是拉</div>
+<pre><code>void SrtTransportImp::onHandShakeFinished(std::string &amp;streamid, struct sockaddr_storage *addr) {
+    SrtTransport::onHandShakeFinished(streamid,addr);
+    // TODO parse stream id like this zlmediakit.com/live/test?token=1213444&amp;type=push
+    if (!_addr) {
+        _addr.reset(new sockaddr_storage(*((sockaddr_storage *)addr)));
+    }
+    _is_pusher = false;
+    TraceL &lt;&lt; " stream id " &lt;&lt; streamid;
+<span class="hl">    if (!parseStreamid(streamid)) {</span>
+        onShutdown(SockException(Err_shutdown, "stream id not vaild"));
+        return;
+    }
+
+    auto kv = Parser::parseArgs(_media_info.params);
+<span class="hl">    if (kv["m"] == "publish") {</span>
+        _is_pusher = true;
+<span class="hl">        _decoder = DecoderImp::createDecoder(DecoderImp::decoder_ts, this);</span>
+<span class="hl">        emitOnPublish();</span>
+    } else {
+        _is_pusher = false;
+<span class="hl">        emitOnPlay();</span>
+    }
+}</code></pre>
+
+<div class="code-title"><a class="src" data-path="srt/SrtTransportImp.cpp" data-line="78">SrtTransportImp.cpp:78</a> parseStreamid：只认 #!:: 开头的逗号分隔格式</div>
+<pre><code>bool SrtTransportImp::parseStreamid(std::string &amp;streamid) {
+
+<span class="hl">    if (!toolkit::start_with(streamid, "#!::")) {</span>
+        return false;
+    }
+    _media_info.schema = "srt";
+
+    std::string real_streamid = streamid.substr(4);
+    std::string vhost, app, stream_name;
+
+    auto params = Parser::parseArgs(real_streamid, ",", "=");
+
+    for (auto it : params) {
+        if (it.first == "h") {
+            vhost = it.second;
+        } else if (it.first == "r") {
+<span class="hl">            auto tmps = toolkit::split(it.second, "/");</span>
+<span class="hl">            if (tmps.size() &lt; 2) {</span>
+                continue;
+            }
+<span class="hl">            app = tmps[0];</span>
+<span class="hl">            stream_name = tmps[1];</span>
+        } else {
+            if (_media_info.params.empty()) {
+                _media_info.params = it.first + "=" + it.second;
+            } else {
+                _media_info.params += "&amp;" + it.first + "=" + it.second;
+            }
+        }
+    }
+    if (app == "" || stream_name == "") {
+        return false;
+    }</code></pre>
+
+<div class="callout warn"><div class="title">Stream ID 的几个坑</div>
+<p>① 必须以 <code>#!::</code> 开头，否则握手完成后立即断开（日志 <code>stream id not vaild</code>）。直接用 <code>srt://ip:9000</code> 不带 streamid 是连不上的。② <code>r=</code> 的值按 <code>/</code> 切分后只取前两段，<code>r=live/cam/1</code> 会变成 app=<code>live</code>、stream=<code>cam</code>，第三段被丢掉；只有一段（<code>r=test</code>）则直接判为无效。③ <code>h</code>、<code>r</code> 以外的键（包括 <code>m</code>）都会拼进 URL 参数，在 on_publish / on_play hook 里能拿到，可以用来传 token，例如 <code>#!::r=live/test,m=publish,token=abc</code>。④ <code>m</code> 只有等于 <code>publish</code> 才是推流，写错（如 <code>m=push</code>）会被当成拉流。</p></div>
+
+<p>Stream ID 在报文里是按 32 位字反序存储的，<a class="src" data-path="srt/HSExt.cpp" data-line="62">HSExtStreamID::loadFromData</a> 每 4 字节倒过来拼，再去掉尾部补齐的 0。这是 SRT 协议本身的格式，用 Wireshark 看原始字节时会发现字符顺序是乱的。</p>
+
+<h2>主流程二：收包与 ACK / NAK</h2>
+
+<figure class="svg-fig">
+  <img src="assets/svg/10-srt-recv.svg" alt="SrtSession::onRecv 把包交给 SrtTransport::inputSockData，数据包经 handleDataPacket 解密后进入 PacketRecvQueue，连续的包交给 onSRTData；每收一个包调用 checkAndSendAckNak，按间隔发 NAK 和 ACK，对端回 ACKACK 后由 handleACKACK 更新 RTT">
+  <figcaption>图 2 · 收包路径和反馈：数据进接收队列按序交付，同时按时间间隔发 NAK 和 ACK</figcaption>
+</figure>
+
+<ol class="steps">
+  <li><b>分流</b>：<a class="src" data-path="srt/SrtTransport.cpp" data-line="94">SrtTransport::inputSockData</a> 每收到一个包都重置存活计时器，然后区分数据包和控制包。数据包的 socket id 不是自己时，说明这个地址的包其实属于别的连接（对端换了地址），转给那个 transport 处理（<a class="src" data-path="srt/SrtTransport.cpp" data-line="64">switchToOtherTransport</a>）。控制包按类型查表分派给 <code>handleHandshake</code> / <code>handleACK</code> / <code>handleNAK</code> 等。</li>
+</ol>
+
+<div class="code-title"><a class="src" data-path="srt/SrtTransport.cpp" data-line="113">SrtTransport.cpp:113</a> inputSockData：数据包路径</div>
+<pre><code>    _now = SteadyClock::now();
+    // 处理srt数据
+    if (DataPacket::isDataPacket(buf, len)) {
+        uint32_t socketId = DataPacket::getSocketID(buf, len);
+<span class="hl">        if (socketId == _socket_id) {</span>
+            if(_handleshake_timer){
+                _handleshake_timer.reset();
+            }
+            _pkt_recv_rate_context-&gt;inputPacket(_now,len+UDP_HDR_SIZE);
+            //_recv_rate_context-&gt;inputPacket(_now, len);
+
+<span class="hl">            handleDataPacket(buf, len, addr);</span>
+<span class="hl">            checkAndSendAckNak();</span>
+        } else {
+            WarnL&lt;&lt;"DataPacket switch to other transport: "&lt;&lt;socketId;
+            switchToOtherTransport(buf, len, socketId, addr);
+        }
+    } else {</code></pre>
+
+<ol class="steps" start="2">
+  <li><b>进接收队列</b>：<a class="src" data-path="srt/SrtTransport.cpp" data-line="752">handleDataPacket</a> 先解密（有 <code>_crypto</code> 时），再交给 <code>PacketRecvQueue::inputPacket</code>，拿回可以交付的包列表，逐个回调 <code>onSRTData</code>。</li>
+</ol>
+
+<div class="code-title"><a class="src" data-path="srt/PacketQueue.cpp" data-line="251">PacketQueue.cpp:251</a> PacketRecvQueue::inputPacket：连续就交付，超时就跳过缺口</div>
+<pre><code>bool PacketRecvQueue::inputPacket(DataPacket::Ptr pkt, std::list&lt;DataPacket::Ptr&gt; &amp;out) {
+    // TraceL &lt;&lt; dump() &lt;&lt; " seq:" &lt;&lt; pkt-&gt;packet_seq_number;
+    while (_size &gt; 0 &amp;&amp; _start == _end) {
+        if (_pkt_buf[_start]) {
+            out.push_back(_pkt_buf[_start]);
+            _size--;
+            _pkt_buf[_start] = nullptr;
+        }
+        _start = (_start + 1) % _pkt_cap;
+        _pkt_expected_seq = genExpectedSeq(_pkt_expected_seq + 1);
+    }
+
+    tryInsertPkt(pkt);
+
+    DataPacket::Ptr it = _pkt_buf[_start];
+<span class="hl">    while (it) {</span>
+        out.push_back(it);
+        _size--;
+        _pkt_buf[_start] = nullptr;
+        _pkt_expected_seq = genExpectedSeq(_pkt_expected_seq + 1);
+        _start = (_start + 1) % _pkt_cap;
+        it = _pkt_buf[_start];
+    }
+<span class="hl">    while (timeLatency() &gt; _pkt_latency &amp;&amp; TLPKTDrop()) {</span>
+        it = _pkt_buf[_start];
+        if (it) {
+            _pkt_buf[_start] = nullptr;
+            out.push_back(it);
+            _size--;
+        }
+        _pkt_expected_seq = genExpectedSeq(_pkt_expected_seq + 1);
+        _start = (_start + 1) % _pkt_cap;
+    }
+    return true;
+}</code></pre>
+
+<p><code>PacketRecvQueue</code> 是一个容量为 <code>pktBufSize</code> 的环形数组，下标是“序号 - 期望序号”。逻辑分四段：缓冲已满（<code>_start == _end</code>）时先强制吐出最老的一格；插入新包；从期望序号开始连续取出；最后是 TLPKTDROP：如果缓冲里最早和最晚的包时间戳相差超过 latency，就跳过还没到的包。</p>
+
+<div class="callout warn"><div class="title">和标准 SRT 的差异：没有按时间交付（按代码推断）</div>
+<p>标准 SRT 接收端会把每个包按“发送时间戳 + latency”的时刻交给应用，保证输出节奏平稳。zl 的 <code>PacketRecvQueue</code> 只要包连续就立即交出，latency 只用来决定“缺口最多等多久”。对 zl 来说这没问题，因为后面的 TS 解复用和 Muxer 本来就按 PTS 处理，不依赖到达节奏；但这意味着网络抖动会原样传给下游。另外 <code>TLPKTDrop()</code> 要求对端在握手里同时声明了 TLPKTDROP 和 TSBPDRCV 标志（<a class="src" data-path="srt/PacketQueue.cpp" data-line="248"></a>），否则缺口会一直等到缓冲占满。</p></div>
+
+<ol class="steps" start="3">
+  <li><b>发 NAK 和 ACK</b>：<a class="src" data-path="srt/SrtTransport.cpp" data-line="507">checkAndSendAckNak</a> 在每个数据包之后被调用（作为推流端时，控制包之后也会调用）。它没有独立的定时器：<b>只有收到包时才可能发 ACK / NAK</b>。</li>
+</ol>
+
+<div class="code-title"><a class="src" data-path="srt/SrtTransport.cpp" data-line="507">SrtTransport.cpp:507</a> checkAndSendAckNak：NAK 按 RTT 间隔，ACK 每 10ms</div>
+<pre><code>void SrtTransport::checkAndSendAckNak(){
+    //SRT Periodic NAK reports are sent with a period of (RTT + 4 * RTTVar) / 2 (so called NAKInterval), 
+    //with a 20 milliseconds floor
+<span class="hl">    auto nak_interval = (_rtt + _rtt_variance * 4) / 2;</span>
+    if (nak_interval &lt;= 20 * 1000) {
+        nak_interval = 20 * 1000;
+    }
+<span class="hl">    if (_nak_ticker.elapsedTime(_now) &gt; nak_interval) {</span>
+<span class="hl">        auto lost = _recv_buf-&gt;getLostSeq();</span>
+        if (!lost.empty()) {
+            sendNAKPacket(lost);
+        }
+        _nak_ticker.resetTime(_now);
+    }
+
+<span class="hl">    if (_ack_ticker.elapsedTime(_now) &gt; 10 * 1000) {</span>
+        _light_ack_pkt_count = 0;
+        _ack_ticker.resetTime(_now);
+        // send a ack per 10 ms for receiver
+<span class="hl">        if(_last_ack_pkt_seq != _recv_buf-&gt;getExpectedSeq()){</span>
+            //TraceL&lt;&lt;"send a ack packet";
+            sendACKPacket();
+        }else{
+            //TraceL&lt;&lt;" ignore repeate ack packet";
+        }
+        
+    } else {
+<span class="hl">        if (_light_ack_pkt_count &gt;= 64) {</span>
+            // for high bitrate stream send light ack
+            // TODO
+            sendLightACKPacket();
+            TraceL &lt;&lt; "send light ack";
+        }
+<span class="hl">        _light_ack_pkt_count = 0;</span>
+    }
+    _light_ack_pkt_count++;
+}</code></pre>
+
+<ul>
+  <li><b>NAK</b>：间隔是 <code>(RTT + 4×RTTVar) / 2</code>，最少 20ms。每次都把 <code>getLostSeq()</code> 算出的全部缺口发出去，没有针对单个序号的退避，<code>NackContext</code> 的那套逻辑被注释掉了。</li>
+  <li><b>ACK</b>：每 10ms 检查一次，期望序号变了才发 full ACK，ACK 里带 RTT、可用缓冲、收包速率和链路容量估计。</li>
+  <li><b>light ACK 实际触发不到（按代码推断）</b>：else 分支里计数每次都被清零，<code>_light_ack_pkt_count</code> 最多到 1，永远达不到 64。代码里也标了 TODO。</li>
+</ul>
+
+<ol class="steps" start="4">
+  <li><b>测 RTT</b>：对端收到 ACK 后回 ACKACK，<a class="src" data-path="srt/SrtTransport.cpp" data-line="593">handleACKACK</a> 用发送 ACK 的时间算出一个 RTT 样本。</li>
+</ol>
+
+<div class="code-title"><a class="src" data-path="srt/SrtTransport.cpp" data-line="598">SrtTransport.cpp:598</a> handleACKACK：RTT 平滑</div>
+<pre><code>    if(_ack_send_timestamp.find(pkt-&gt;ack_number)!=_ack_send_timestamp.end()){
+        uint32_t rtt = DurationCountMicroseconds(_now - _ack_send_timestamp[pkt-&gt;ack_number]);
+<span class="hl">        _rtt_variance = (3 * _rtt_variance + abs((long)_rtt - (long)rtt)) / 4;</span>
+<span class="hl">        _rtt = (7 * rtt + _rtt) / 8;</span>
+        // TraceL&lt;&lt;" rtt:"&lt;&lt;_rtt&lt;&lt;" rtt variance:"&lt;&lt;_rtt_variance;
+        _ack_send_timestamp.erase(pkt-&gt;ack_number);</code></pre>
+
+<p>注意平滑公式是 <code>(7 × 新样本 + 旧值) / 8</code>，新样本权重 7/8；SRT 草案里是旧值占 7/8。效果是 RTT 跟随很快、波动也大。RTT 的初值是 100ms、方差 50ms（<a class="src" data-path="srt/SrtTransport.hpp" data-line="139"></a>）。</p>
+
+<h2>主流程三：推流 TS 进 Muxer</h2>
+
+<figure class="svg-fig">
+  <img src="assets/svg/10-srt-push.svg" alt="握手完成后 onHandShakeFinished 解析 Stream ID，emitOnPublish 广播推流鉴权，回调里创建 MultiMediaSourceMuxer 并执行缓存的操作；数据方向 onSRTData 把 TS 交给 DecoderImp 解复用，得到的 Track 和 Frame 经 SrtTransportImp 交给 MultiMediaSourceMuxer，生成各协议的源">
+  <figcaption>图 3 · 推流：鉴权异步完成前先缓存 Track 和 Frame，鉴权通过后建 Muxer 再回放缓存</figcaption>
+</figure>
+
+<ol class="steps">
+  <li><b>解复用</b>：<a class="src" data-path="srt/SrtTransportImp.cpp" data-line="127">onSRTData</a> 把载荷原样交给 <code>DecoderImp</code>（<code>decoder_ts</code> 类型，<a class="src" data-path="src/Rtp/Decoder.cpp" data-line="57"></a>）。<code>DecoderImp</code> 解出 Track 和 Frame 后回调 sink，也就是 <code>SrtTransportImp</code> 自己的 <code>addTrack</code> / <code>inputFrame</code>。这和 GB28181 收 PS/TS 用的是同一套解复用（见 <a href="07-rtp-gb28181.html">07</a>）。</li>
+  <li><b>鉴权</b>：<a class="src" data-path="srt/SrtTransportImp.cpp" data-line="168">emitOnPublish</a> 广播 <code>kBroadcastMediaPublish</code>（类型 <code>srt_push</code>）。hook 的回复是异步的，可能晚于第一批数据到达。</li>
+  <li><b>先缓存，后回放</b>：Muxer 还没建好时，<code>addTrack</code> / <code>inputFrame</code> 把操作包成 lambda 存进 <code>_cached_func</code>，最多存 200 个，超出后丢弃并告警。鉴权通过后建 <code>MultiMediaSourceMuxer</code>，<code>doCachedFunc</code> 按顺序回放。</li>
+</ol>
+
+<div class="code-title"><a class="src" data-path="srt/SrtTransportImp.cpp" data-line="307">SrtTransportImp.cpp:307</a> inputFrame：Muxer 未就绪时缓存</div>
+<pre><code>bool SrtTransportImp::inputFrame(const Frame::Ptr &amp;frame) {
+    if (_muxer) {
+        return _muxer-&gt;inputFrame(frame);
+    }
+<span class="hl">    if (_cached_func.size() &gt; 200) {</span>
+<span class="hl">        WarnL &lt;&lt; "cached frame of track(" &lt;&lt; frame-&gt;getCodecName() &lt;&lt; ") is too much, now dropped";</span>
+        return false;
+    }
+    auto frame_cached = Frame::getCacheAbleFrame(frame);
+    lock_guard&lt;recursive_mutex&gt; lck(_func_mtx);
+<span class="hl">    _cached_func.emplace_back([this, frame_cached]() { _muxer-&gt;inputFrame(frame_cached); });</span>
+    return true;
+}</code></pre>
+
+<p>200 个 Frame 对一路 25fps 的视频加音频只够一两秒。on_publish hook 如果响应很慢，开头的帧会被丢掉，日志是 <code>cached frame of track(...) is too much, now dropped</code>。</p>
+
+<h2>主流程四：播放从 TS 源读取</h2>
+
+<figure class="svg-fig">
+  <img src="assets/svg/10-srt-play.svg" alt="emitOnPlay 广播播放鉴权，doPlay 用 findAsync 找 TSMediaSource，挂上 RingBuffer 读者；ReadCB 把 TSPacket 交给 onSendTSData 按 MTU 切片，sendDataPacket 可选加密后发出并放进 PacketSendQueue；handleACK 删除已确认的包，handleNAK 从队列里找包重发或发 DROPREQ">
+  <figcaption>图 4 · 播放：从 TS 源的环读数据，切成 SRT 包发出，发送队列保留一段时间供重传</figcaption>
+</figure>
+
+<ol class="steps">
+  <li><b>找源</b>：<a class="src" data-path="srt/SrtTransportImp.cpp" data-line="201">emitOnPlay</a> 广播播放鉴权；通过后 <a class="src" data-path="srt/SrtTransportImp.cpp" data-line="223">doPlay</a> 用 <code>findAsync</code> 找 <code>ts</code> 协议的源，找不到会触发按需拉流（on_stream_not_found），超时后断开。</li>
+</ol>
+
+<div class="code-title"><a class="src" data-path="srt/SrtTransportImp.cpp" data-line="223">SrtTransportImp.cpp:223</a> doPlay：找 TS 源，挂读者</div>
+<pre><code>void SrtTransportImp::doPlay() {
+    // 异步查找直播流
+    MediaInfo info = _media_info;
+<span class="hl">    info.schema = TS_SCHEMA;</span>
+    std::weak_ptr&lt;SrtTransportImp&gt; weak_self = static_pointer_cast&lt;SrtTransportImp&gt;(shared_from_this());
+<span class="hl">    MediaSource::findAsync(info, getSession(), [weak_self](const MediaSource::Ptr &amp;src) {</span>
+        auto strong_self = weak_self.lock();
+        if (!strong_self) {
+            // 本对象已经销毁
+            TraceL &lt;&lt; "本对象已经销毁";
+            return;
+        }
+        if (!src) {
+            // 未找到该流
+            TraceL &lt;&lt; "未找到该流";
+            strong_self-&gt;onShutdown(SockException(Err_shutdown));
+        } else {
+            TraceL &lt;&lt; "找到该流";
+            auto ts_src = dynamic_pointer_cast&lt;TSMediaSource&gt;(src);
+            assert(ts_src);
+            ts_src-&gt;pause(false);
+<span class="hl">            strong_self-&gt;_ts_reader = ts_src-&gt;getRing()-&gt;attach(strong_self-&gt;getPoller());</span>
+            <span class="c">// ...</span>
+            strong_self-&gt;_ts_reader-&gt;setReadCB([weak_self](const TSMediaSource::RingDataType &amp;ts_list) {
+                auto strong_self = weak_self.lock();
+                if (!strong_self) {
+                    // 本对象已经销毁
+                    return;
+                }
+                size_t i = 0;
+                auto size = ts_list-&gt;size();
+<span class="hl">                ts_list-&gt;for_each([&amp;](const TSPacket::Ptr &amp;ts) { strong_self-&gt;onSendTSData(ts, ++i == size); });</span>
+            });</code></pre>
+
+<ol class="steps" start="2">
+  <li><b>切片</b>：<a class="src" data-path="srt/SrtTransport.cpp" data-line="916">onSendTSData</a> 按 <code>getPayloadSize()</code> 切片，每片一个数据包，序号递增，时间戳是相对连接开始的微秒数。</li>
+</ol>
+
+<div class="code-title"><a class="src" data-path="srt/SrtTransport.cpp" data-line="911">SrtTransport.cpp:911</a> getPayloadSize / onSendTSData：按 MTU 切片，尾巴单独一包</div>
+<pre><code>size_t SrtTransport::getPayloadSize() const {
+<span class="hl">    size_t ret = (_mtu - 28 - 16) / 188 * 188;</span>
+    return ret;
+}
+
+void SrtTransport::onSendTSData(const Buffer::Ptr &amp;buffer, bool flush) {
+    // TraceL;
+    DataPacket::Ptr pkt;
+    size_t payloadSize = getPayloadSize();
+    size_t size = buffer-&gt;size();
+    char *ptr = buffer-&gt;data();
+    char *end = buffer-&gt;data() + size;
+
+    while (ptr &lt; end &amp;&amp; size &gt;= payloadSize) {
+        pkt = std::make_shared&lt;DataPacket&gt;();
+        pkt-&gt;f = 0;
+        pkt-&gt;packet_seq_number = _send_packet_seq_number &amp; 0x7fffffff;
+        _send_packet_seq_number = (_send_packet_seq_number + 1) &amp; 0x7fffffff;
+<span class="hl">        pkt-&gt;PP = 3;</span>
+        <span class="c">// ...</span>
+        pkt-&gt;msg_number = _send_msg_number++;
+        pkt-&gt;dst_socket_id = _peer_socket_id;
+        pkt-&gt;timestamp = DurationCountMicroseconds(SteadyClock::now() - _start_timestamp);
+        sendDataPacket(pkt, ptr, (int)payloadSize, flush);
+        ptr += payloadSize;
+        size -= payloadSize;
+    }
+
+<span class="hl">    if (size &gt; 0 &amp;&amp; ptr &lt; end) {</span>
+        <span class="c">// ...</span>
+        pkt-&gt;dst_socket_id = _peer_socket_id;
+        pkt-&gt;timestamp = DurationCountMicroseconds(SteadyClock::now() - _start_timestamp);
+<span class="hl">        sendDataPacket(pkt, ptr, (int)size, flush);</span>
+    }
+}</code></pre>
+
+<p>不足一片的尾巴也会单独发一个包（<a class="src" data-path="srt/SrtTransport.cpp" data-line="941"></a>）。上游每次给的是一个 TS 包（188 字节）时，这里就会一个 TS 包发一个 SRT 包，不会凑满 7 个，包数和开销都偏大（按代码推断，未实测）。MTU 用的是 caller 在握手里报的值。1500 时 <code>(1500 - 28 - 16) / 188 × 188 = 1316</code>，即每个 SRT 包 7 个 TS 包，和 libsrt 的常用设置一致。</p>
+
+<ol class="steps" start="3">
+  <li><b>发送和缓存</b>：<a class="src" data-path="srt/SrtTransport.cpp" data-line="834">sendDataPacket</a> 加密（如需要）后立即发送，再放进 <code>PacketSendQueue</code>。队列最多 <code>pktBufSize</code> 个包，并且在对端声明了 TLPKTDROP + TSBPDSND 时，只保留 latency 时长内的包（<a class="src" data-path="srt/PacketSendQueue.cpp" data-line="23"></a>）。</li>
+  <li><b>处理反馈</b>：<a class="src" data-path="srt/SrtTransport.cpp" data-line="375">handleACK</a> 回 ACKACK 并删除已确认的包；<code>handleNAK</code> 在队列里找丢失区间的包，置重传标志 R=1 重发，找不到（已经被淘汰）就发 DROPREQ 让对端放弃这一段。</li>
+</ol>
+
+<div class="code-title"><a class="src" data-path="srt/SrtTransport.cpp" data-line="438">SrtTransport.cpp:438</a> handleNAK：重传或通知对端放弃</div>
+<pre><code>void SrtTransport::handleNAK(uint8_t *buf, int len, struct sockaddr_storage *addr) {
+    // TraceL;
+    NAKPacket pkt;
+    if (!pkt.loadFromData(buf, len)) {
+        WarnL &lt;&lt; "malformed NAK packet, drop it";
+        return;
+    }
+    bool empty = false;
+    bool flush = false;
+
+    for (auto&amp; it : pkt.lost_list) {
+        if (pkt.lost_list.back() == it) {
+            flush = true;
+        }
+        empty = true;
+<span class="hl">        auto re_list = _send_buf-&gt;findPacketBySeq(it.first, it.second - 1);</span>
+        for (auto&amp; pkt : re_list) {
+<span class="hl">            pkt-&gt;R = 1;</span>
+            pkt-&gt;storeToHeader();
+<span class="hl">            sendPacket(pkt, flush);</span>
+            empty = false;
+        }
+        if (empty) {
+<span class="hl">            sendMsgDropReq(it.first, it.second - 1);</span>
+        }
+    }
+}</code></pre>
+
+<div class="callout"><div class="title">发送队列是 std::list，查找是线性的</div>
+<p><code>PacketSendQueue::findPacketBySeq</code> 和 <code>drop</code> 都从头遍历（<a class="src" data-path="srt/PacketSendQueue.cpp" data-line="38"></a>）。默认最多 8192 个包，单个连接问题不大；但丢包严重、码率又高时，每个 NAK 都要扫一遍。还有一点：zl 发送方向没有任何拥塞控制或发送速率限制，源有多快就发多快。</p></div>
+
+<h2>关键实现细节</h2>
+
+<h3>线程模型与连接迁移</h3>
+<p>一个连接的所有处理都在 transport 所在的 poller 线程上。INDUCTION 落在哪个线程，transport 就建在哪个线程，之后的包靠 <code>queryPoller</code> 送过去。</p>
+<p>连接迁移（手机网络切换、NAT 端口变化）时，新地址的包会产生一个新的 <code>SrtSession</code>。它按数据包里的 socket id 找到原来的 transport，<a class="src" data-path="srt/SrtTransport.cpp" data-line="50">setSession</a> 把它设为当前会话，日志 <code>srt network changed</code>。旧会话超时后：</p>
+
+<div class="code-title"><a class="src" data-path="srt/SrtSession.cpp" data-line="62">SrtSession.cpp:62</a> SrtSession::onError：只有当前会话出错才关闭 transport</div>
+<pre><code>    if (!_transport) {
+        return;
+    }
+
+    // 防止互相引用导致不释放
+<span class="hl">    auto transport = std::move(_transport);</span>
+
+    // Only shut down the transport if this session is still the selected one;
+    // otherwise a migrated session has already taken over and should not be affected.
+<span class="hl">    if (transport-&gt;getSession().get() != static_cast&lt;Session *&gt;(this)) {</span>
+        return;
+    }
+
+    getPoller()-&gt;async(
+        [transport, err] {
+            // 延时减引用，防止使用transport对象时，销毁对象
+<span class="hl">            transport-&gt;onShutdown(err);</span>
+        },
+        false);</code></pre>
+
+<p>CONCLUSION 按 cookie 查握手表这条路，按代码推断主要也是为了这种情况：正常时 CONCLUSION 和 INDUCTION 来自同一个对端地址，落在同一个 <code>SrtSession</code> 上，<code>_transport</code> 已经有了，不用再查表。</p>
+
+<h3>三种超时</h3>
+<ul>
+  <li><code>SrtTransport</code> 的存活检查（<a class="src" data-path="srt/SrtTransport.cpp" data-line="76">createTimerForCheckAlive</a>）：<code>[srt] timeoutSec</code>（默认 5 秒）内没有任何包就断开，日志 <code>接收srt数据超时</code>。拉流端（ffplay）会发 keepalive / ACK，所以正常播放不会触发。</li>
+  <li><code>SrtSession::onManager</code>：同样的时长，只关闭这个 UDP 会话，日志 <code>srt connection timeout</code>。</li>
+  <li>握手阶段的 200ms 重发定时器：推流端在收到第一个数据包时停止，播放端在 CONCLUSION 处理完后停止。</li>
+</ul>
+
+<h3>密钥更新</h3>
+<p>作为发送方（播放）且启用加密时，<code>Crypto</code> 按发送包数轮换偶数 / 奇数密钥，并通过 <a class="src" data-path="srt/SrtTransport.cpp" data-line="402">tryAnnounceKeyMaterial</a> 用 KMREQ 控制包通知对端，每 200ms 重发直到收到 KMRSP。具体的轮换阈值本篇未展开核实。</p>
+
+<h3>zl 作为 caller：SrtCaller</h3>
+<p><code>addStreamProxy</code> 的 url 写 <code>srt://</code> 时，<code>PlayerBase::createPlayer</code> 创建（<a class="src" data-path="src/Player/PlayerBase.cpp" data-line="85"></a>） <code>SrtPlayerImp</code>；推流代理用 <code>SrtPusherImp</code>，且要求源是 <code>TSMediaSource</code>（<a class="src" data-path="src/Pusher/PusherBase.cpp" data-line="45"></a>）。<a class="src" data-path="srt/SrtCaller.cpp" data-line="30">SrtUrl::parse</a> 只认 <code>streamid</code> 参数，同样要求以 <code>#!::</code> 开头，否则忽略它。</p>
+<p><code>SrtCaller</code> 是独立的一套 caller 状态机，没有复用 <code>SrtTransport</code>：握手方向相反（它发 INDUCTION / CONCLUSION），初始序号固定为 0（随机生成的代码被注释掉了，<a class="src" data-path="srt/SrtCaller.cpp" data-line="69"></a>）。加密口令和延迟来自播放器参数 <code>passPhrase</code>、<code>latency</code>（<a class="src" data-path="srt/SrtPlayer.cpp" data-line="126"></a>），<code>addStreamProxy</code> 会把所有 URL 参数拷给播放器（<a class="src" data-path="server/WebApi.cpp" data-line="677"></a>），所以可以直接在 API 里带上这两个参数。</p>
+
+<h3>配置读取的小问题</h3>
+<p><code>pktBufSize</code> 配成 0 或负数时，代码打印告警并回退到 <code>8912</code>（<a class="src" data-path="srt/SrtTransportImp.cpp" data-line="376"></a>），而配置的默认值是 8192，看起来是笔误。正常配置不受影响。</p>
+
+<h2>与其他模块的关系</h2>
+<table>
+<tr><th>模块</th><th>关系</th></tr>
+<tr><td><a href="01-mediasource.html">01 MediaSource</a></td><td>推流时 <code>SrtTransportImp</code> 是源的 <code>MediaSourceEvent</code>（关流、来源信息）；播放时 <code>findAsync</code> 找 <code>TSMediaSource</code></td></tr>
+<tr><td><a href="02-frame-track-codec.html">02 Frame / Track</a></td><td>推流解出的是标准 Track / Frame，交给 <code>MultiMediaSourceMuxer</code></td></tr>
+<tr><td><a href="06-record.html">06 录制</a></td><td>SRT 推流和其他推流一样受 HLS / MP4 录制配置控制</td></tr>
+<tr><td><a href="07-rtp-gb28181.html">07 RTP / GB28181</a></td><td>共用 <code>DecoderImp</code> 和 <code>TSDecoder</code></td></tr>
+<tr><td><a href="08-player-pusher.html">08 播放器 / 推流器</a></td><td><code>srt://</code> 由 <code>SrtPlayerImp</code> / <code>SrtPusherImp</code> 实现，用于拉流代理和推流代理</td></tr>
+<tr><td><a href="09-webrtc.html">09 WebRTC</a></td><td>同样是“一个 UDP 端口 + setOnCreateSocket 选线程 + 连接迁移”的结构，可以对照着读</td></tr>
+<tr><td><a href="11-c-api.html">11 C API</a></td><td><code>mk_srt_server_start(port)</code> 启动 SRT 服务（<code>api/include/mk_common.h</code>）</td></tr>
+<tr><td><a href="12-mediaserver.html">12 MediaServer</a></td><td><code>main.cpp</code> 读 <code>[srt] port</code> 启动 9000 端口（<a class="src" data-path="server/main.cpp" data-line="475"></a>）</td></tr>
+</table>
+
+<h2>配置项</h2>
+<table>
+<tr><th>键</th><th>默认</th><th>作用</th><th>读取位置</th></tr>
+<tr><td><code>timeoutSec</code></td><td>5</td><td>连接和 UDP 会话的无数据超时（秒）</td><td><a class="src" data-path="srt/SrtTransportImp.cpp" data-line="358"></a>、<a class="src" data-path="srt/SrtSession.cpp" data-line="86"></a></td></tr>
+<tr><td><code>port</code></td><td>9000</td><td>UDP 监听端口，0 为不启动</td><td><a class="src" data-path="server/main.cpp" data-line="417"></a></td></tr>
+<tr><td><code>latencyMul</code></td><td>4</td><td>接收延迟 = 握手 RTT × 此值（ms），至少 120，且不小于对端要求</td><td><a class="src" data-path="srt/SrtTransportImp.cpp" data-line="349"></a></td></tr>
+<tr><td><code>pktBufSize</code></td><td>8192</td><td>收发缓冲的包数上限</td><td><a class="src" data-path="srt/SrtTransportImp.cpp" data-line="373"></a></td></tr>
+<tr><td><code>passPhrase</code></td><td>空</td><td>非空时要求对端加密且口令一致</td><td><a class="src" data-path="srt/SrtTransportImp.cpp" data-line="367"></a></td></tr>
+</table>
+<p>代码中的默认值定义在 <a class="src" data-path="srt/SrtTransport.cpp" data-line="24"></a>。另外 <code>[protocol] enable_ts</code> 必须为 1，SRT 播放才找得到源。</p>
+
+<h2>动手验证</h2>
+
+<p>先确认本机的 ffmpeg 带 SRT 支持：<code>ffmpeg -hide_banner -protocols | grep srt</code>。下面的 URL 都用单引号，因为 zsh 会把双引号里的 <code>!</code> 当历史展开。</p>
+
+<h3>从板子上拉 SRT</h3>
+<p>你已经用 gst + MPP 往板子推了 RTSP（例如 <code>live/test</code>）。zl 默认会为它生成 TS 源，直接用 SRT 拉：</p>
+<pre><code>ffplay -fflags nobuffer 'srt://192.168.1.63:9000?streamid=#!::r=live/test'</code></pre>
+<p>确认 TS 源存在：</p>
+<pre><code>curl 'http://192.168.1.63:8080/index/api/getMediaList?secret=你的secret&amp;schema=ts'</code></pre>
+
+<h3>往板子推 SRT</h3>
+<pre><code>ffmpeg -re -stream_loop -1 -i test.ts -c copy -f mpegts \
+  'srt://192.168.1.63:9000?streamid=#!::r=live/srt_test,m=publish'</code></pre>
+<p>推上去后可以用其他协议验证，例如 <code>ffplay rtsp://192.168.1.63/live/srt_test</code>，或者在浏览器里用 WebRTC 播放（视频需是浏览器支持的编码）。</p>
+
+<h3>加密</h3>
+<p>在 <code>config.ini</code> 设 <code>[srt] passPhrase=0123456789abc</code> 并重启，然后：</p>
+<pre><code>ffplay 'srt://192.168.1.63:9000?streamid=#!::r=live/test&amp;passphrase=0123456789abc'</code></pre>
+<p>libsrt 要求口令长度 10~79 个字符。不带 passphrase 连接时 zl 日志会出现 <code>handshake fail, reject resaon</code>（拼写如此）。</p>
+
+<h3>让 zl 去拉别人的 SRT</h3>
+<pre><code>curl 'http://192.168.1.63:8080/index/api/addStreamProxy?secret=你的secret&amp;vhost=__defaultVhost__&amp;app=proxy&amp;stream=srt1&amp;url=srt%3A%2F%2F对端IP%3A9000%3Fstreamid%3D%23!%3A%3Ar%3Dlive%2Ftest'</code></pre>
+<p>url 参数里的 <code>#</code>、<code>?</code>、<code>&amp;</code> 必须做 URL 编码，否则会被当成 API 自己的参数分隔符。</p>
+
+<h3>日志关键字</h3>
+<table>
+<tr><th>关键字</th><th>含义</th></tr>
+<tr><td><code>Induction from</code> / <code>CONCLUSION Phase from</code></td><td>握手两个阶段（Trace 级别，需要 <code>-l 0</code> 启动才看得到）</td></tr>
+<tr><td><code>stream id not vaild</code></td><td>Stream ID 格式不对</td></tr>
+<tr><td><code>允许 srt 推流</code> / <code>禁止 srt 推流:</code></td><td>推流鉴权结果</td></tr>
+<tr><td><code>未找到该流</code></td><td>播放时 TS 源不存在（Trace 级别）</td></tr>
+<tr><td><code>handshake fail, reject resaon</code></td><td>加密协商失败</td></tr>
+<tr><td><code>pkt lost</code></td><td>交付给上层时序号不连续，即 TLPKTDROP 跳过或 DROPREQ 放弃（Trace 级别）</td></tr>
+<tr><td><code>srt network changed</code></td><td>连接迁移</td></tr>
+<tr><td><code>接收srt数据超时</code> / <code>srt connection timeout</code></td><td>transport / 会话超时</td></tr>
+<tr><td><code>srt 推流器(...)断开</code> / <code>srt 播放器(...)断开</code></td><td>连接销毁，带持续时间</td></tr>
+</table>
+
+<h2>推荐阅读顺序</h2>
+<ol>
+  <li><code>srt/srt.md</code>：两分钟了解 Stream ID 约定和支持范围。</li>
+  <li><code>server/main.cpp</code> 的 SRT 部分 → <code>SrtSession.cpp</code>（不到 100 行）→ <code>SrtTransportImp.cpp</code> 的 <code>querySrtTransport</code>。</li>
+  <li><code>SrtTransport.cpp</code>：<code>inputSockData</code> → <code>handleHandshakeInduction</code> → <code>handleHandshakeConclusion</code> → <code>handleDataPacket</code> → <code>checkAndSendAckNak</code> → <code>handleACK</code> / <code>handleNAK</code> / <code>handleACKACK</code> → <code>onSendTSData</code>。</li>
+  <li><code>PacketQueue.cpp</code> 的 <code>PacketRecvQueue</code> 和 <code>PacketSendQueue.cpp</code>。</li>
+  <li><code>SrtTransportImp.cpp</code> 剩余部分：推流鉴权和缓存、<code>doPlay</code>。</li>
+  <li><code>Packet.hpp</code>、<code>HSExt.hpp</code> 对照 SRT 草案看报文格式；需要时再读 <code>Crypto.cpp</code> 和 <code>SrtCaller.cpp</code>。</li>
+</ol>
+
+</main>
+</body>
+</html>

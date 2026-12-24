@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 480" width="960" height="480" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .rail { stroke: #8c959f; stroke-width: 1.2; fill: none; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="480" fill="#ffffff"/>
+  <rect class="key" x="20" y="20" width="200" height="60" rx="6"/>
+  <text class="tm" x="30" y="40">H264Track</text>
+  <text class="sm" x="30" y="57">inputFrame(frame)</text>
+  <text class="s" x="30" y="72">来自解码器或应用直接输入</text>
+  <rect class="box" x="260" y="20" width="230" height="60" rx="6"/>
+  <text class="tm" x="270" y="40">slice 帧且 ready()？</text>
+  <text class="s" x="270" y="57">是：直接交给 inputFrame_l</text>
+  <text class="s" x="270" y="72">否：可能多个 NALU 粘在一起</text>
+  <rect class="box" x="260" y="100" width="230" height="60" rx="6"/>
+  <text class="tm" x="270" y="120">splitH264</text>
+  <text class="s" x="270" y="137">按起始码切开</text>
+  <text class="s" x="270" y="152">每段包成 FrameInternal，不拷贝</text>
+  <rect class="key" x="740" y="20" width="200" height="60" rx="6"/>
+  <text class="tm" x="750" y="40">inputFrame_l</text>
+  <text class="sm" x="750" y="57">type = H264_TYPE(...)</text>
+  <text class="s" x="750" y="72">每次处理一个 NALU</text>
+  <path class="ln" d="M220,50 L258,50"/>
+  <path class="ln" d="M490,50 L738,50"/>
+  <text class="s" x="600" y="44">是</text>
+  <path class="ln" d="M375,80 L375,98"/>
+  <text class="s" x="382" y="93">否</text>
+  <path class="ln" d="M490,130 H800 V82"/>
+  <text class="s" x="600" y="124">逐段调用</text>
+  <rect class="lane" x="10" y="190" width="940" height="275" rx="8"/>
+  <text class="h" x="20" y="210">inputFrame_l 的三个分支</text>
+  <path class="ln" d="M840,80 V224"/>
+  <path class="ln" d="M840,176 H235 V224"/>
+  <path class="ln" d="M595,176 L595,224"/>
+  <text class="sm" x="640" y="170">switch (type)</text>
+  <rect class="key" x="20" y="226" width="430" height="45" rx="6"/>
+  <text class="tm" x="30" y="246">其他 NALU（default 分支）</text>
+  <text class="s" x="30" y="263">依次做下面三步，然后分发</text>
+  <rect class="box" x="20" y="286" width="430" height="45" rx="6"/>
+  <text class="tm" x="30" y="306">① 刚收到参数集 &amp;&amp; !dropAble &amp;&amp; !keyFrame</text>
+  <text class="s" x="30" y="323">包成 FrameCacheAble(frame, true)，强制当作关键帧</text>
+  <rect class="box" x="20" y="346" width="430" height="45" rx="6"/>
+  <text class="tm" x="30" y="366">② keyFrame &amp;&amp; !latestIsConfigFrame()</text>
+  <text class="s" x="30" y="383">insertConfigFrame：用缓存的 SPS、PPS 生成配置帧插在前面</text>
+  <rect class="box" x="20" y="406" width="430" height="45" rx="6"/>
+  <text class="tm" x="30" y="426">③ !dropAble</text>
+  <text class="s" x="30" y="443">清除 _latest_is_sps / _latest_is_pps</text>
+  <path class="ln" d="M235,271 L235,284"/>
+  <path class="ln" d="M235,331 L235,344"/>
+  <path class="ln" d="M235,391 L235,404"/>
+  <rect class="box" x="480" y="226" width="230" height="60" rx="6"/>
+  <text class="tm" x="490" y="246">NAL_SPS / NAL_PPS</text>
+  <text class="s" x="490" y="263">存入 _sps / _pps</text>
+  <text class="s" x="490" y="278">置 _latest_is_sps / _pps</text>
+  <rect class="key" x="480" y="316" width="230" height="45" rx="6"/>
+  <text class="tm" x="490" y="336">VideoTrack::inputFrame</text>
+  <text class="s" x="490" y="353">分发给所有 delegate</text>
+  <rect class="box" x="480" y="386" width="230" height="60" rx="6"/>
+  <text class="tm" x="490" y="406">update() → getAVCInfo</text>
+  <text class="s" x="490" y="423">条件：_width 为 0 且 ready</text>
+  <text class="s" x="490" y="438">且本帧是 SPS 或参数集刚凑齐</text>
+  <path class="lnb" d="M595,286 L595,314"/>
+  <path class="lnb" d="M450,428 H465 V338 H478"/>
+  <path class="ln" d="M595,361 L595,384"/>
+  <rect class="box" x="730" y="226" width="210" height="45" rx="6"/>
+  <text class="tm" x="740" y="246">NAL_AUD</text>
+  <text class="s" x="740" y="263">直接丢弃，返回 false</text>
+</svg>

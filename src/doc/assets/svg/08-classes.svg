@@ -1,0 +1,114 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnd  { stroke: #8c959f; stroke-width: 1.2; fill: none; stroke-dasharray: 4 3; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="420" fill="#ffffff"/>
+
+  <!-- 拉流 -->
+  <rect class="lane" x="10" y="10" width="460" height="370" rx="8"/>
+  <text class="h" x="22" y="30">拉流：src/Player</text>
+
+  <rect class="box" x="25" y="45" width="210" height="50" rx="6"/>
+  <text class="tm" x="35" y="65">PlayerBase</text>
+  <text class="s"  x="35" y="83">TrackSource + mINI 参数表</text>
+
+  <rect class="box" x="25" y="120" width="210" height="50" rx="6"/>
+  <text class="tm" x="35" y="140">PlayerImp&lt;Parent, Delegate&gt;</text>
+  <text class="s"  x="35" y="158">调用转发给 _delegate</text>
+
+  <rect class="box" x="25" y="195" width="210" height="50" rx="6"/>
+  <text class="tm" x="35" y="215">MediaPlayer</text>
+  <text class="s"  x="35" y="233">createPlayer 选协议播放器</text>
+
+  <rect class="key" x="25" y="270" width="210" height="64" rx="6"/>
+  <text class="tm" x="35" y="290">PlayerProxy</text>
+  <text class="sm" x="35" y="307">+ MediaSourceEvent</text>
+  <text class="s"  x="35" y="324">重试、建 Muxer、统计</text>
+
+  <path class="ln" d="M130,120 L130,97"/>
+  <path class="ln" d="M130,195 L130,172"/>
+  <path class="ln" d="M130,270 L130,247"/>
+
+  <rect class="lane" x="262" y="40" width="198" height="330" rx="6"/>
+  <text class="h" x="274" y="58">_delegate 的实际类型</text>
+  <rect class="box" x="272" y="68"  width="178" height="36" rx="5"/>
+  <text class="tm" x="282" y="83">RtspPlayerImp</text><text class="sm" x="282" y="98">rtsp:// rtsps://</text>
+  <rect class="box" x="272" y="110" width="178" height="36" rx="5"/>
+  <text class="tm" x="282" y="125">RtmpPlayerImp</text><text class="sm" x="282" y="140">rtmp:// rtmps://</text>
+  <rect class="box" x="272" y="152" width="178" height="36" rx="5"/>
+  <text class="tm" x="282" y="167">FlvPlayerImp</text><text class="sm" x="282" y="182">http(s) .flv</text>
+  <rect class="box" x="272" y="194" width="178" height="36" rx="5"/>
+  <text class="tm" x="282" y="209">HlsPlayerImp</text><text class="sm" x="282" y="224">http(s) .m3u8</text>
+  <rect class="box" x="272" y="236" width="178" height="36" rx="5"/>
+  <text class="tm" x="282" y="251">TsPlayerImp</text><text class="sm" x="282" y="266">http(s) .ts</text>
+  <rect class="box" x="272" y="278" width="178" height="36" rx="5"/>
+  <text class="tm" x="282" y="293">SrtPlayerImp</text><text class="sm" x="282" y="308">srt://</text>
+  <rect class="box" x="272" y="320" width="178" height="36" rx="5"/>
+  <text class="tm" x="282" y="335">WebRtcProxyPlayerImp</text><text class="sm" x="282" y="350">webrtc:// webrtcs://</text>
+
+  <path class="lnd" d="M235,220 L260,220"/>
+
+  <!-- 推流 -->
+  <rect class="lane" x="490" y="10" width="460" height="370" rx="8"/>
+  <text class="h" x="502" y="30">推流：src/Pusher</text>
+
+  <rect class="box" x="505" y="45" width="210" height="50" rx="6"/>
+  <text class="tm" x="515" y="65">PusherBase</text>
+  <text class="s"  x="515" y="83">mINI 参数表</text>
+
+  <rect class="box" x="505" y="120" width="210" height="50" rx="6"/>
+  <text class="tm" x="515" y="140">PusherImp&lt;Parent, Delegate&gt;</text>
+  <text class="s"  x="515" y="158">调用转发给 _delegate</text>
+
+  <rect class="box" x="505" y="195" width="210" height="50" rx="6"/>
+  <text class="tm" x="515" y="215">MediaPusher</text>
+  <text class="s"  x="515" y="233">createPusher 选协议推流器</text>
+
+  <rect class="key" x="505" y="270" width="210" height="64" rx="6"/>
+  <text class="tm" x="515" y="290">PusherProxy</text>
+  <text class="s"  x="515" y="307">弱引用源 MediaSource</text>
+  <text class="s"  x="515" y="324">重试、统计</text>
+
+  <path class="ln" d="M610,120 L610,97"/>
+  <path class="ln" d="M610,195 L610,172"/>
+  <path class="ln" d="M610,270 L610,247"/>
+
+  <rect class="lane" x="742" y="40" width="198" height="190" rx="6"/>
+  <text class="h" x="754" y="58">_delegate 的实际类型</text>
+  <rect class="box" x="752" y="68"  width="178" height="36" rx="5"/>
+  <text class="tm" x="762" y="83">RtspPusherImp</text><text class="sm" x="762" y="98">rtsp:// rtsps://</text>
+  <rect class="box" x="752" y="110" width="178" height="36" rx="5"/>
+  <text class="tm" x="762" y="125">RtmpPusherImp</text><text class="sm" x="762" y="140">rtmp:// rtmps://</text>
+  <rect class="box" x="752" y="152" width="178" height="36" rx="5"/>
+  <text class="tm" x="762" y="167">SrtPusherImp</text><text class="sm" x="762" y="182">srt://</text>
+  <rect class="box" x="752" y="194" width="178" height="30" rx="5"/>
+  <text class="tm" x="762" y="213">WebRtcProxyPusherImp</text>
+
+  <path class="lnd" d="M715,220 L740,220"/>
+
+  <rect class="ring" x="742" y="262" width="198" height="72" rx="6"/>
+  <text class="tm" x="752" y="282">MediaSource</text>
+  <text class="s"  x="752" y="299">推流器在它的 RingBuffer 上</text>
+  <text class="s"  x="752" y="316">attach 读取器取包</text>
+  <path class="lnd" d="M715,300 L740,300"/>
+
+  <text class="s" x="20" y="402">实线箭头指向父类；虚线表示持有关系。各协议播放器本身也是 PlayerImp&lt;协议客户端, PlayerBase&gt;（RTMP / FLV 经 FlvPlayerBase 模板），推流器同理。</text>
+</svg>

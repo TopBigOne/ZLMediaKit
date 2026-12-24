@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 570" width="960" height="570" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .t    { font-size: 13px; fill: #1f2328; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .life { stroke: #c4ccd4; stroke-width: 1; stroke-dasharray: 4 4; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="570" fill="#ffffff"/>
+  <rect class="box" x="35.0" y="40" width="170" height="46" rx="6"/>
+  <text class="tm" x="120.0" y="59.0" text-anchor="middle">gst / ffmpeg</text>
+  <text class="s" x="120.0" y="75.0" text-anchor="middle">推流端</text>
+  <rect class="key" x="355.0" y="40" width="170" height="46" rx="6"/>
+  <text class="tm" x="440.0" y="59.0" text-anchor="middle">RtspSession</text>
+  <text class="s" x="440.0" y="75.0" text-anchor="middle">zl 服务端</text>
+  <path class="ln" d="M123,116 L437,116"/>
+  <text class="sm" x="280.0" y="110" text-anchor="middle">OPTIONS rtsp://板子/live/test</text>
+  <text class="s" x="454" y="120">handleReq_Options：回 Public 方法列表</text>
+  <path class="ln" d="M437,150 L123,150"/>
+  <text class="sm" x="280.0" y="144" text-anchor="middle">200 OK  Public: OPTIONS, DESCRIBE, ...</text>
+  <path class="ln" d="M123,184 L437,184"/>
+  <text class="sm" x="280.0" y="178" text-anchor="middle">ANNOUNCE  Content-Type: application/sdp</text>
+  <text class="s" x="454" y="182">handleReq_ANNOUNCE：检查 URL 至少两级</text>
+  <text class="s" x="454" y="197">广播 kBroadcastMediaPublish（on_publish）</text>
+  <path class="ln" d="M437,224 L123,224"/>
+  <text class="sm" x="280.0" y="218" text-anchor="middle">200 OK  Session: &lt;12 位随机串&gt;</text>
+  <text class="s" x="454" y="222">鉴权通过：接管旧源或 new RtspMediaSourceImp</text>
+  <text class="s" x="454" y="237">setProtocolOption → setSdp（RtspDemuxer 建 Track）</text>
+  <path class="ln" d="M123,264 L437,264"/>
+  <text class="sm" x="280.0" y="258" text-anchor="middle">SETUP .../trackID=0  Transport: ...</text>
+  <text class="s" x="454" y="262">handleReq_Setup：第一次 SETUP 决定 TCP/UDP/组播</text>
+  <text class="s" x="454" y="277">TCP 推流用推流端给的 interleaved</text>
+  <path class="ln" d="M437,304 L123,304"/>
+  <text class="sm" x="280.0" y="298" text-anchor="middle">200 OK  Transport: ...;ssrc=...</text>
+  <text class="s" x="454" y="308">（每个 track 各一次 SETUP）</text>
+  <path class="ln" d="M123,338 L437,338"/>
+  <text class="sm" x="280.0" y="332" text-anchor="middle">RECORD  Session: ...</text>
+  <text class="s" x="454" y="342">handleReq_RECORD：所有 track 都 SETUP 过才继续</text>
+  <path class="ln" d="M437,372 L123,372"/>
+  <text class="sm" x="280.0" y="366" text-anchor="middle">200 OK  RTP-Info: url=...</text>
+  <text class="s" x="454" y="376">TCP 推流时 setSocketFlags</text>
+  <path class="lnb" d="M123,406 L437,406"/>
+  <text class="sm" x="280.0" y="400" text-anchor="middle">$ 通道 长度 + RTP（或 UDP 端口）</text>
+  <text class="s" x="454" y="404">onRtpPacket / onRcvPeerUdpData → handleOneRtp</text>
+  <text class="s" x="454" y="419">排序后 onRtpSorted → _push_src-&gt;onWrite()</text>
+  <path class="ln" d="M123,446 L437,446"/>
+  <text class="sm" x="280.0" y="440" text-anchor="middle">RTCP SR</text>
+  <text class="s" x="454" y="450">onRtcpPacket → setNtpStamp（RTP 时间戳对齐 NTP）</text>
+  <path class="ln" d="M437,480 L123,480"/>
+  <text class="sm" x="280.0" y="474" text-anchor="middle">RTCP RR + SDES（约每 5 秒）</text>
+  <text class="s" x="454" y="484">updateRtcpContext → createRtcpRR</text>
+  <path class="ln" d="M123,514 L437,514"/>
+  <text class="sm" x="280.0" y="508" text-anchor="middle">TEARDOWN</text>
+  <text class="s" x="454" y="518">handleReq_Teardown：先置空 _push_src 再断开（不续推）</text>
+  <path class="life" d="M120,86 L120,538"/>
+  <path class="life" d="M440,86 L440,538"/>
+  <text class="s" x="20" y="562">推流端不同，OPTIONS 是否发送、SETUP 的 Transport 写法会不同；zl 只依赖 ANNOUNCE → SETUP → RECORD 这个顺序。</text>
+</svg>
