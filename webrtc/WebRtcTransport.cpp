@@ -1629,9 +1629,9 @@ void WebRtcTransportImp::onRtcp(const char *buf, size_t len) {
                 RtcpFB *fb = (RtcpFB *)rtcp;
                 auto it = _ssrc_to_track_send.find(fb->ssrc_media);
                 if (it == _ssrc_to_track_send.end()) {
-                    // 注意：这里是 return 而非 break，复合包中后续的 RTCP 子包将不再处理
+                    // 用 break 而非 return：只跳过当前子包，复合包中后续的 RTCP 子包继续处理
                     WarnL << "未识别的 rtcp包:" << rtcp->dumpString();
-                    return;
+                    break;
                 }
                 auto &track = it->second;
                 auto &fci = fb->getFci<FCI_NACK>();
@@ -1655,14 +1655,14 @@ void WebRtcTransportImp::onRtcp(const char *buf, size_t len) {
             }
             auto it = _ssrc_to_track_send.find(xr->ssrc);
             if (it == _ssrc_to_track_send.end()) {
-                // 同 NACK 分支：return 会丢弃复合包中剩余的子包
+                // 同 NACK 分支：用 break 只跳过当前子包，不丢弃复合包中剩余的子包
                 WarnL << "未识别的 rtcp包:" << rtcp->dumpString();
-                return;
+                break;
             }
             auto &track = it->second;
             if (!track->rtcp_context_send) {
                 WarnL << "track is recvonly: " << track->media->mid;
-                return;
+                break;
             }
             track->rtcp_context_send->onRtcp(rtcp);
             auto xrdlrr = track->rtcp_context_send->createRtcpXRDLRR(track->answer_ssrc_rtp, track->answer_ssrc_rtp);

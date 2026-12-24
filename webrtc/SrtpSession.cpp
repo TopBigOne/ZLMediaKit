@@ -251,7 +251,7 @@ SrtpSession::SrtpSession(Type type, CryptoSuite cryptoSuite, uint8_t *key, size_
 
     // 3. 校验密钥长度：libsrtp 中 cipher_key_len 指 master key + master salt 的总长度
     //    （AES-CM 为 30 字节，AES-128-GCM 为 28 字节，AES-256-GCM 为 44 字节）。
-    //    注意 MS_ASSERT 失败只打日志不中断（见 logger.h），长度不符时仍会继续创建会话。
+    //    长度不符时 MS_ASSERT 抛出异常（见 logger.h），不会继续创建会话。
     MS_ASSERT((int)keyLen == policy.rtp.cipher_key_len, "given keyLen does not match policy.rtp.cipher_keyLen");
 
     // 4. 设置通配 SSRC：同一会话内任意 SSRC 首次出现时，libsrtp 按本策略模板自动创建 stream，

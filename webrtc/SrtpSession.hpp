@@ -92,7 +92,7 @@ public:
      * @param keyLen key 的字节数，必须等于套件要求的 key+salt 长度
      *               （AES_CM_* 为 30，AEAD_AES_128_GCM 为 28，AEAD_AES_256_GCM 为 44）。
      * @warning cryptoSuite 非法时调用 MS_ABORT 直接终止进程；srtp_create() 失败时抛出 std::runtime_error。
-     *          keyLen 不匹配只会打错误日志（MS_ASSERT 不会中断执行，见 logger.h）。
+     *          keyLen 不匹配时 MS_ASSERT 也会抛出 std::runtime_error（见 logger.h）。
      */
     SrtpSession(Type type, CryptoSuite cryptoSuite, uint8_t *key, size_t keyLen);
     /**

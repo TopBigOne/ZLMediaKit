@@ -773,8 +773,7 @@ namespace RTC
 
         MS_TRACE();
 
-        // 1. 角色只能是 CLIENT 或 SERVER（AUTO 必须由上层先解析）。MS_ASSERT 失败只打日志，
-        //    非法角色会继续执行，最终在下面的 switch 中走到 MS_ABORT。
+        // 1. 角色只能是 CLIENT 或 SERVER（AUTO 必须由上层先解析），否则 MS_ASSERT 抛出异常。
         MS_ASSERT(
           localRole == Role::CLIENT || localRole == Role::SERVER,
           "local DTLS role must be 'client' or 'server'");
@@ -845,9 +844,7 @@ namespace RTC
     {
         MS_TRACE();
 
-        // 1. 保存对端 fingerprint。algorithm 为 NONE 时 MS_ASSERT 只打日志，值仍会被保存：
-        //    若握手尚未完成，之后 CheckStatus() 会因 algorithm 为 NONE 跳过 ProcessHandshake()，连接停在 CONNECTING；
-        //    若握手已完成，下面会进入 ProcessHandshake()，最终在 CheckRemoteFingerprint() 的 switch 中触发 MS_ABORT。
+        // 1. 保存对端 fingerprint。algorithm 为 NONE（算法名无法识别）时 MS_ASSERT 抛出异常，不会保存。
         MS_ASSERT(
           fingerprint.algorithm != FingerprintAlgorithm::NONE, "no fingerprint algorithm provided");
 
@@ -1222,7 +1219,7 @@ namespace RTC
     {
         MS_TRACE();
 
-        // 前置条件检查（MS_ASSERT 失败只打日志，不会中断）。
+        // 前置条件检查（MS_ASSERT 失败会抛出异常）。
         MS_ASSERT(this->handshakeDone, "handshake not done yet");
         MS_ASSERT(
           this->remoteFingerprint.algorithm != FingerprintAlgorithm::NONE, "remote fingerprint not set");
@@ -1458,7 +1455,7 @@ namespace RTC
 
         // 3. 按 RFC 5764 第 4.2 节，用 TLS exporter 以标签 "EXTRACTOR-dtls_srtp"（19 个字符）、
         //    不带 context 导出 2 * (key + salt) 字节的密钥材料。
-        //    MS_ASSERT 失败只打日志：导出失败时仍会用未初始化的缓冲区继续往下执行。
+        //    导出失败时 MS_ASSERT 抛出异常，不会使用未初始化的缓冲区作为密钥。
         ret = SSL_export_keying_material(
           this->ssl, srtpMaterial, srtpMasterLength * 2, "EXTRACTOR-dtls_srtp", 19, nullptr, 0, 0);
 

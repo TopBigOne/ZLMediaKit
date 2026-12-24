@@ -92,11 +92,11 @@ int TwccContext::checkSeqStatus(uint16_t twcc_ext_seq) const {
         TraceL << "rtp twcc ext seq jumped after looped:" << max << " -> " << twcc_ext_seq;
         return (int) ExtSeqStatus::jumped;
     }
-    // 2.4 其余情况（delta <= 0 的乱序 / 重复包，或 32767 <= delta <= 65280 的大幅前进）
-    //     注：由于 min <= max，下面的 || 条件对任何序号都成立，因此其后的 jumped 分支实际不可达，
-    //     这些情况全部按 normal 处理（若意图是「落在 [min, max] 内」，应为 &&）
+    // 2.4 其余情况（delta <= 0 的乱序 / 重复包，或 32767 <= delta <= 65280 的大幅前进）：
+    //     只有落在当前缓存窗口 [min, max] 内的乱序包按 normal 处理；
+    //     比 min 更旧的包或大幅前进的序号按 jumped 丢弃，避免 onSendTwcc 遍历出超大的反馈包
     auto min = _rtp_recv_status.begin()->first;
-    if (min <= twcc_ext_seq || twcc_ext_seq <= max) {
+    if (min <= twcc_ext_seq && twcc_ext_seq <= max) {
         // 正常回退  [AUTO-TRANSLATED:c8c6803f]
         // Normal rollback
         return (int) ExtSeqStatus::normal;

@@ -247,8 +247,7 @@ namespace RTC
          * @param msg    消息内容
          * @param len    消息长度（字节），应不超过 maxSctpMessageSize
          * @note 发送失败（如 usrsctp 发送缓冲区满）只打印警告，消息被丢弃，不会通知调用方。
-         * @warning 超长检查使用 MS_ASSERT，但 webrtc/logger.h 中的 MS_ASSERT 只打印错误、不抛异常，
-         *          因此超长消息仍会继续交给 usrsctp_sendv()。
+         * @warning 消息超长时 MS_ASSERT 抛出 std::runtime_error，消息不会交给 usrsctp_sendv()。
          */
         void SendSctpMessage(const RTC::SctpStreamParameters &params, uint32_t ppid, const uint8_t* msg, size_t len);
 

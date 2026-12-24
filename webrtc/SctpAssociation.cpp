@@ -412,7 +412,7 @@ namespace RTC
     {
         MS_TRACE();
 
-        // 1. 长度检查：zl 的 MS_ASSERT（webrtc/logger.h）只打错误日志、不抛异常，超长时仍会继续发送
+        // 1. 长度检查：超过 maxSctpMessageSize 时 MS_ASSERT（webrtc/logger.h）抛出异常，不会发送
         // This must be controlled by the DataConsumer.
         MS_ASSERT(
           len <= this->maxSctpMessageSize,

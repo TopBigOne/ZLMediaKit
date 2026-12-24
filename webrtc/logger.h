@@ -37,12 +37,11 @@
 /// 带一个 tag 的调试日志：tag 被忽略，等价于 PrintD(fmt, ...)。
 #define MS_DEBUG_TAG(tag, ...) PrintD(__VA_ARGS__)
 /**
- * @brief 断言宏：条件 con 为假时打印错误日志。
- * @warning 宏体里只构造了一个 std::runtime_error 临时对象，没有 throw，
- *          所以断言失败时只会打一条 LError 日志，随后照常往下执行，不会中断流程。
- *          阅读移植代码时不能假设 MS_ASSERT 之后的条件一定成立。
+ * @brief 断言宏：条件 con 为假时打印错误日志，并抛出 std::runtime_error("MS_ASSERT")。
+ * @note 异常会沿调用栈向上传播：socket 收包回调、EventPoller 的定时器和异步任务都会捕获异常，
+ *       收包路径上的异常会导致对应会话被 shutdown，不会让进程退出。
  */
-#define MS_ASSERT(con, ...) do { if(!(con)) { PrintE(__VA_ARGS__); std::runtime_error("MS_ASSERT"); } } while(false)
+#define MS_ASSERT(con, ...) do { if(!(con)) { PrintE(__VA_ARGS__); throw std::runtime_error("MS_ASSERT"); } } while(false)
 /// 打印错误日志后调用 abort() 立即终止整个进程，用于"理论上不可能到达"的分支（如未知的枚举值）。
 #define MS_ABORT(...) do { PrintE(__VA_ARGS__); abort(); } while(false)
 /// 带一个 tag 的警告日志：tag 被忽略，等价于 PrintW(fmt, ...)。
