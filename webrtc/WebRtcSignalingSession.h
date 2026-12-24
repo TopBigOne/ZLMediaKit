@@ -77,12 +77,10 @@ public:
     /**
      * @brief (class, method) 二元组的哈希函数，用作消息分发表 unordered_map 的 Hash 参数。
      * @param key first 为 class 字段值，second 为 method 字段值
-     * @return 先把两个字符串哈希值异或(method 的哈希左移 1 位以区分顺序)，
-     *         但返回类型声明为 bool，最终哈希值只有 0/1 两种；查找结果仍正确(由 operator== 比较)，
-     *         只是所有表项集中在两个桶里，好在分发表只有十项以内。
+     * @return 两个字符串哈希值的异或(method 的哈希左移 1 位以区分顺序)
      */
     struct ClassMethodHash {
-        bool operator()(std::pair<std::string /*class*/, std::string /*method*/> key) const {
+        std::size_t operator()(std::pair<std::string /*class*/, std::string /*method*/> key) const {
             std::size_t h = 0;
             h ^= std::hash<std::string>()(key.first) << 0;
             h ^= std::hash<std::string>()(key.second) << 1;

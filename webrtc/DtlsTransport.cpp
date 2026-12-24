@@ -638,9 +638,7 @@ namespace RTC
         {
             LOG_OPENSSL_ERROR("BIO_new() failed");
 
-            // 注意：这里释放 ssl 后没有置空，跳到 error 标签后会再次 SSL_free(this->ssl)，存在重复释放。
-            SSL_free(this->ssl);
-
+            // 资源统一在 error 标签处释放，这里不能提前释放，否则会重复释放
             goto error;
         }
 
@@ -650,10 +648,7 @@ namespace RTC
         {
             LOG_OPENSSL_ERROR("BIO_new() failed");
 
-            // 注意：同上，sslBioFromNetwork 和 ssl 在 error 标签处还会被再次释放。
-            BIO_free(this->sslBioFromNetwork);
-            SSL_free(this->ssl);
-
+            // 同上，sslBioFromNetwork 和 ssl 统一在 error 标签处释放
             goto error;
         }
 

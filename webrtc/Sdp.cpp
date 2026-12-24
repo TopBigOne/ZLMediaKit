@@ -1289,9 +1289,8 @@ RtcSessionSdp::Ptr RtcSession::toRtcSessionSdp() const {
         sdp.addItem(std::make_shared<SdpString<'i'>>(session_info));
     }
     sdp.addItem(std::make_shared<SdpTime>(time));
-    // 注意：这里是在 connection 地址"为空"时才输出会话级 c= 行。connection 默认地址为 "0.0.0.0"，
-    // 所以通常不会输出（各 m-line 都会输出自己的 c= 行）；条件看起来像是写反了，但这里保持原样
-    if (connection.empty()) {
+    // 会话级 c= 行：connection 地址非空时输出（默认 "0.0.0.0"）；各 m-line 另外还会输出自己的 c= 行
+    if (!connection.empty()) {
         sdp.addItem(std::make_shared<SdpConnection>(connection));
     }
     // 会话级属性：group 总是输出（mids 为空时只有 "a=group:BUNDLE"）、extmap-allow-mixed 总是输出、msid-semantic

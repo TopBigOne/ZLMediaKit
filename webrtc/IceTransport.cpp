@@ -309,9 +309,10 @@ StunPacket::Authentication IceTransport::checkRequestAuthentication(const StunPa
 }
 
 StunPacket::Authentication IceTransport::checkResponseAuthentication(const StunPacket::Ptr& request, const StunPacket::Ptr& packet, const Pair::Ptr& pair) {
-    // 1. 响应必须带 FINGERPRINT，否则视为未认证
+    // 1. 响应必须带 FINGERPRINT，否则视为未认证。
+    //    校验失败只记日志：对 STUN 响应不能再回错误响应（RFC 8489 §6.3），由调用方丢弃该响应
     if (!packet->hasAttribute(StunAttribute::Type::FINGERPRINT)) {
-        sendUnauthorizedResponse(packet, pair);
+        WarnL << "stun response missing FINGERPRINT attribute";
         return StunPacket::Authentication::UNAUTHORIZED;
     }
 #if 0
@@ -320,7 +321,7 @@ StunPacket::Authentication IceTransport::checkResponseAuthentication(const StunP
     // 2. 响应的 MESSAGE-INTEGRITY 由对端用其 password 计算，因此用发请求时记录的对端凭据校验
     auto ret = packet->checkAuthentication(request->getPeerUfrag(), request->getPeerPassword());
     if (ret != StunPacket::Authentication::OK) {
-        sendUnauthorizedResponse(packet, pair);
+        WarnL << "stun response authentication failed";
     }
     return ret;
 }
@@ -329,8 +330,8 @@ void IceTransport::processResponse(const StunPacket::Ptr& packet, const Pair::Pt
     // TraceL;
 
     // 1. 按 transaction ID 匹配未完成事务；找不到（已超时放弃、重复响应或伪造响应）则丢弃。
-    //    注意 key 由 .data() 构造，遇到 0 字节会截断，与 sendRequest() 的登记方式一致
-    auto it = _response_handlers.find(packet->getTransactionId().data());
+    //    key 为完整的 12 字节 transaction ID（二进制，可能含 0 字节），与 sendRequest() 的登记方式一致
+    auto it = _response_handlers.find(packet->getTransactionId());
     if (it == _response_handlers.end()) {
         WarnL << "not support stun transaction_id ignore: " << packet->dumpString(true);
         return;
@@ -508,9 +509,9 @@ void IceTransport::sendErrorResponse(const StunPacket::Ptr& packet, const Pair::
 void IceTransport::sendRequest(const StunPacket::Ptr& packet, const Pair::Ptr& pair, MsgHandler handler) {
     // TraceL;
     // 先登记事务（含首次超时时间）再发送，保证响应到达时一定能匹配上。
-    // 注意：transaction ID 是 12 字节二进制随机数（可能含 0 字节），这里经 .data() 以 C 字符串构造 key，
-    // 遇到 0 字节会被截断，截断后的 key 可能与其他未完成事务冲突（emplace 不会覆盖已有项）
-    _response_handlers.emplace(packet->getTransactionId().data(), RequestInfo(packet, std::move(handler), pair));
+    // transaction ID 是 12 字节二进制随机数（可能含 0 字节），必须用完整的 std::string 作 key，
+    // 不能经 .data() 按 C 字符串构造，否则遇到 0 字节会被截断，导致不同事务的 key 冲突
+    _response_handlers.emplace(packet->getTransactionId(), RequestInfo(packet, std::move(handler), pair));
     sendPacket(packet, pair);
 }
 
@@ -1794,11 +1795,11 @@ void IceAgent::handleGatheringCandidateResponse(const StunPacket::Ptr& packet, c
     }
 
     // 1. 从 STUN 服务器应答中取 XOR-MAPPED-ADDRESS，即本端在 NAT 外的公网映射地址
-    //    注意：缺失时 sendErrorResponse 对应答报文调用 createErrorResponse 会触发 CHECK 抛异常，且之后未 return，会解引用空指针
+    //    缺失时记日志并丢弃该应答（不能对应答再回错误响应）
     auto srflx = packet->getAttribute<StunAttrXorMappedAddress>();
     if (!srflx) {
         WarnL << "Binding request missing XOR_MAPPED_ADDRESS attribute";
-        sendErrorResponse(packet, pair, StunAttrErrorCode::Code::BadRequest);
+        return;
     }
 
     // 2. 生成 SRFLX 候选：addr 为映射地址，base 为发出请求的本地 socket 地址，然后交给 onGatheringCandidate() 上报并入 checklist
@@ -1848,11 +1849,11 @@ void IceAgent::handleConnectivityCheckResponse(const StunPacket::Ptr& packet, co
         return;
     }
 
-    // 2. 成功应答：XOR-MAPPED-ADDRESS 是对端看到的本端地址（缺失时同样存在 CHECK 抛异常/空指针问题）
+    // 2. 成功应答：XOR-MAPPED-ADDRESS 是对端看到的本端地址，缺失时丢弃该应答
     auto srflx = packet->getAttribute<StunAttrXorMappedAddress>();
     if (!srflx) {
         WarnL << "Binding request missing XOR_MAPPED_ADDRESS attribute";
-        sendErrorResponse(packet, pair, StunAttrErrorCode::Code::BadRequest);
+        return;
     }
 
     // 3. 非中继路径时，把映射地址作为 PRFLX（peer reflexive）候选上报；去重由 onGatheringCandidate() 负责
@@ -1914,7 +1915,7 @@ void IceAgent::handleNominatedResponse(const StunPacket::Ptr& packet, const Pair
     auto srflx = packet->getAttribute<StunAttrXorMappedAddress>();
     if (!srflx) {
         WarnL << "Binding request missing XOR_MAPPED_ADDRESS attribute";
-        sendErrorResponse(packet, pair, StunAttrErrorCode::Code::BadRequest);
+        return;
     }
 
     onCompleted(pair);
@@ -1936,7 +1937,7 @@ void IceAgent::handleAllocateResponse(const StunPacket::Ptr& packet, const Pair:
     auto srflx = packet->getAttribute<StunAttrXorMappedAddress>();
     if (!srflx) {
         WarnL << "Binding request missing XOR_MAPPED_ADDRESS attribute";
-        sendErrorResponse(packet, pair, StunAttrErrorCode::Code::BadRequest);
+        return;
     }
 
 #if 0
@@ -1951,11 +1952,11 @@ void IceAgent::handleAllocateResponse(const StunPacket::Ptr& packet, const Pair:
     onGatheringCandidate(pair, candidate);
 #endif
 
-    // 3. XOR-RELAYED-ADDRESS：TURN 服务器为本端分配的中继地址（缺失时同样存在 CHECK 抛异常/空指针问题）
+    // 3. XOR-RELAYED-ADDRESS：TURN 服务器为本端分配的中继地址，缺失时丢弃该应答
     auto relay = packet->getAttribute<StunAttrXorRelayedAddress>();
     if (!relay) {
         WarnL << "Binding request missing XOR_RELAYED_ADDRESS attribute";
-        sendErrorResponse(packet, pair, StunAttrErrorCode::Code::BadRequest);
+        return;
     }
 
     // 4. 生成 RELAY 候选：addr 与 base 都填中继地址
@@ -2132,9 +2133,9 @@ void IceAgent::onConnected(const IceTransport::Pair::Ptr& pair) {
 
         state = CandidateInfo::State::Succeeded;
 
-        // 检查ICE传输策略
+        // 检查ICE传输策略：不满足策略的 pair 只跳过自己，继续检查其余 pair 及后面的 Controlled 完成逻辑
         if (!checkIceTransportPolicy(*candidate_pair, pair)) {
-            return;
+            continue;
         }
 
         InfoL << "push " << candidate_pair->dumpString() << " to valid_list";

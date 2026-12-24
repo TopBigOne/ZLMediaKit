@@ -1098,17 +1098,15 @@ public:
     /**
      * @brief (Class, Method) 键的哈希函数对象，用于 IceTransport::_request_handlers 按消息类型分发处理函数。
      *
-     * @warning 返回类型写成了 bool，计算出的 h 会被转换成 0 或 1，所有键最多落到 2 个桶里；
-     *          不影响 unordered_map 的正确性（相等比较仍用 std::pair 的 ==），但查找退化为线性。
-     *          另外 method 被截断为 uint8_t，目前定义的 method 都小于 0x100，暂无影响。
+     * @note method 被截断为 uint8_t，目前定义的 method 都小于 0x100，暂无影响。
      */
     struct ClassMethodHash {
         /**
          * @brief 计算哈希值。
          * @param key (消息类别, 方法) 对
-         * @return 哈希值（实际只会是 0 或 1，见上方 warning）
+         * @return 哈希值
          */
-        bool operator()(std::pair<StunPacket::Class, StunPacket::Method> key) const {
+        std::size_t operator()(std::pair<StunPacket::Class, StunPacket::Method> key) const {
             std::size_t h = 0;
             h ^= std::hash<uint8_t>()((uint8_t)key.first) << 1;
             h ^= std::hash<uint8_t>()((uint8_t)key.second) << 2;
