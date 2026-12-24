@@ -8,6 +8,11 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
+/**
+ * @file WebRtcProxyPusher.cpp
+ * @brief WebRtcProxyPusher 实现，接口说明见 WebRtcProxyPusher.h。
+ */
+
 #include "WebRtcProxyPusher.h"
 #include "Common/config.h"
 #include "Http/HlsPlayer.h"
@@ -67,6 +72,7 @@ float WebRtcProxyPusher::getTimeOutSec() {
 
 void WebRtcProxyPusher::startConnect() {
     DebugL;
+    // 1. 构造 transport 所需的 MediaInfo(schema 标记为 rtc)，并确认媒体源仍存在
     MediaInfo info(_url._full_url);
     info.schema = "rtc";
     auto src = _push_src.lock();
@@ -74,6 +80,8 @@ void WebRtcProxyPusher::startConnect() {
         onResult(SockException(Err_other, "media source released"));
         return;
     }
+    // 2. 用 WebRtcPlayer 作为发送端 transport(本端为 ICE 客户端角色)；
+    //    关闭时回调失败，DTLS 完成(onStartWebRTC)时回调推流成功
     std::weak_ptr<WebRtcProxyPusher> weak_self = std::static_pointer_cast<WebRtcProxyPusher>(shared_from_this());
     _transport = WebRtcPlayer::create(getPoller(), src, info, WebRtcTransport::Role::CLIENT, _url._signaling_protocols);
     _transport->setOnShutdown([weak_self](const SockException &ex) {
@@ -86,6 +94,7 @@ void WebRtcProxyPusher::startConnect() {
             strong_self->onResult(SockException());
         }
     });
+    // 3. 由基类按信令协议(WHIP 或 WebSocket)发起 SDP 协商
     WebRtcClient::startConnect();
 }
 

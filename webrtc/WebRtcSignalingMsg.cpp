@@ -8,6 +8,14 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
+/**
+ * @file WebRtcSignalingMsg.cpp
+ * @brief WebSocket P2P 信令消息字段名/取值常量的定义，各常量含义见 WebRtcSignalingMsg.h。
+ *
+ * 这些字符串就是线上 JSON 消息里的实际 key/value，修改会破坏与对端(浏览器、
+ * 其它 zl 实例、libwebrtc 示例)的协议兼容性。
+ */
+
 #include "WebRtcSignalingMsg.h"
 
 namespace mediakit {

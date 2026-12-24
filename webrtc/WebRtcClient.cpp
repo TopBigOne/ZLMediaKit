@@ -8,6 +8,11 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
+/**
+ * @file WebRtcClient.cpp
+ * @brief WebRTCUrl 解析与 WebRtcClient 信令协商流程的实现，类说明与时序见 WebRtcClient.h。
+ */
+
 #include "Common/config.h"
 #include "Common/Parser.h"
 #include "Util/onceToken.h"
@@ -18,6 +23,7 @@ using namespace toolkit;
 
 namespace mediakit {
 
+// 注意：下面格式说明中的 room_id 参数名与实际实现不一致，代码实际读取的是 peer_room_id 和 signaling_protocols
 // # WebRTCUrl format
 // ## whep/whip over http sfu: webrtc://server_host:server_port/{{app}}/{{streamid}}
 // ## whep/whip over https sfu: webrtcs://server_host:server_port/{{app}}/{{streamid}}
@@ -26,6 +32,7 @@ namespace mediakit {
 void WebRTCUrl::parse(const string &strUrl, bool isPlayer) {
     DebugL << "url: " << strUrl;
     _full_url = strUrl;
+    // 1. 拆出 '?' 之后的参数串
     auto url = strUrl;
     auto pos = url.find("?");
     if (pos != string::npos) {
@@ -33,6 +40,8 @@ void WebRTCUrl::parse(const string &strUrl, bool isPlayer) {
         url.erase(pos);
     }
 
+    // 2. 解析 schema：webrtcs 表示 https/wss。没有 "://" 时把 schema_pos 设为 -3(size_t 回绕)，
+    //    使下面 schema_pos + 3 恰好为 0，即从头开始解析；但这种情况下 _is_ssl 未被赋值
     auto schema_pos = url.find("://");
     if (schema_pos != string::npos) {
         auto schema = url.substr(0, schema_pos);
@@ -40,6 +49,7 @@ void WebRTCUrl::parse(const string &strUrl, bool isPlayer) {
     } else {
         schema_pos = -3;
     }
+    // 3. 按 '/' 切分 "host[:port]/app/stream..."：第一段为 host:port，第二段为 app，其余拼回为 stream
     // set default port
     _port = _is_ssl ? 443 : 80;
     auto split_vec = split(url.substr(schema_pos + 3), "/");
@@ -65,6 +75,7 @@ void WebRTCUrl::parse(const string &strUrl, bool isPlayer) {
         _stream = stream_id;
     }
 
+    // 4. 解析 URL 参数：vhost、peer_room_id、signaling_protocols
     // for vhost
     auto kv = Parser::parseArgs(_params);
     auto it = kv.find(VHOST_KEY);
@@ -84,11 +95,14 @@ void WebRTCUrl::parse(const string &strUrl, bool isPlayer) {
         _peer_room_id = it->second;
     }
 
+    // 取值直接强转为枚举，不校验范围；非 0/1 的值会在 doNegotiate 时抛 invalid_argument，非数字时 stoi 抛异常
     it = kv.find("signaling_protocols");
     if (it != kv.end()) {
         _signaling_protocols = (WebRtcTransport::SignalingProtocols)(stoi(it->second));
     }
 
+    // 5. 拼接 WHEP/WHIP 协商地址(按 zl 自身 HTTP API 路径)，原始参数原样追加；
+    //    StrPrinter 的 << endl 只是把结果转成 std::string，并不会追加换行
     auto suffix = _host + ":" + to_string(_port);
     suffix += (isPlayer ? "/index/api/whep" : "/index/api/whip");
     suffix += "?app=" + _app + "&stream=" + _stream;
@@ -110,6 +124,7 @@ WebRtcClient::WebRtcClient(toolkit::EventPoller::Ptr poller) {
 }
 
 WebRtcClient::~WebRtcClient() {
+    // 析构时虚函数已不再分派到子类，doBye 内部调用的 getTimeOutSec 使用的是本类实现
     doBye();
     DebugL;
 }
@@ -126,6 +141,7 @@ void WebRtcClient::connectivityCheck() {
 
 void WebRtcClient::onNegotiateFinish() {
     DebugL;
+    // 先标记协商完成：此后的失败由子类按 onShutdown 处理，析构/teardown 时需要 doBye
     _is_negotiate_finished = true;
     if (WebRtcTransport::SignalingProtocols::WEBSOCKET == _url._signaling_protocols) {
         // P2P模式需要gathering candidates
@@ -149,14 +165,19 @@ void WebRtcClient::doNegotiateWhepOrWhip() {
     DebugL << _url._negotiate_url;
 
     weak_ptr<WebRtcClient> weak_self = static_pointer_cast<WebRtcClient>(shared_from_this());
+    // 1. 由子类创建好的 transport 生成 offer SDP
     auto offer_sdp = _transport->createOfferSdp();
     DebugL << "send offer:\n" << offer_sdp;
 
+    // 2. 以 application/sdp 为 body POST 到协商地址；短连接，超时为 getTimeOutSec()。
+    //    回调 lambda 持有 requester 自身(自持有，保证请求期间不被释放)，回调结束时再显式释放
     auto requester = make_shared<HttpRequester>();
     requester->setMethod("POST");
     requester->addHeader("Content-Type", "application/sdp");
     requester->setRequestKeepAlive(false);
     requester->setBody(std::move(offer_sdp));
+    // 3. 处理应答：网络错误或非 201 状态以失败回调；成功则记录 Location 作为 DELETE 地址，
+    //    设置 answer 后进入 onNegotiateFinish。客户端已析构时直接丢弃应答
     requester->startRequester(_url._negotiate_url, [weak_self, requester](const toolkit::SockException &ex, const Parser &response) mutable {
         // 回调结束即释放自持有的requester，显式打断循环引用
         onceToken token(nullptr, [&]() mutable { requester.reset(); });
@@ -197,9 +218,12 @@ void WebRtcClient::doNegotiateWebsocket() {
 
     // 未注册的,先增加注册流程，并在此次播放结束后注销
     InfoL << (StrPrinter << "register to signaling server " << _url._host << "::" << _url._port << " first");
+    // 1. 以随机房间 "ringing_<16 位随机串>" 新建一个信令客户端(不放入房间保持器全局表，由 _peer 持有)
     auto room_id = "ringing_" + makeRandStr(16);
     _peer = make_shared<WebRtcSignalingPeer>(_url._host, _url._port, _url._is_ssl, room_id);
     weak_ptr<WebRtcClient> weak_self = static_pointer_cast<WebRtcClient>(shared_from_this());
+    // 2. 连接结果：失败直接回调 onResult；成功则注册房间，注册回调里发起呼叫。
+    //    注意注册回调没有检查 ex，注册失败/超时也会继续 checkIn
     _peer->setOnConnect([weak_self](const SockException &ex) {
         if (auto strong_self = weak_self.lock()) {
             if (ex) {
@@ -215,12 +239,15 @@ void WebRtcClient::doNegotiateWebsocket() {
             strong_self->_peer->regist(cb);
         }
     });
+    // 3. 发起 WebSocket 连接
     _peer->connect();
 }
 
 void WebRtcClient::checkIn() {
     DebugL;
     weak_ptr<WebRtcClient> weak_self = static_pointer_cast<WebRtcClient>(shared_from_this());
+    // 用 URL 中的 vhost/app/stream 作为呼叫目标流；transport identifier 用于之后把 candidate 与本端 transport 关联。
+    // 收到 answer 后的处理与 WHEP/WHIP 相同：setAnswerSdp -> onNegotiateFinish；失败(被拒/超时)回调 onResult
     auto tuple = MediaTuple(_url._vhost, _url._app, _url._stream, _url._params);
     _peer->checkIn(_url._peer_room_id, tuple, _transport->getIdentifier(), _transport->createOfferSdp(), isPlayer(),
                    [weak_self](const SockException &ex, const std::string &answer) {
@@ -241,7 +268,10 @@ void WebRtcClient::checkIn() {
 
 void WebRtcClient::checkOut() {
     DebugL;
+    // tuple 未被使用
     auto tuple = MediaTuple(_url._vhost, _url._app, _url._stream);
+    // 发 bye、注销临时房间(结果忽略)；两者都是投递到 _peer 的 poller 异步执行，
+    // 若 _peer 在任务执行前已被释放，消息就不会发出
     if (_peer) {
         _peer->checkOut(_url._peer_room_id);
         _peer->unregist([](const SockException &ex) {});
@@ -255,6 +285,7 @@ void WebRtcClient::candidate(const std::string &candidate, const std::string &uf
 void WebRtcClient::gatheringCandidate(IceServerInfo::Ptr ice_server) {
     DebugL;
     std::weak_ptr<WebRtcClient> weak_self = std::static_pointer_cast<WebRtcClient>(shared_from_this());
+    // 每收集到一个本端 candidate(host/srflx/relay)就经信令发给对端；客户端已析构时丢弃
     _transport->gatheringCandidate(ice_server, [weak_self](const std::string& transport_identifier, const std::string& candidate,
         const std::string& ufrag, const std::string& pwd) {
         auto strong_self = weak_self.lock();
@@ -267,6 +298,7 @@ void WebRtcClient::gatheringCandidate(IceServerInfo::Ptr ice_server) {
 
 void WebRtcClient::doBye() {
     DebugL;
+    // 只在协商完成后执行一次(teardown 与析构都可能调用)；先清标志防止重复发送
     if (!_is_negotiate_finished) {
         return;
     }
@@ -281,6 +313,8 @@ void WebRtcClient::doBye() {
 
 void WebRtcClient::doByeWhepOrWhip() {
     DebugL;
+    // 向协商时得到的资源地址发送 DELETE(Location 为空时请求会失败，只打印告警)；
+    // 回调不依赖 this，客户端析构后请求仍会完成
     auto requester = make_shared<HttpRequester>();
     requester->setMethod("DELETE");
     requester->setRequestKeepAlive(false);

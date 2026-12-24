@@ -8,6 +8,14 @@
  * may be found in the AUTHORS file in the root of the source tree.
 */
 
+/**
+ * @file StunPacket.cpp
+ * @brief STUN/TURN 报文与属性编解码的实现，类与接口说明见 StunPacket.hpp。
+ *
+ * 本文件额外包含几个只在内部使用的工具：CRC32 查表（FINGERPRINT 用）、
+ * 基于 OpenSSL 的 HMAC-SHA1（MESSAGE-INTEGRITY 用）和 MD5（长期凭证 key 用）。
+ */
+
 #include "StunPacket.hpp"
 #include <cstdio>  // std::snprintf()
 #include <cstring> // std::memcmp(), std::memcpy()
@@ -21,6 +29,11 @@ using namespace toolkit;
 namespace RTC
 {
 
+/**
+ * @brief CRC-32 查找表（IEEE 802.3 多项式，反射形式 0xEDB88320），每个字节一项，共 256 项。
+ *
+ * 用于计算 FINGERPRINT 属性（RFC 8489 §14.7 规定使用 ITU-T V.42 / IEEE 802.3 的 CRC-32）。
+ */
 static const uint32_t crc32Table[] = {
     0x00000000, 0x77073096, 0xee0e612c, 0x990951ba, 0x076dc419, 0x706af48f, 0xe963a535, 0x9e6495a3,
     0x0edb8832, 0x79dcb8a4, 0xe0d5e91e, 0x97d2d988, 0x09b64c2b, 0x7eb17cbd, 0xe7b82d07, 0x90bf1d91,
@@ -56,20 +69,39 @@ static const uint32_t crc32Table[] = {
     0xb3667a2e, 0xc4614ab8, 0x5d681b02, 0x2a6f2b94, 0xb40bbe37, 0xc30c8ea1, 0x5a05df1b, 0x2d02ef8d
 };
 
+/**
+ * @brief 计算标准 CRC-32（初值 0xFFFFFFFF，反射输入输出，结果再取反）。
+ *
+ * 调用方再把结果异或 0x5354554E（ASCII "STUN"）得到 FINGERPRINT 值。
+ * @param data 数据起始地址
+ * @param size 数据长度（字节）
+ * @return CRC-32 值
+ */
 inline uint32_t getCRC32(const uint8_t *data, size_t size) {
     uint32_t crc { 0xFFFFFFFF };
     const uint8_t *p = data;
 
+    // 查表法逐字节计算：低 8 bit 与输入字节异或后查表，再与右移 8 bit 的余数异或
     while (size--) {
         crc = crc32Table[(crc ^ *p++) & 0xFF] ^ (crc >> 8);
     }
 
+    // 最终异或 0xFFFFFFFF（~0U）
     return crc ^ ~0U;
 }
 
+/**
+ * @brief 用 OpenSSL 计算 HMAC-SHA1，用于 MESSAGE-INTEGRITY。
+ * @param key      HMAC key（短期凭证为密码本身，长期凭证为 MD5(username:realm:password) 的 16 字节）
+ * @param key_len  key 长度（字节）
+ * @param data     参与计算的数据（消息头 + MESSAGE-INTEGRITY 之前的所有属性）
+ * @param data_len 数据长度（字节）
+ * @return 20 字节的 HMAC 二进制串
+ * @note 不检查 OpenSSL 接口的返回值；失败时返回的内容不确定。
+ */
 static std::string openssl_HMACsha1(const void *key, size_t key_len, const void *data, size_t data_len) {
     std::string str;
-    str.resize(20);
+    str.resize(20); // SHA1 输出固定 20 字节
     unsigned int out_len;
 #if defined(OPENSSL_VERSION_NUMBER) && (OPENSSL_VERSION_NUMBER > 0x10100000L)
     // openssl 1.1.0新增api，老版本api作废
@@ -91,9 +123,16 @@ static std::string openssl_HMACsha1(const void *key, size_t key_len, const void 
     return str;
 }
 
+/**
+ * @brief 用 OpenSSL 计算 MD5，用于长期凭证机制的 key：MD5(username ":" realm ":" password)。
+ * @param data     输入数据
+ * @param data_len 输入长度（字节）
+ * @return 16 字节的 MD5 二进制串
+ * @note 不检查 OpenSSL 接口的返回值；旧版 OpenSSL 分支使用 MD5_* 接口。
+ */
 static std::string openssl_MD5(const void *data, size_t data_len) {
     std::string str;
-    str.resize(16);
+    str.resize(16); // MD5 输出固定 16 字节
     unsigned int out_len;
 #if defined(OPENSSL_VERSION_NUMBER) && (OPENSSL_VERSION_NUMBER > 0x10100000L)
     // openssl 1.1.0新增api，老版本api作废
@@ -116,19 +155,24 @@ static std::string openssl_MD5(const void *data, size_t data_len) {
 // StunAttribute
 
 bool StunAttribute::isComprehensionRequired(const uint8_t *data, size_t len) {
+    // 只看 Type 高字节的最高 2 bit（见头文件中的 warning：RFC 区间是最高 1 bit 为 0）
     return ((data[0] & 0xC0) == 0x00);
 }
 
 const uint8_t * StunAttribute::loadHeader(const uint8_t *buf) {
+    // Type 和 Length 都是网络字节序（大端）
     _type = (Type)Byte::Get2Bytes(buf, 0);
     _length = Byte::Get2Bytes(buf, 2);
     return buf + ATTR_HEADER_SIZE;
 }
 
 uint8_t * StunAttribute::storeHeader() {
+    // 1. 按 4 字节对齐分配空间：属性头 4 字节 + Value 补齐后的长度
     _data = toolkit::BufferRaw::create(ATTR_HEADER_SIZE + Byte::PadTo4Bytes(_length));
     _data->setSize(_data->getCapacity());
+    // 2. 整块清零，padding 字节因此为 0
     memset(_data->data(), 0, _data->size());
+    // 3. 写属性头；Length 写的是未补齐的实际长度
     uint8_t *ptr = (uint8_t *)_data->data();
     Byte::Set2Bytes(ptr, 0, (uint16_t)_type);
     Byte::Set2Bytes(ptr, 2, _length);
@@ -172,17 +216,19 @@ bool StunAttrMessageIntegrity::storeToData() {
 
 bool StunAttrErrorCode::loadFromData(const uint8_t *buf, size_t len) {
     auto p = StunAttribute::loadHeader(buf);
+    // p[2] 低 3 bit 为 Class（百位），高 5 bit 属于 Reserved（应为 0，这里没有屏蔽）；p[3] 为 Number（0~99）
     _error_code = (Code)(p[2] * 100 + p[3]);
     return true;
 }
 
 bool StunAttrErrorCode::storeToData() {
+    // 只写 4 字节固定部分，不带 Reason Phrase
     _length = 4;
     auto p = StunAttribute::storeHeader();
     Byte::Set2Bytes(p, 0, 0); // reserved
     uint16_t code = (uint16_t)_error_code;
-    p[2] = code / 100;
-    p[3] = code % 100;
+    p[2] = code / 100; // Class：百位
+    p[3] = code % 100; // Number：十位和个位
     return true;
 }
 
@@ -216,6 +262,8 @@ bool StunAttrLifeTime::storeToData() {
 bool StunAttrXorPeerAddress::loadFromData(const uint8_t *buf, size_t len) {
     auto attrValue = StunAttribute::loadHeader(buf);
     memset(&_addr, 0, sizeof(_addr));
+    // 1. 还原端口和地址的前 4 字节：X-Port 异或 cookie 高 16 bit，X-Address 前 4 字节异或完整 cookie
+    //    （IPv4 与 IPv6 的前 4 字节规则相同，所以先统一处理）
     uint8_t port[2], addr[16];
     port[0] = attrValue[2] ^ StunPacket::_magicCookie[0];
     port[1] = attrValue[3] ^ StunPacket::_magicCookie[1];
@@ -223,14 +271,17 @@ bool StunAttrXorPeerAddress::loadFromData(const uint8_t *buf, size_t len) {
     addr[1] = attrValue[5] ^ StunPacket::_magicCookie[1];
     addr[2] = attrValue[6] ^ StunPacket::_magicCookie[2];
     addr[3] = attrValue[7] ^ StunPacket::_magicCookie[3];
+    // 2. 按 Family 分支：0x01 为 IPv4，其余一律按 IPv6 处理（不校验是否为 0x02，也不校验 Length）
     auto protocol = attrValue[1];
     if (protocol == 0x01) {
         _addr.ss_family = AF_INET;
         struct sockaddr_in *ipv4 = (struct sockaddr_in *)&_addr;
+        // Get2Bytes 得到主机序端口，再转成 sockaddr 要求的网络序（ntohs 与 htons 效果相同）
         ipv4->sin_port = ntohs(Byte::Get2Bytes(port, 0));
         std::memcpy((void *)&(reinterpret_cast<const sockaddr_in *>(&_addr))->sin_addr.s_addr, addr, 4);
     } else {
         _addr.ss_family = AF_INET6;
+        // 3. IPv6 地址后 12 字节与 transaction id 逐字节异或
         for (int i=0; i < 12; ++i) {
             addr[i + 4] = attrValue[i + 8] ^ _transaction_id[i];
         }
@@ -243,10 +294,12 @@ bool StunAttrXorPeerAddress::loadFromData(const uint8_t *buf, size_t len) {
 }
 
 bool StunAttrXorPeerAddress::storeToData() {
+    // 1. Value 长度：IPv4 = 1(保留) + 1(Family) + 2(Port) + 4(Addr) = 8；其余按 IPv6 = 20
     _length = (_addr.ss_family == AF_INET) ? 8 : 20;
     auto attrValue = StunAttribute::storeHeader();
     // Set first byte to 0.
     attrValue[0] = 0;
+    // 2. sin_port / sin_addr 本身就是网络字节序，直接拷贝后按字节异或即可
     if (_addr.ss_family == AF_INET) {
         // Set inet family.
         attrValue[1] = 1;
@@ -400,6 +453,7 @@ bool StunAttrIceControlling::storeToData() {
 ///////////////////////////////////////////////////
 // StunPacket
 
+/// Magic Cookie 0x2112A442（RFC 8489 §5），按网络字节序逐字节存放，便于直接与报文比较或做 XOR
 const uint8_t StunPacket::_magicCookie[] = { 0x21, 0x12, 0xA4, 0x42 };
 
 /* Class methods. */
@@ -434,17 +488,21 @@ bool StunPacket::isStun(const uint8_t *data, size_t len) {
   the class.
 */
 StunPacket::Class StunPacket::getClass(const uint8_t *data, size_t len) {
+    // C1 在 16 bit 类型字段的 bit 8（即 data[0] 的最低位），C0 在 bit 4（即 data[1] 的 0x10）
     return StunPacket::Class(((data[0] & 0x01) << 1) | ((data[1] & 0x10) >> 4));
 }
 
 StunPacket::Method StunPacket::getMethod(const uint8_t *data, size_t len) {
     uint16_t msgType = Byte::Get2Bytes(data, 0);
+    // 去掉 C0(bit 4)、C1(bit 8) 后把三段 method 位拼回 12 bit：
+    // M0~M3 在 bit 0~3，M4~M6 在 bit 5~7（右移 1），M7~M11 在 bit 9~13（右移 2）
     return StunPacket::Method((msgType & 0x000F) | ((msgType & 0x00E0) >> 1) | ((msgType & 0x3E00) >> 2));
 }
 
 StunPacket::Ptr StunPacket::parse(const uint8_t *data, size_t len) {
     // TraceL;
 
+    // 1. 快速识别：长度、最高 2 bit、Magic Cookie
     if (!StunPacket::isStun(data, len)) {
         return nullptr;
     }
@@ -452,15 +510,18 @@ StunPacket::Ptr StunPacket::parse(const uint8_t *data, size_t len) {
     // Get length field.
     uint16_t msgLength = Byte::Get2Bytes(data, 2);
 
+    // 2. Message Length 必须与实际长度一致（不支持一个缓冲区中有多个/半个 STUN 报文），且 4 字节对齐
     // length field must be total size minus header's 20 bytes, and must be multiple of 4 Bytes.
     if ((static_cast<size_t>(msgLength) != len - 20) || ((msgLength & 0x03) != 0)) {
         WarnL << "length field + 20 does not match total size (or it is not multiple of 4 bytes), packet discarded";
         return nullptr;
     }
 
+    // 3. 解出 class/method，transaction id 位于第 8~19 字节
     auto msgMethod = getMethod(data, len);
     auto msgClass = getClass(data, len);
 
+    // 4. 创建对象并解析属性；注意 loadFromData() 的返回值被忽略，解析失败也会返回该对象
     auto packet = std::make_shared<StunPacket>(msgClass, msgMethod, (const char *)data + 8);
     packet->loadFromData(data, len);
     return packet;
@@ -495,6 +556,7 @@ StunPacket::StunPacket(Class klass, Method method, const char* transId)
     : _klass(klass)
     , _method(method) {
     // TraceL;
+    // 有外部 transaction id（解析收到的报文、构造响应）就拷贝 12 字节，否则随机生成（构造新请求/指示）
     if (transId) {
         _transaction_id.assign(transId, 12);
     } else {
@@ -515,6 +577,7 @@ std::string StunPacket::dumpString(bool transId) const {
 }
 
 void StunPacket::addAttribute(StunAttribute::Ptr attr) {
+    // emplace：key 已存在时不插入，也不覆盖
     _attribute_map.emplace(attr->type(), std::move(attr));
 }
 
@@ -552,12 +615,16 @@ StunAttrErrorCode::Code StunPacket::getErrorCode() const {
 StunPacket::Authentication StunPacket::checkAuthentication(const std::string &ufrag, const std::string &password) const {
     // TraceL;
     auto attr_message_integrity = getAttribute<StunAttrMessageIntegrity>();
+    // 1. 按消息类别做前置检查
     switch (_klass) {
         case Class::REQUEST: {
+            // 1.1 请求必须带 MESSAGE-INTEGRITY（未带时上层会回 401，TURN 服务端会附带 REALM/NONCE）
             if (!attr_message_integrity) {
                 return Authentication::UNAUTHORIZED;
             }
 
+            // 1.2 校验 USERNAME：TURN 方法要求完全等于 ufrag；其他方法（ICE Binding）要求以 "ufrag:" 开头，
+            //     但 ICE 请求没有 USERNAME 时不拒绝，只依靠后面的 HMAC 校验
             if (getMethod() == Method::ALLOCATE || getMethod() == Method::REFRESH || 
                 getMethod() == Method::CREATEPERMISSION || getMethod() == Method::CHANNELBIND) {
                 // TURN认证：USERNAME应该等于ufrag
@@ -582,12 +649,17 @@ StunPacket::Authentication StunPacket::checkAuthentication(const std::string &uf
         }
         // This method cannot check authentication in received responses (as we
         // are ICE-Lite and don't generate requests).
+        // 说明：上面的 mediasoup 原注释已过时，zl 的 IceAgent 会主动发请求；
+        // 现在 indication 直接放行，响应则继续往下走，有 MESSAGE-INTEGRITY 就校验
         case Class::INDICATION: return Authentication::OK;
         case Class::SUCCESS_RESPONSE:
         case Class::ERROR_RESPONSE: break;
     }
 
+    // 2. 校验 MESSAGE-INTEGRITY（RFC 8489 §14.5）
     if (attr_message_integrity) {
+        // 2.1 HMAC 计算时消息头 Length 必须只算到 MESSAGE-INTEGRITY 末尾；这里假定 FINGERPRINT 紧跟其后，
+        //     直接减去 8 字节（MESSAGE-INTEGRITY 之后若还有其他属性，此处长度会不正确）
         // If there is FINGERPRINT it must be discarded for MESSAGE-INTEGRITY calculation,
         // so the header length field must be modified (and later restored).
         if (hasAttribute(StunAttribute::Type::FINGERPRINT)) {
@@ -598,6 +670,7 @@ StunPacket::Authentication StunPacket::checkAuthentication(const std::string &uf
         auto attr_realm = getAttribute<StunAttrRealm>();
         auto attr_nonce = getAttribute<StunAttrNonce>();
 
+        // 2.2 选择 key：默认短期凭证（key = password）；同时有 REALM 和 NONCE 时改用长期凭证
         std::string key = password;
         if (attr_nonce && attr_realm) {
             // 使用长期凭证机制
@@ -612,6 +685,7 @@ StunPacket::Authentication StunPacket::checkAuthentication(const std::string &uf
             // DebugL << "input: " << input;
         }
 
+        // 2.3 对 [报文开头, MESSAGE-INTEGRITY 属性头) 计算 HMAC-SHA1，长度由 loadAttrMessage() 记录
         auto computedMessageIntegrity = openssl_HMACsha1(key.data(), key.size(), _data->data(), _message_integrity_data_len);
 
         // DebugL << "cal MessageIntegrity";
@@ -622,15 +696,18 @@ StunPacket::Authentication StunPacket::checkAuthentication(const std::string &uf
         // DebugL << "_hmac: " << toolkit::hexdump(attr_message_integrity->_hmac.data(), attr_message_integrity->_hmac.size());
         // DebugL << "cal: " << toolkit::hexdump(computedMessageIntegrity.data(), computedMessageIntegrity.size());
 
+        // 2.4 逐字节比较；不一致时直接返回（注意：此时尚未恢复第 2.1 步改写的 Length 字段）
         if (attr_message_integrity->getHmac() != computedMessageIntegrity) {
             return Authentication::UNAUTHORIZED;
         }
 
+        // 2.5 恢复消息头 Length 为完整长度，后面的 FINGERPRINT 校验需要它
         if (hasAttribute(StunAttribute::Type::FINGERPRINT)) {
             Byte::Set2Bytes((uint8_t*)_data->data(), 2, _data->size() - HEADER_SIZE);
         }
     }
 
+    // 3. 校验 FINGERPRINT（RFC 8489 §14.7）：假定它是最后一个属性，CRC 覆盖除最后 8 字节外的整个报文
     // FINGERPRINT验证
     if (hasAttribute(StunAttribute::Type::FINGERPRINT)) {
         auto attr_fingerprint = getAttribute<StunAttrFingerprint>();
@@ -653,6 +730,7 @@ StunPacket::Authentication StunPacket::checkAuthentication(const std::string &uf
 void StunPacket::serialize() {
     //TraceL;
 
+    // 1. 每个属性先各自序列化（生成含属性头和 padding 的字节），以便统计总长度
     _data = BufferRaw::create();
     for (auto it : _attribute_map) {
         it.second->storeToData();
@@ -660,6 +738,8 @@ void StunPacket::serialize() {
 
     auto attr_size = getAttrSize();
 
+    // 2. 根据消息类别修正是否追加 MESSAGE-INTEGRITY / FINGERPRINT（会永久修改成员标志）：
+    //    错误响应两者都不带；indication 不带 MESSAGE-INTEGRITY（不需要认证）
     if (getClass() == StunPacket::Class::ERROR_RESPONSE) {
         setNeedFingerprint(false);
         setNeedMessageIntegrity(false);
@@ -669,13 +749,17 @@ void StunPacket::serialize() {
         setNeedMessageIntegrity(false);
     }
 
+    // MESSAGE-INTEGRITY = 4 字节属性头 + 20 字节 HMAC-SHA1；FINGERPRINT = 4 字节属性头 + 4 字节 CRC32
     auto message_integrity_size = getNeedMessageIntegrity() ? 24 : 0;
     auto fingerprint_size = getNeedFingerprint() ? 8 : 0;
 
+    // 3. 一次性分配整个报文的缓冲区
     auto packet_size = HEADER_SIZE + attr_size + message_integrity_size + fingerprint_size;
     _data->setCapacity(packet_size);
     _data->setSize(packet_size);
 
+    // 4. 写消息头：把 12 bit method 与 2 bit class 交错编码为 14 bit Message Type
+    //    （method 的 M7~M11 左移 2 到 bit 9~13，M4~M6 左移 1 到 bit 5~7，M0~M3 不动；C1 到 bit 8，C0 到 bit 4）
     // Merge class and method fields into type.
     uint16_t typeField = (static_cast<uint16_t>(_method) & 0x0f80) << 2;
 
@@ -686,6 +770,7 @@ void StunPacket::serialize() {
 
     // Set type field.
     Byte::Set2Bytes((unsigned char *)_data->data(), 0, typeField);
+    // Length 先只算到 MESSAGE-INTEGRITY 末尾（不含 FINGERPRINT），这正是计算 HMAC 时 RFC 要求的值
     uint16_t initial_length = static_cast<uint16_t>(attr_size + message_integrity_size);
     Byte::Set2Bytes((unsigned char *)_data->data(), 2, initial_length);
     // Set magic cookie.
@@ -693,8 +778,12 @@ void StunPacket::serialize() {
     // Set TransactionId field.
     std::memcpy(_data->data() + 8, _transaction_id.data(), 12);
 
+    // 5. 拷贝普通属性（按 _attribute_map 的 Type 升序）
     storeAttrMessage();
+    // 6. 追加 MESSAGE-INTEGRITY
     if (message_integrity_size) {
+        // 6.1 选择凭证：请求/指示用对端凭证（对端用自己的密码校验），响应用本端凭证
+        //     （RFC 8445：响应使用与请求相同的密码，即响应方自己的密码）
         auto ufrag = _peer_ufrag;
         auto password = _peer_password;
         if (getClass() == StunPacket::Class::SUCCESS_RESPONSE || 
@@ -703,6 +792,7 @@ void StunPacket::serialize() {
             password = _password;
         }
 
+        // 6.2 选择 key：有 REALM 和 NONCE 时用长期凭证，否则短期凭证 key = password
         // Add MESSAGE-INTEGRITY.
         auto attr_nonce = getAttribute<StunAttrNonce>();
         auto attr_realm = getAttribute<StunAttrRealm>();
@@ -725,6 +815,7 @@ void StunPacket::serialize() {
             // DebugL << "MD5 key: " << toolkit::hexdump(key.data(), key.size());
         }
 
+        // 6.3 对消息头 + 普通属性计算 HMAC-SHA1，生成 MESSAGE-INTEGRITY 属性并拷到普通属性之后
         size_t mi_calc_len = HEADER_SIZE + attr_size;
         auto computedMessageIntegrity = openssl_HMACsha1(key.data(), key.size(), _data->data(), mi_calc_len);
         auto attr_message_integrity = std::make_shared<StunAttrMessageIntegrity>();
@@ -738,6 +829,7 @@ void StunPacket::serialize() {
         // DebugL << "hmac_calculated: " << toolkit::hexdump(computedMessageIntegrity.data(), computedMessageIntegrity.size());
     }
 
+    // 7. 追加 FINGERPRINT：先把消息头 Length 改为包含 FINGERPRINT 的最终长度，再对其之前的所有字节算 CRC32
     if (fingerprint_size) {
         // Add FINGERPRINT.
         // Compute the CRC32 of the packet up to (but excluding) the FINGERPRINT
@@ -755,10 +847,13 @@ void StunPacket::serialize() {
 
 StunPacket::Ptr StunPacket::createSuccessResponse() const {
     // TraceL;
+    // 1. 只有请求才能生成响应，否则抛异常
     CHECK(_klass == Class::REQUEST, "attempt to create a success response for a non Request STUN packet");
 
+    // 2. 响应沿用请求的 method 和 transaction id（构造函数按 12 字节拷贝，不受内嵌 '\0' 影响）
     auto packet = std::make_shared<StunPacket>(Class::SUCCESS_RESPONSE, _method, _transaction_id.c_str());
 
+    // 3. 复制 REALM/NONCE（共享同一个属性对象），使响应的 MESSAGE-INTEGRITY 也按长期凭证计算
     // 复制认证相关属性到响应包中，用于MESSAGE-INTEGRITY计算
     auto attr_realm = getAttribute(StunAttribute::Type::REALM);
     if (attr_realm) {
@@ -793,16 +888,20 @@ size_t StunPacket::size() const {
 }
 
 bool StunPacket::loadFromData(const uint8_t *buf, size_t len) {
+    // 1. 至少要有完整的 20 字节消息头
     if (HEADER_SIZE > len) {
         WarnL << "size too small " << len;
         return false;
     }
 
+    // 2. 拷贝原始字节：checkAuthentication() 要在原始字节上计算 HMAC/CRC，data()/size() 也返回它
     _data = BufferRaw::create();
     _data->assign((const char *)(buf), len);
 
+    // 3. transaction id 位于第 8~19 字节
     _transaction_id.assign((const char *)buf + 8, 12);
 
+    // 4. 没有属性时直接返回，否则解析属性区
     if (len == HEADER_SIZE) {
         return true;
     }
@@ -812,20 +911,26 @@ bool StunPacket::loadFromData(const uint8_t *buf, size_t len) {
 
 bool StunPacket::loadAttrMessage(const uint8_t *buf, size_t len) {
     _attribute_map.clear();
+    // 默认认为没有 MESSAGE-INTEGRITY，HMAC 输入长度取整个报文；遇到 MESSAGE-INTEGRITY 时再改写
     _message_integrity_data_len = HEADER_SIZE + len;
 
     uint8_t *ptr = const_cast<uint8_t*>(buf);
     StunAttribute::Ptr attr = nullptr;
+    // 逐个遍历 TLV。parse() 已保证 len 是 4 的倍数，且每次前进 4 + 对齐后的长度，
+    // 所以每轮开始时剩余字节数至少为 4，读取属性头不会越界
     while (ptr < buf + len) {
+        // 1. 读取属性头；Length 为未补齐长度，前进步长要按 4 字节对齐
         auto type = (StunAttribute::Type)Byte::Get2Bytes(ptr, 0);
         size_t length = Byte::Get2Bytes(ptr, 2);
         size_t lengthAlign = Byte::PadTo4Bytes((uint16_t)length);
 
+        // 2. 按类型创建属性对象；不支持的类型 attr 保持为 nullptr，后面直接跳过
         switch (type) {
             case StunAttribute::Type::MAPPED_ADDRESS: attr = std::make_shared<StunAttrMappedAddress>(); break;
             case StunAttribute::Type::USERNAME: attr = std::make_shared<StunAttrUserName>(); break;
             case StunAttribute::Type::MESSAGE_INTEGRITY:
                 attr = std::make_shared<StunAttrMessageIntegrity>();
+                // 记录 HMAC 输入长度：从报文开头到 MESSAGE-INTEGRITY 属性头（不含）
                 _message_integrity_data_len = HEADER_SIZE + ptr - buf;
                 break;
             case StunAttribute::Type::ERROR_CODE: attr = std::make_shared<StunAttrErrorCode>(); break;
@@ -844,22 +949,29 @@ bool StunPacket::loadAttrMessage(const uint8_t *buf, size_t len) {
             case StunAttribute::Type::FINGERPRINT: attr = std::make_shared<StunAttrFingerprint>(); break;
             case StunAttribute::Type::ICE_CONTROLLED: attr = std::make_shared<StunAttrIceControlled>(); break;
             case StunAttribute::Type::ICE_CONTROLLING: attr = std::make_shared<StunAttrIceControlling>(); break;
+            // 已知但不关心的可选属性：静默跳过
             case StunAttribute::Type::GOOG_NETWORK_INFO:
             case StunAttribute::Type::SOFTWARE:
                 break;
+            // 其他未支持的属性只打警告并跳过；即使属于 comprehension-required 区间也不会拒绝报文
+            // （RFC 8489 要求此时对请求回 420 Unknown Attribute）
             default: WarnL << "not support Attribute " << (uint16_t)type << "," << toolkit::hexdump(ptr, 2); break;
         }
 
         if (attr) {
+            // 3. 边界检查：属性（含 padding）不能超出属性区，否则整个报文按非法处理
             if (ptr + lengthAlign + 4 > buf + len) {
                 WarnL << "the attribute length exceeds the remaining size, packet discarded";
                 return false;
             }
 
+            // 4. 解析 Value；同类型属性重复出现时，emplace 只保留第一个
             if (attr->loadFromData(ptr, StunAttribute::ATTR_HEADER_SIZE + length)) {
                 _attribute_map.emplace(type, std::move(attr));
 
             } else {
+                // 解析失败：comprehension-required 属性导致整个报文失败，可选属性只忽略
+                // （当前所有 loadFromData() 都返回 true，这个分支实际不会走到）
                 if (StunAttribute::isComprehensionRequired(ptr, 4)) {
                     WarnL << "parse a Comprehension Required Stun Attribute failed,  type=" << (uint16_t)type << " len=" << length;
                     return false;
@@ -869,12 +981,14 @@ bool StunPacket::loadAttrMessage(const uint8_t *buf, size_t len) {
             attr = nullptr;
         }
 
+        // 5. 跳到下一个属性：4 字节头 + 补齐到 4 字节的 Value
         ptr += lengthAlign + StunAttribute::ATTR_HEADER_SIZE;
     }
     return true;
 }
 
 bool StunPacket::storeAttrMessage() {
+    // 依次拷贝各属性 storeToData() 生成的字节；std::map 按 key 升序遍历，所以输出顺序为 Type 数值升序
     uint8_t *buf = (uint8_t *)_data->data() + HEADER_SIZE;
     for (auto &pr : _attribute_map) {
         memcpy(buf, pr.second->data(), pr.second->size());
@@ -898,6 +1012,7 @@ SuccessResponsePacket::SuccessResponsePacket(Method method, const std::string& t
 ErrorResponsePacket::ErrorResponsePacket(Method method, const std::string& transaction_id, StunAttrErrorCode::Code error_code) :
     StunPacket(Class::ERROR_RESPONSE, method, transaction_id.c_str()) {
     DebugL;
+    // 自动附带 ERROR-CODE 属性
     auto attr = std::make_shared<StunAttrErrorCode>();
     attr->setErrorCode(error_code);
     addAttribute(std::move(attr));

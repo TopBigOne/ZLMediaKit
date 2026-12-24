@@ -8,6 +8,11 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
+/**
+ * @file WebRtcPusher.cpp
+ * @brief WebRtcPusher（WebRTC 推流接收会话）与 WebRtcPlayerClient（WebRTC 拉流客户端）的实现，接口说明见 WebRtcPusher.h。
+ */
+
 #include "WebRtcPusher.h"
 #include "Common/config.h"
 #include "Rtsp/RtspMediaSourceImp.h"
@@ -24,11 +29,13 @@ WebRtcPusher::Ptr WebRtcPusher::create(const EventPoller::Ptr &poller,
                                        const ProtocolOption &option,
                                        WebRtcTransport::Role role,
                                        WebRtcTransport::SignalingProtocols signaling_protocols) {
+    // 自定义删除器：析构前先调用虚函数 onDestory()，完成统计与断连续推处理
     WebRtcPusher::Ptr pusher(new WebRtcPusher(poller, src, ownership, info, option), [](WebRtcPusher *ptr) {
         ptr->onDestory();
         delete ptr;
     });
 
+    // 角色与信令协议需在 onCreate() 之前设置
     pusher->setRole(role);
     pusher->setSignalingProtocols(signaling_protocols);
     pusher->onCreate();
@@ -56,6 +63,8 @@ bool WebRtcPusher::close(MediaSource &sender) {
 }
 
 int WebRtcPusher::totalReaderCount(MediaSource &sender) {
+    // 主源读者数 + simulcast 各克隆源读者数（克隆源表可能在 poller 线程中被修改，需加锁）
+    // 注：此处读取 _push_src 未加锁，而 _push_src 会在 poller 线程中被置空
     auto total_count = _push_src ? _push_src->totalReaderCount() : 0;
     if (_simulcast) {
         std::lock_guard<std::recursive_mutex> lock(_mtx);
@@ -83,12 +92,16 @@ toolkit::EventPoller::Ptr WebRtcPusher::getOwnerPoller(MediaSource &sender) {
 }
 
 void WebRtcPusher::onRecvRtp(MediaTrack &track, const string &rid, RtpPacket::Ptr rtp) {
+    // 1. 非 simulcast：直接写入主源；keyPos 传 false，由 RtspMediaSourceImp 内部解析判断关键帧
+    //    注：_push_src 可能已被 close()/onShutdown() 置空，release 构建下 assert 不生效
     if (!_simulcast) {
         assert(_push_src);
         _push_src->onWrite(rtp, false);
         return;
     }
 
+    // 2. simulcast 音频：只有一路，复制写入所有已创建的克隆源（视频层出现前到达的音频会被丢弃）
+    //    注：此处遍历 _push_src_sim 未加 _mtx
     if (rtp->type == TrackAudio) {
         // 音频  [AUTO-TRANSLATED:a577d8e1]
         // Audio
@@ -98,6 +111,8 @@ void WebRtcPusher::onRecvRtp(MediaTrack &track, const string &rid, RtpPacket::Pt
     } else {
         // 视频  [AUTO-TRANSLATED:904730ac]
         // Video
+        // 3. simulcast 视频：按 rid 找对应层的源，首次出现时从主源克隆（复用 SDP 与协议选项），
+        //    流名为 stream_rid（rid 为空时与主源同名），并把本对象设为其监听者、保存所有权
         std::lock_guard<std::recursive_mutex> lock(_mtx);
         auto &src = _push_src_sim[rid];
         if (!src) {
@@ -113,6 +128,7 @@ void WebRtcPusher::onRecvRtp(MediaTrack &track, const string &rid, RtpPacket::Pt
 
 void WebRtcPusher::onStartWebRTC() {
     WebRtcTransportImp::onStartWebRTC();
+    // 协商结果中任一 m-line 有 rid 或 SIM ssrc 组即视为 simulcast；可接收时用 answer SDP 转成的 RTSP SDP 初始化主源
     _simulcast = _answer_sdp->supportSimulcast();
     if (canRecvRtp() && _push_src) {
         _push_src->setSdp(_answer_sdp->toRtspSdp());
@@ -126,6 +142,7 @@ void WebRtcPusher::onDestory() {
     // Traffic statistics event broadcast
     GET_CONFIG(uint32_t, iFlowThreshold, General::kFlowThreshold);
 
+    // 1. 推流统计：流量超过 general.flowThreshold（KB）时广播（isPlayer=false）
     if (getSession()) {
         WarnL << "RTC推流器(" << _media_info.shortUrl() << ")结束推流,耗时(s):" << duration;
         if (bytes_usage >= iFlowThreshold * 1024) {
@@ -133,6 +150,9 @@ void WebRtcPusher::onDestory() {
         }
     }
 
+    // 2. 断连续推：_push_src 仍在（非主动关闭）且配置了延时，则先释放所有权允许新推流接管，
+    //    再由一个只执行一次（返回 0）的延时任务持有源 _continue_push_ms 毫秒，到期后释放引用使源注销。
+    //    实际延时为 _continue_push_ms，并非固定 10 秒；simulcast 克隆源不参与延时保留
     if (_push_src && _continue_push_ms) {
         // 取消所有权  [AUTO-TRANSLATED:4895d8fa]
         // Cancel ownership
@@ -193,6 +213,7 @@ WebRtcPlayerClient::WebRtcPlayerClient(const EventPoller::Ptr &poller)
 }
 
 void WebRtcPlayerClient::onRecvRtp(MediaTrack &track, const string &rid, RtpPacket::Ptr rtp) {
+    // demuxer 返回该包是否为关键帧的第一个包，作为 keyPos 传给媒体源（用于 GOP 缓存切分）
     auto key_pos = _demuxer->inputRtp(rtp);
     if (_push_src) {
         _push_src->onWrite(rtp, key_pos);
@@ -201,6 +222,7 @@ void WebRtcPlayerClient::onRecvRtp(MediaTrack &track, const string &rid, RtpPack
 
 void WebRtcPlayerClient::onStartWebRTC() {
     WebRtcTransportImp::onStartWebRTC();
+    // 拉流客户端不支持 simulcast，协商出 simulcast 时抛异常
     CHECK(!_answer_sdp->supportSimulcast());
     auto sdp = _answer_sdp->toRtspSdp();
     if (canRecvRtp()) {

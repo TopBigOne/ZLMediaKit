@@ -8,6 +8,11 @@
  * may be found in the AUTHORS file in the root of the source tree.
  */
 
+/**
+ * @file WebRtcEchoTest.cpp
+ * @brief WebRTC 回环测试实现，接口说明见 WebRtcEchoTest.h。
+ */
+
 #include "WebRtcEchoTest.h"
 
 using namespace toolkit;
@@ -33,6 +38,7 @@ void WebRtcEchoTest::onRtcConfigure(RtcConfigure &configure) const {
 }
 
 void WebRtcEchoTest::onRtp(const char *buf, size_t len, uint64_t stamp_ms) {
+    // 基类 onRtp 被绕过，需要自己刷新保活计时器，否则会被判定超时
     updateTicker();
     sendRtpPacket(buf, len, true, nullptr);
 }
@@ -44,6 +50,7 @@ void WebRtcEchoTest::onRtcp(const char *buf, size_t len) {
 // 修改mline的a=msid属性，目的是在echo test的情况下，如果offer和answer的msid相同，chrome会忽略远端的track  [AUTO-TRANSLATED:f2e3da54]
 // Modify the a=msid attribute of mline, the purpose is that in the echo test case, if the offer and answer have the same msid, chrome will ignore the remote track.
 void WebRtcEchoTest::onCheckSdp(SdpType type, RtcSession &sdp) {
+    // 只改写本端 answer：offer 来自浏览器，保持不变
     if (type == SdpType::answer) {
         for (auto &m : sdp.media) {
             for (auto &ssrc : m.rtp_rtx_ssrc) {
