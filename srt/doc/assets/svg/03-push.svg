@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 430" width="960" height="430" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6e7781"/></marker>
+<marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/></marker>
+<marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#cf222e"/></marker>
+<style>
+.lane{fill:#fbfcfd;stroke:#d0d7de;stroke-dasharray:5 4} .box{fill:#f6f7f9;stroke:#d0d7de} .key{fill:#e8f1fc;stroke:#1a6fd1;stroke-width:1.5}
+.warm{fill:#fff8e1;stroke:#bf8700;stroke-width:1.3} .bad{fill:#fff0f0;stroke:#cf222e;stroke-dasharray:4 3} .ok{fill:#eaf7ed;stroke:#1f883d}
+.t{font-size:13px;font-weight:600;fill:#1f2328} .s{font-size:11.5px;fill:#57606a} .h{font-size:12.5px;font-weight:600;fill:#57606a}
+.la{stroke:#6e7781;stroke-width:1.3;fill:none;marker-end:url(#a)} .lb{stroke:#1a6fd1;stroke-width:1.6;fill:none;marker-end:url(#b)} .lr{stroke:#cf222e;stroke-width:1.4;fill:none;marker-end:url(#r);stroke-dasharray:5 3}
+.life{stroke:#d0d7de;stroke-dasharray:4 4}
+</style></defs>
+<rect width="960" height="430" fill="#fff"/>
+
+<rect class="lane" x="10" y="10" width="940" height="96" rx="8"/>
+<text class="h" x="22" y="29">① 建连</text>
+<rect class="box" x="24" y="40" width="204" height="52" rx="6"/>
+<text class="t" x="126.0" y="62.0" text-anchor="middle">ffmpeg / OBS</text>
+<text class="s" x="126.0" y="79.0" text-anchor="middle">m=publish</text>
+<rect class="box" x="260" y="40" width="204" height="52" rx="6"/>
+<text class="t" x="362.0" y="62.0" text-anchor="middle">SrtSession::onRecv</text>
+<text class="s" x="362.0" y="79.0" text-anchor="middle">首包找 / 建 transport</text>
+<path class="lb" d="M228,66.0 L258,66.0"/>
+<rect class="key" x="496" y="40" width="204" height="52" rx="6"/>
+<text class="t" x="598.0" y="62.0" text-anchor="middle">两阶段握手</text>
+<text class="s" x="598.0" y="79.0" text-anchor="middle">得到 StreamID</text>
+<path class="lb" d="M464,66.0 L494,66.0"/>
+<rect class="box" x="732" y="40" width="204" height="52" rx="6"/>
+<text class="t" x="834.0" y="62.0" text-anchor="middle">onHandShakeFinished</text>
+<text class="s" x="834.0" y="79.0" text-anchor="middle">建 TS 解码器</text>
+<path class="lb" d="M700,66.0 L730,66.0"/>
+<rect class="lane" x="10" y="130" width="460" height="140" rx="8"/>
+<text class="h" x="22" y="149">② 鉴权（异步）</text>
+<rect class="lane" x="490" y="130" width="460" height="140" rx="8"/>
+<text class="h" x="502" y="149">③ 收数据（同时进行）</text>
+<rect class="box" x="30" y="162" width="200" height="46" rx="6"/>
+<text class="t" x="130.0" y="181.0" text-anchor="middle">emitOnPublish</text>
+<text class="s" x="130.0" y="198.0" text-anchor="middle">广播鉴权事件</text>
+<rect class="box" x="254" y="162" width="200" height="46" rx="6"/>
+<text class="t" x="354.0" y="181.0" text-anchor="middle">on_publish hook</text>
+<text class="s" x="354.0" y="198.0" text-anchor="middle">HTTP 回复</text>
+<path class="lb" d="M230,185 L252,185"/>
+<rect class="key" x="142" y="220" width="200" height="40" rx="6"/>
+<text class="t" x="242.0" y="244.5" text-anchor="middle">新建 Muxer，回放缓存</text>
+<path class="lb" d="M354,208 L320,218"/>
+<rect class="box" x="510" y="162" width="200" height="46" rx="6"/>
+<text class="t" x="610.0" y="181.0" text-anchor="middle">PacketRecvQueue</text>
+<text class="s" x="610.0" y="198.0" text-anchor="middle">排序、补缺</text>
+<rect class="box" x="734" y="162" width="200" height="46" rx="6"/>
+<text class="t" x="834.0" y="181.0" text-anchor="middle">DecoderImp</text>
+<text class="s" x="834.0" y="198.0" text-anchor="middle">TS → Track / Frame</text>
+<path class="lb" d="M710,185 L732,185"/>
+<rect class="warm" x="622" y="220" width="200" height="40" rx="6"/>
+<text class="t" x="722.0" y="244.5" text-anchor="middle">Muxer 未就绪先缓存</text>
+<path class="lb" d="M834,208 L780,218"/>
+<path class="lb" d="M620,240 L344,240"/>
+<path class="la" d="M834,92 L834,112 L130,112 L130,160"/>
+<path class="la" d="M690,112 L690,160"/>
+<rect class="key" x="300" y="292" width="360" height="44" rx="6"/>
+<text class="t" x="480.0" y="310.0" text-anchor="middle">MultiMediaSourceMuxer</text>
+<text class="s" x="480.0" y="327.0" text-anchor="middle">一次输入，生成各协议的源</text>
+<path class="lb" d="M242,260 L242,314 L298,314"/>
+<rect class="box" x="30" y="372" width="164" height="40" rx="6"/>
+<text class="t" x="112.0" y="396.5" text-anchor="middle">RTSP</text>
+<path class="la" d="M480,336 L480,352 L112,352 L112,370"/>
+<rect class="box" x="214" y="372" width="164" height="40" rx="6"/>
+<text class="t" x="296.0" y="396.5" text-anchor="middle">RTMP / FLV</text>
+<path class="la" d="M480,336 L480,352 L296,352 L296,370"/>
+<rect class="box" x="398" y="372" width="164" height="40" rx="6"/>
+<text class="t" x="480.0" y="396.5" text-anchor="middle">TS</text>
+<path class="la" d="M480,336 L480,352 L480,352 L480,370"/>
+<rect class="box" x="582" y="372" width="164" height="40" rx="6"/>
+<text class="t" x="664.0" y="396.5" text-anchor="middle">fMP4</text>
+<path class="la" d="M480,336 L480,352 L664,352 L664,370"/>
+<rect class="box" x="766" y="372" width="164" height="40" rx="6"/>
+<text class="t" x="848.0" y="396.5" text-anchor="middle">HLS / 录制</text>
+<path class="la" d="M480,336 L480,352 L848,352 L848,370"/>
+</svg>

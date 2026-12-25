@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>02 Linux 技术点（二）：线程、时间与内存 · zl srt 导读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+
+<h1>02 Linux 技术点（二）：线程、时间与内存</h1>
+<div class="page-meta">对应代码：当前工作区（<code>41aa5e45</code> 及未提交改动）· 涉及目录：<code>srt/</code>、<code>3rdpart/ZLToolKit/src/Poller/</code>、<code>Thread/</code>、<code>Util/</code></div>
+
+<p class="lead">核心思路是<b>一个连接固定在一个线程</b>：收包、重传、定时器都在这个线程上跑，所以 <code>SrtTransport</code> 的大量状态不用加锁。</p>
+
+<h2>速查表</h2>
+<table><tr><th>技术点</th><th>用来解决什么</th><th>位置</th></tr>
+<tr><td><code>pthread_setaffinity_np</code></td><td>线程绑核，减少缓存失效</td><td><a class="src" data-path="3rdpart/ZLToolKit/src/Util/util.cpp" data-line="648"></a></td></tr>
+<tr><td><code>SCHED_FIFO</code></td><td>提高网络线程优先级</td><td><a class="src" data-path="3rdpart/ZLToolKit/src/Thread/ThreadPool.h" data-line="121"></a></td></tr>
+<tr><td><code>pipe</code></td><td>唤醒正在睡眠的 epoll 线程</td><td><a class="src" data-path="3rdpart/ZLToolKit/src/Poller/PipeWrap.cpp" data-line="53"></a></td></tr>
+<tr><td><code>epoll_wait</code> 超时</td><td>实现定时器，不用额外的 fd</td><td><a class="src" data-path="3rdpart/ZLToolKit/src/Poller/EventPoller.cpp" data-line="383"></a></td></tr>
+<tr><td>单调时钟</td><td>算 RTT、ACK 间隔，不怕改系统时间</td><td><a class="src" data-path="srt/Common.hpp" data-line="21"></a></td></tr>
+<tr><td><code>std::mutex</code> / <code>std::atomic</code></td><td>保护跨线程的全局表和编号</td><td><a class="src" data-path="srt/SrtTransport.hpp" data-line="191"></a></td></tr>
+<tr><td>对象池</td><td>减少频繁 malloc</td><td><a class="src" data-path="srt/SrtTransport.hpp" data-line="161"></a></td></tr>
+<tr><td>OpenSSL EVP</td><td>AES 加解密</td><td><a class="src" data-path="srt/Crypto.cpp" data-line="179"></a></td></tr></table>
+
+<h2>一、线程模型</h2>
+<figure class="svg-fig"><img src="assets/svg/02-threads.svg" alt="图 1 · 连接的状态归一个线程独占，跨线程只传任务"><figcaption>图 1 · 连接的状态归一个线程独占，跨线程只传任务</figcaption></figure>
+<p>线程数默认等于 CPU 核数，启动参数 <code>-t</code> 可改。每个线程启动后设置优先级、线程名和绑核：</p>
+<div class="code-title"><a class="src" data-path="3rdpart/ZLToolKit/src/Thread/TaskExecutor.cpp" data-line="241"></a> 线程初始化</div>
+<pre><code>ThreadPool::setPriority((ThreadPool::Priority)priority);
+<span class="c">// 设置线程名</span>
+setThreadName(full_name.data());
+<span class="c">// 设置cpu亲和性</span>
+if (enable_cpu_affinity) {
+    setThreadAffinity(cpu_index);
+}</code></pre>
+<p>线程名可以直接用 <code>top -H -p 进程号</code> 看到。<code>SCHED_FIFO</code> 需要 root 或 <code>CAP_SYS_NICE</code>，没有权限时设置失败，代码不报错，按普通优先级继续跑。</p>
+<div class="callout warn"><p class="title">不要在回调里阻塞</p><p>一个线程上有很多连接。在 SRT 回调里睡眠、写慢磁盘或同步请求网络，会让同线程所有连接一起停收、停发 ACK。</p></div>
+
+<h2>二、跨线程：任务队列 + 管道</h2>
+<p>想在别的线程干活，就把任务放进它的队列，再往管道写 1 个字节，正在 <code>epoll_wait</code> 的线程就会醒来。</p>
+<div class="code-title"><a class="src" data-path="3rdpart/ZLToolKit/src/Poller/EventPoller.cpp" data-line="285"></a> 入队并唤醒</div>
+<pre><code>auto ret = std::make_shared&lt;Task&gt;(std::move(task));
+{
+    lock_guard&lt;mutex&gt; lck(_mtx_task);
+    if (first) {
+        _list_task.emplace_front(ret);
+    } else {
+        _list_task.emplace_back(ret);
+    }
+}
+<span class="c">//写数据到管道,唤醒主线程</span>
+_pipe.write("", 1);
+return ret;</code></pre>
+<p>SRT 的典型用法是鉴权。HTTP 回调在哪个线程回来不确定，先切回连接自己的线程，再改状态：</p>
+<div class="code-title"><a class="src" data-path="srt/SrtTransportImp.cpp" data-line="170"></a> 鉴权结果切回本线程处理</div>
+<pre><code>Broadcast::PublishAuthInvoker invoker = [weak_self](const std::string &amp;err, const ProtocolOption &amp;option) {
+    auto strong_self = weak_self.lock();
+    if (!strong_self) {
+        return;
+    }
+    strong_self-&gt;getPoller()-&gt;async([weak_self, err, option](){
+        auto strong_self = weak_self.lock();
+        if (!strong_self) {
+            return;
+        }
+        if (err.empty()) {
+            strong_self-&gt;_muxer = std::make_shared&lt;MultiMediaSourceMuxer&gt;(strong_self-&gt;_media_info,0.0f,
+                                                                          option);
+            strong_self-&gt;_muxer-&gt;setMediaListener(strong_self);
+            strong_self-&gt;doCachedFunc();
+            InfoP(strong_self) &lt;&lt; "允许 srt 推流";
+        } else {
+            WarnP(strong_self) &lt;&lt; "禁止 srt 推流:" &lt;&lt; err;
+            strong_self-&gt;onShutdown(SockException(Err_refused, err));
+        }
+    });
+};</code></pre>
+<p>注意这里传的是 <code>weak_ptr</code>：鉴权期间连接可能已断开，<code>lock()</code> 失败就直接返回，不会访问已销毁的对象。</p>
+
+<h2>三、哪些地方真的要加锁</h2>
+<p>只有全局连接表。每个线程都可能来查，所以用 <code>mutex</code>；表里存 <code>weak_ptr</code>，不会让连接无法释放。</p>
+<div class="code-title"><a class="src" data-path="srt/SrtTransport.cpp" data-line="969"></a> 查连接表</div>
+<pre><code>SrtTransport::Ptr SrtTransportManager::getItem(const uint32_t key) {
+    assert(key &gt; 0);
+    std::lock_guard&lt;std::mutex&gt; lck(_mtx);
+    auto it = _map.find(key);
+    if (it == _map.end()) {
+        return nullptr;
+    }
+    return it-&gt;second.lock();
+}</code></pre>
+<p>socket id 用原子自增生成（<a class="src" data-path="srt/SrtTransport.cpp" data-line="36"></a>）。peer fd 创建时传了 <code>enable_mutex=false</code>，因为只在自己线程里用，省掉锁开销（<a class="src" data-path="server/main.cpp" data-line="414"></a>）。</p>
+
+<h2>四、定时器</h2>
+<p>没有用 <code>timerfd</code>。所有定时任务按到期时间放在有序表里，<code>epoll_wait</code> 最多睡到最近的那个到期，醒来就执行。</p>
+<div class="code-title"><a class="src" data-path="3rdpart/ZLToolKit/src/Poller/EventPoller.cpp" data-line="576"></a> 算出下一次该睡多久</div>
+<pre><code>int64_t EventPoller::getMinDelay() {
+    auto it = _delay_task_map.begin();
+    if (it == _delay_task_map.end()) {
+        <span class="c">//没有剩余的定时器了</span>
+        return -1;
+    }
+    auto now = getCurrentMillisecond();
+    if (it-&gt;first &gt; now) {
+        <span class="c">//所有任务尚未到期</span>
+        return it-&gt;first - now;
+    }
+    <span class="c">//执行已到期的任务并刷新休眠延时</span>
+    return flushDelayTask(now);
+}</code></pre>
+<table><tr><th>SRT 里的定时器</th><th>周期</th><th>作用</th></tr>
+<tr><td>握手重发</td><td>200ms</td><td>应答丢了能补上（<a class="src" data-path="srt/SrtTransport.cpp" data-line="217"></a>）</td></tr>
+<tr><td>密钥通知重发</td><td>200ms</td><td>直到对端确认（<a class="src" data-path="srt/SrtTransport.cpp" data-line="422"></a>）</td></tr>
+<tr><td>连接超时检查</td><td>timeoutSec / 2</td><td>太久没收到包就断开（<a class="src" data-path="srt/SrtTransport.cpp" data-line="80"></a>）</td></tr>
+<tr><td>UDP 会话检查</td><td>2s</td><td>清理没数据的会话（<a class="src" data-path="3rdpart/ZLToolKit/src/Network/UdpServer.cpp" data-line="84"></a>）</td></tr>
+<tr><td>客户端保活</td><td>每 200ms 查一次</td><td>空闲超过 1s 发 KEEPALIVE（<a class="src" data-path="srt/SrtCaller.cpp" data-line="140"></a>）</td></tr></table>
+<p>ACK 和 NAK <b>没有</b>定时器，是收包时顺便检查的。</p>
+
+<h2>五、时钟</h2>
+<p>SRT 协议计时用 <code>steady_clock</code>，Linux 上对应 <code>CLOCK_MONOTONIC</code>，精度到微秒，校时也不会倒退。RTT 就是“发 ACK”到“收到 ACKACK”的间隔：</p>
+<div class="code-title"><a class="src" data-path="srt/SrtTransport.cpp" data-line="599"></a> 用单调时钟算 RTT</div>
+<pre><code>uint32_t rtt = DurationCountMicroseconds(_now - _ack_send_timestamp[pkt-&gt;ack_number]);
+_rtt_variance = (3 * _rtt_variance + abs((long)_rtt - (long)rtt)) / 4;
+_rtt = (7 * rtt + _rtt) / 8;</code></pre>
+<p>秒级的超时检查用另一套 <code>Ticker</code>：一个独立线程每 0.5ms 更新一次原子变量，读时间只是读内存（<a class="src" data-path="3rdpart/ZLToolKit/src/Util/util.cpp" data-line="466"></a>）。</p>
+<p>包里的时间戳是 32 位微秒，约 71.6 分钟回绕一次，所以队列算时长时有专门的回绕处理（<a class="src" data-path="srt/PacketQueue.cpp" data-line="302"></a>）。</p>
+
+<h2>六、内存</h2>
+<ul><li><b>接收队列</b>：固定大小的环形数组，按序号直接定位，不用查找（<a class="src" data-path="srt/PacketQueue.cpp" data-line="441"></a>）。</li>
+<li><b>发送队列</b>：<code>std::list</code>，按序号找包要从头遍历（<a class="src" data-path="srt/PacketSendQueue.cpp" data-line="41"></a>）。高码率且丢包多时，这里会更费 CPU。</li>
+<li><b>发送拷贝</b>：每次发送都从对象池取一块 buffer 再拷贝，因为原包还要留在发送队列等重传。</li></ul>
+
+<h2>七、排查命令</h2>
+<table><tr><th>想看什么</th><th>命令</th></tr>
+<tr><td>各线程 CPU 占用</td><td><code>top -H -p $(pidof MediaServer)</code></td></tr>
+<tr><td>系统调用次数，确认批量收发</td><td><code>strace -f -c -e trace=recvmmsg,sendmmsg,epoll_wait -p 进程号</code></td></tr>
+<tr><td>socket 与缓冲占用</td><td><code>ss -uanmp | grep -A1 9000</code></td></tr>
+<tr><td>内核 UDP 丢包</td><td><code>nstat -az | grep Udp</code></td></tr></table>
+
+</main>
+</body>
+</html>

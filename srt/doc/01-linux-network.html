@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>01 Linux 技术点（一）：网络 IO · zl srt 导读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+
+<h1>01 Linux 技术点（一）：网络 IO</h1>
+<div class="page-meta">对应代码：当前工作区（<code>41aa5e45</code> 及未提交改动）· 涉及目录：<code>srt/</code>、<code>3rdpart/ZLToolKit/src/Network/</code>、<code>Poller/</code></div>
+
+<p class="lead"><code>srt/</code> 自己几乎不直接碰系统调用，只有 <code>getpeername</code> 和设置接收缓冲两处；真正的 Linux 功夫在底层 ZLToolKit。本篇按一个 UDP 包的路径，讲 SRT 用到的网络技术。</p>
+<div class="callout"><p>Linux 部分按源码分析。本机实测环境是 macOS，那里走的是 kqueue + <code>recvfrom</code> / <code>sendto</code>，流程相同，系统调用不同。</p></div>
+
+<h2>速查表</h2>
+<table><tr><th>技术点</th><th>用来解决什么</th><th>位置</th></tr>
+<tr><td><code>SO_REUSEPORT</code></td><td>多个线程各有一个 socket，监听同一端口</td><td><a class="src" data-path="3rdpart/ZLToolKit/src/Network/sockutil.cpp" data-line="181"></a></td></tr>
+<tr><td>UDP <code>connect()</code></td><td>给每个客户端一个专属 fd</td><td><a class="src" data-path="3rdpart/ZLToolKit/src/Network/Socket.cpp" data-line="1027"></a></td></tr>
+<tr><td>非阻塞 <code>FIONBIO</code></td><td>收发不卡住线程</td><td><a class="src" data-path="3rdpart/ZLToolKit/src/Network/sockutil.cpp" data-line="275"></a></td></tr>
+<tr><td><code>SO_RCVBUF</code></td><td>扛住突发流量，减少内核丢包</td><td><a class="src" data-path="srt/SrtSession.cpp" data-line="20"></a></td></tr>
+<tr><td>epoll 边沿触发</td><td>一个线程管很多连接</td><td><a class="src" data-path="3rdpart/ZLToolKit/src/Poller/EventPoller.cpp" data-line="385"></a></td></tr>
+<tr><td><code>recvmmsg</code></td><td>一次系统调用收多个包</td><td><a class="src" data-path="3rdpart/ZLToolKit/src/Network/BufferSock.cpp" data-line="537"></a></td></tr>
+<tr><td><code>sendmmsg</code></td><td>一次系统调用发多个包</td><td><a class="src" data-path="3rdpart/ZLToolKit/src/Network/BufferSock.cpp" data-line="385"></a></td></tr>
+<tr><td><code>getaddrinfo</code></td><td>客户端模式解析域名</td><td><a class="src" data-path="3rdpart/ZLToolKit/src/Network/sockutil.cpp" data-line="372"></a></td></tr>
+<tr><td>IPv4 / IPv6 双栈</td><td>一个 <code>::</code> 监听同时收两种地址</td><td><a class="src" data-path="3rdpart/ZLToolKit/src/Network/sockutil.cpp" data-line="421"></a></td></tr></table>
+
+<h2>一、一个端口，很多 socket</h2>
+<figure class="svg-fig"><img src="assets/svg/01-udp-sockets.svg" alt="图 1 · server fd 只负责接待新客户端；建连后每个客户端走自己的 peer fd"><figcaption>图 1 · server fd 只负责接待新客户端；建连后每个客户端走自己的 peer fd</figcaption></figure>
+<p>TCP 有 <code>accept</code>，每个连接天然有自己的 fd。UDP 没有，zl 用两招补上：</p>
+<ol><li><b>每个线程一个 server fd</b>：都 bind 到 9000，靠 <code>SO_REUSEPORT</code> 共存，由内核把新客户端分散到各线程。</li>
+<li><b>每个客户端一个 peer fd</b>：同样 bind 9000，再 <code>connect</code> 到对端地址。内核优先把匹配这个地址的包投给它。</li></ol>
+<div class="code-title"><a class="src" data-path="3rdpart/ZLToolKit/src/Network/UdpServer.cpp" data-line="281"></a> 给新客户端建专属 fd</div>
+<pre><code>assert(_socket);
+socket-&gt;bindUdpSock(_socket-&gt;get_local_port(), _socket-&gt;get_local_ip());
+socket-&gt;bindPeerAddr((struct sockaddr *) addr_str.data(), addr_str.size());
+
+auto helper = _session_alloc(server, socket);
+<span class="c">// 把本服务器的配置传递给 Session</span>
+helper-&gt;session()-&gt;attachServer(*this);</code></pre>
+<div class="code-title"><a class="src" data-path="3rdpart/ZLToolKit/src/Network/sockutil.cpp" data-line="819"></a> 创建 UDP socket 时的一串设置</div>
+<pre><code>if (enable_reuse) {
+    setReuseable(fd);
+}
+setNoSigpipe(fd);
+setNoBlocked(fd);
+setSendBuf(fd);
+setRecvBuf(fd);
+setCloseWait(fd);
+setCloExec(fd);</code></pre>
+<p>UDP 的 <code>connect</code> 不发任何包，只是在内核里记下对端。好处是查找交给内核、发送时不用每次带地址，而且各连接天然分到不同线程。</p>
+<div class="callout tip"><p class="title">自己看一眼</p><p>在 Linux 上执行 <code>ss -uanp | grep 9000</code>：<code>*:*</code> 的是 server fd，带对端地址的是 peer fd。本机用 4 个线程启动实测，推流前是 4 个 fd，来了一个推流端后变成 5 个。</p></div>
+
+<h3>选线程</h3>
+<p>新建 peer fd 前，会先看包属于哪个已有连接，把 fd 建到那个连接所在的线程。这样客户端换了网络（地址变了），数据仍回到原来的线程。</p>
+<div class="code-title"><a class="src" data-path="server/main.cpp" data-line="404"></a> 按包内容选线程</div>
+<pre><code>srtSrv-&gt;setOnCreateSocket([](const EventPoller::Ptr &amp;poller, const Buffer::Ptr &amp;buf, struct sockaddr *, int) {
+    if (!buf) {
+        return Socket::createSocket(poller, false);
+    }
+    auto new_poller = SRT::SrtSession::queryPoller(buf);
+    if (!new_poller) {
+        <span class="c">// 握手第一阶段</span>
+        return Socket::createSocket(poller, false);
+    }
+    return Socket::createSocket(new_poller, false);
+});</code></pre>
+
+<h2>二、接收缓冲</h2>
+<p>视频关键帧会一下子来很多包。线程来不及读时，只能靠内核缓冲顶着，满了就丢。SRT 会话把它从默认 256KB 调到 1MB：</p>
+<div class="code-title"><a class="src" data-path="srt/SrtSession.cpp" data-line="19"></a> 每个 SRT 会话 1MB 接收缓冲</div>
+<pre><code>void SrtSession::attachServer(const toolkit::Server &amp;server) {
+    SockUtil::setRecvBuf(getSock()-&gt;rawFD(), 1024 * 1024);
+}</code></pre>
+<div class="callout warn"><p class="title">可能没有生效</p><p>内核会用 <code>net.core.rmem_max</code> 限制这个值，且不报错。高码率丢包时先查：<code>sysctl net.core.rmem_max</code>，不够就 <code>sysctl -w net.core.rmem_max=4194304</code>。是否真的丢在内核，看 <code>nstat -az UdpRcvbufErrors</code> 是否增长。</p></div>
+
+<h2>三、epoll 事件循环</h2>
+<figure class="svg-fig"><img src="assets/svg/01-epoll-loop.svg" alt="图 2 · 收、发、定时器、跨线程任务都在同一个循环里"><figcaption>图 2 · 收、发、定时器、跨线程任务都在同一个循环里</figcaption></figure>
+<p>zl 用的是<b>边沿触发</b>（<code>EPOLLET</code>）：只在“从没数据变成有数据”时通知一次。所以每次必须一直读到 <code>EAGAIN</code>，否则剩下的包没人管。</p>
+<div class="code-title"><a class="src" data-path="3rdpart/ZLToolKit/src/Poller/EventPoller.cpp" data-line="34"></a> 没有指定 Event_LT 就是边沿触发</div>
+<pre><code>#define toEpoll(event)        (((event) &amp; Event_Read)  ? EPOLLIN : 0) \
+                            | (((event) &amp; Event_Write) ? EPOLLOUT : 0) \
+                            | (((event) &amp; Event_Error) ? (EPOLLHUP | EPOLLERR) : 0) \
+                            | (((event) &amp; Event_LT)    ? 0 : EPOLLET)</code></pre>
+<div class="code-title"><a class="src" data-path="3rdpart/ZLToolKit/src/Network/Socket.cpp" data-line="318"></a> 循环读，EAGAIN 才退出</div>
+<pre><code>while (_enable_recv) {
+    nread = buffer-&gt;recvFromSocket(sock-&gt;rawFd(), count);
+    if (nread == 0) {</code></pre>
+
+<h2>四、批量收发</h2>
+<p>SRT 一个包最多 1316 字节，10Mbps 每秒就有约 950 个包。一包一次系统调用太浪费，所以 Linux 上用批量接口。</p>
+<h3>收：recvmmsg</h3>
+<p>预先准备 32 个 4KB 的 buffer，一次最多收 32 个包（<a class="src" data-path="3rdpart/ZLToolKit/src/Network/BufferSock.cpp" data-line="611"></a>）。同一线程的 UDP socket 共用这组 buffer。</p>
+<div class="code-title"><a class="src" data-path="3rdpart/ZLToolKit/src/Network/BufferSock.cpp" data-line="536"></a> 被信号打断就重试</div>
+<pre><code>do {
+    count = recvmmsg(fd, &amp;_mmsgs[0], _mmsgs.size(), 0, nullptr);
+} while (-1 == count &amp;&amp; UV_EINTR == get_uv_error(true));</code></pre>
+<h3>发：攒一批再 sendmmsg</h3>
+<p>播放时一次会拿到一批 TS。前面的只入队，<b>最后一片才 flush</b>，一次发出去：</p>
+<div class="code-title"><a class="src" data-path="srt/SrtTransportImp.cpp" data-line="265"></a> 只有最后一个 TS 包带 flush</div>
+<pre><code>size_t i = 0;
+auto size = ts_list-&gt;size();
+ts_list-&gt;for_each([&amp;](const TSPacket::Ptr &amp;ts) { strong_self-&gt;onSendTSData(ts, ++i == size); });</code></pre>
+<div class="code-title"><a class="src" data-path="srt/SrtTransport.cpp" data-line="861"></a> flush 标志传给 Socket</div>
+<pre><code>void SrtTransport::sendPacket(Buffer::Ptr pkt, bool flush) {
+    if (_selected_session) {
+        auto tmp = _packet_pool.obtain2();
+        tmp-&gt;assign(pkt-&gt;data(), pkt-&gt;size());
+        _selected_session-&gt;setSendFlushFlag(flush);
+        _selected_session-&gt;send(std::move(tmp));
+    } else {</code></pre>
+<p>内核发送缓冲满时会返回 <code>EAGAIN</code>，剩余数据留在用户态队列，监听 <code>EPOLLOUT</code>，可写后继续（<a class="src" data-path="3rdpart/ZLToolKit/src/Network/Socket.cpp" data-line="854"></a>）。UDP 遇到其他错误则丢掉这批数据、不断开连接，由 SRT 的重传来补。</p>
+
+<h2>五、为什么是 1316 字节</h2>
+<div class="code-title"><a class="src" data-path="srt/SrtTransport.cpp" data-line="911"></a> 去掉 IP/UDP 头 28 字节、SRT 头 16 字节，再按 188 取整</div>
+<pre><code>size_t SrtTransport::getPayloadSize() const {
+    size_t ret = (_mtu - 28 - 16) / 188 * 188;
+    return ret;
+}</code></pre>
+<p>以太网 MTU 是 1500，超过就会 IP 分片，丢一片等于整包作废。<code>(1500 − 28 − 16) / 188 × 188 = 1316</code>，正好 7 个 TS 包。</p>
+<p>这是上限，不是固定值。实测播放时有 612 个数据包，其中一半以上载荷只有 376 字节（2 个 TS 包），因为每段不足 1316 的尾巴都单独发。小包多，包头开销和系统调用都会增加。</p>
+
+<h2>六、字节序</h2>
+<p>协议字段是大端，ARM / x86 是小端。<code>Common.hpp</code> 用逐字节移位读写（<a class="src" data-path="srt/Common.hpp" data-line="35"></a>），不受 CPU 大小端影响，也避免了直接强转指针带来的非对齐访问问题。</p>
+
+</main>
+</body>
+</html>

@@ -1,0 +1,62 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6e7781"/></marker>
+<marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/></marker>
+<marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#cf222e"/></marker>
+<style>
+.lane{fill:#fbfcfd;stroke:#d0d7de;stroke-dasharray:5 4} .box{fill:#f6f7f9;stroke:#d0d7de} .key{fill:#e8f1fc;stroke:#1a6fd1;stroke-width:1.5}
+.warm{fill:#fff8e1;stroke:#bf8700;stroke-width:1.3} .bad{fill:#fff0f0;stroke:#cf222e;stroke-dasharray:4 3} .ok{fill:#eaf7ed;stroke:#1f883d}
+.t{font-size:13px;font-weight:600;fill:#1f2328} .s{font-size:11.5px;fill:#57606a} .h{font-size:12.5px;font-weight:600;fill:#57606a}
+.la{stroke:#6e7781;stroke-width:1.3;fill:none;marker-end:url(#a)} .lb{stroke:#1a6fd1;stroke-width:1.6;fill:none;marker-end:url(#b)} .lr{stroke:#cf222e;stroke-width:1.4;fill:none;marker-end:url(#r);stroke-dasharray:5 3}
+.life{stroke:#d0d7de;stroke-dasharray:4 4}
+</style></defs>
+<rect width="960" height="440" fill="#fff"/>
+
+<rect class="box" x="20" y="60" width="150" height="46" rx="6"/>
+<text class="t" x="95.0" y="87.5" text-anchor="middle">新客户端 A</text>
+<rect class="box" x="20" y="220" width="150" height="46" rx="6"/>
+<text class="t" x="95.0" y="247.5" text-anchor="middle">已建连客户端 B</text>
+<rect class="lane" x="210" y="14" width="330" height="400" rx="8"/>
+<text class="h" x="222" y="33">内核：同一端口 9000 的多个 UDP socket</text>
+<rect class="box" x="230" y="46" width="290" height="40" rx="6"/>
+<text class="t" x="375.0" y="62.0" text-anchor="middle">server fd（线程 0）</text>
+<text class="s" x="375.0" y="79.0" text-anchor="middle">bind *:9000，未 connect</text>
+<rect class="box" x="230" y="96" width="290" height="40" rx="6"/>
+<text class="t" x="375.0" y="112.0" text-anchor="middle">server fd（线程 1）</text>
+<text class="s" x="375.0" y="129.0" text-anchor="middle">bind *:9000，未 connect</text>
+<rect class="box" x="230" y="146" width="290" height="40" rx="6"/>
+<text class="t" x="375.0" y="162.0" text-anchor="middle">server fd（线程 2）</text>
+<text class="s" x="375.0" y="179.0" text-anchor="middle">bind *:9000，未 connect</text>
+<rect class="key" x="230" y="216" width="290" height="54" rx="6"/>
+<text class="t" x="375.0" y="239.0" text-anchor="middle">peer fd（B 专用）</text>
+<text class="s" x="375.0" y="256.0" text-anchor="middle">bind *:9000 + connect(B)</text>
+<rect class="key" x="230" y="318" width="290" height="54" rx="6"/>
+<text class="t" x="375.0" y="341.0" text-anchor="middle">peer fd（A 专用，新建）</text>
+<text class="s" x="375.0" y="358.0" text-anchor="middle">bind *:9000 + connect(A)</text>
+<rect class="lane" x="580" y="14" width="370" height="400" rx="8"/>
+<text class="h" x="592" y="33">zl 用户态</text>
+<rect class="warm" x="600" y="46" width="330" height="54" rx="6"/>
+<text class="t" x="765.0" y="69.0" text-anchor="middle">UdpServer::onRead_l</text>
+<text class="s" x="765.0" y="86.0" text-anchor="middle">按对端 IP:端口查会话表</text>
+<rect class="box" x="600" y="130" width="330" height="54" rx="6"/>
+<text class="t" x="765.0" y="153.0" text-anchor="middle">createSession</text>
+<text class="s" x="765.0" y="170.0" text-anchor="middle">queryPoller 选线程 → 新建 socket</text>
+<rect class="box" x="600" y="216" width="330" height="54" rx="6"/>
+<text class="t" x="765.0" y="239.0" text-anchor="middle">SrtSession(B)::onRecv</text>
+<text class="s" x="765.0" y="256.0" text-anchor="middle">正常数据直接走这里</text>
+<rect class="box" x="600" y="318" width="330" height="54" rx="6"/>
+<text class="t" x="765.0" y="341.0" text-anchor="middle">SrtSession(A)::onRecv</text>
+<text class="s" x="765.0" y="358.0" text-anchor="middle">第一个包由 server fd 转交</text>
+<path class="la" d="M170,83 L228,75"/>
+<text class="s" x="24" y="130">首包没有匹配的</text>
+<text class="s" x="24" y="147">peer fd，进 server fd</text>
+<path class="lb" d="M170,243 L228,243"/>
+<text class="s" x="24" y="290">四元组匹配，</text>
+<text class="s" x="24" y="307">内核直接投给 peer fd</text>
+<path class="la" d="M520,68 L598,72"/>
+<path class="la" d="M765,100 L765,128"/>
+<path class="lb" d="M520,243 L598,243"/>
+<path class="la" d="M930,157 L942,157 L942,345 L932,345"/>
+<path class="la" d="M640,184 L640,200 L560,200 L560,345 L522,345"/>
+<text class="s" x="765" y="396" text-anchor="middle">之后 A 的包也直达自己的 peer fd</text>
+</svg>

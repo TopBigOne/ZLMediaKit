@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 500" width="960" height="500" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6e7781"/></marker>
+<marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/></marker>
+<marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#cf222e"/></marker>
+<style>
+.lane{fill:#fbfcfd;stroke:#d0d7de;stroke-dasharray:5 4} .box{fill:#f6f7f9;stroke:#d0d7de} .key{fill:#e8f1fc;stroke:#1a6fd1;stroke-width:1.5}
+.warm{fill:#fff8e1;stroke:#bf8700;stroke-width:1.3} .bad{fill:#fff0f0;stroke:#cf222e;stroke-dasharray:4 3} .ok{fill:#eaf7ed;stroke:#1f883d}
+.t{font-size:13px;font-weight:600;fill:#1f2328} .s{font-size:11.5px;fill:#57606a} .h{font-size:12.5px;font-weight:600;fill:#57606a}
+.la{stroke:#6e7781;stroke-width:1.3;fill:none;marker-end:url(#a)} .lb{stroke:#1a6fd1;stroke-width:1.6;fill:none;marker-end:url(#b)} .lr{stroke:#cf222e;stroke-width:1.4;fill:none;marker-end:url(#r);stroke-dasharray:5 3}
+.life{stroke:#d0d7de;stroke-dasharray:4 4}
+</style></defs>
+<rect width="960" height="500" fill="#fff"/>
+
+<rect class="lane" x="10" y="10" width="940" height="86" rx="8"/>
+<text class="h" x="22" y="29">谁在用 srt/</text>
+<rect class="box" x="24" y="38" width="212" height="48" rx="6"/>
+<text class="t" x="130.0" y="58.0" text-anchor="middle">server/main.cpp</text>
+<text class="s" x="130.0" y="75.0" text-anchor="middle">UDP 9000 监听</text>
+<rect class="box" x="256" y="38" width="212" height="48" rx="6"/>
+<text class="t" x="362.0" y="58.0" text-anchor="middle">api/mk_common.cpp</text>
+<text class="s" x="362.0" y="75.0" text-anchor="middle">mk_srt_server_start</text>
+<rect class="box" x="488" y="38" width="212" height="48" rx="6"/>
+<text class="t" x="594.0" y="58.0" text-anchor="middle">PlayerBase</text>
+<text class="s" x="594.0" y="75.0" text-anchor="middle">srt:// 拉流</text>
+<rect class="box" x="720" y="38" width="212" height="48" rx="6"/>
+<text class="t" x="826.0" y="58.0" text-anchor="middle">PusherBase</text>
+<text class="s" x="826.0" y="75.0" text-anchor="middle">srt:// 推流</text>
+<rect class="lane" x="10" y="122" width="456" height="206" rx="8"/>
+<text class="h" x="22" y="141">服务端（listener）</text>
+<rect class="lane" x="494" y="122" width="456" height="206" rx="8"/>
+<text class="h" x="506" y="141">客户端（caller）</text>
+<rect class="box" x="30" y="152" width="190" height="56" rx="6"/>
+<text class="t" x="125.0" y="176.0" text-anchor="middle">SrtSession</text>
+<text class="s" x="125.0" y="193.0" text-anchor="middle">每个对端地址一个</text>
+<rect class="box" x="256" y="152" width="194" height="56" rx="6"/>
+<text class="t" x="353.0" y="176.0" text-anchor="middle">SrtTransportManager</text>
+<text class="s" x="353.0" y="193.0" text-anchor="middle">socket id / cookie → 连接</text>
+<rect class="key" x="30" y="250" width="190" height="64" rx="6"/>
+<text class="t" x="125.0" y="278.0" text-anchor="middle">SrtTransport</text>
+<text class="s" x="125.0" y="295.0" text-anchor="middle">握手 · ACK/NAK · 重传</text>
+<rect class="key" x="256" y="250" width="194" height="64" rx="6"/>
+<text class="t" x="353.0" y="278.0" text-anchor="middle">SrtTransportImp</text>
+<text class="s" x="353.0" y="295.0" text-anchor="middle">StreamID · 鉴权 · 接媒体源</text>
+<rect class="box" x="514" y="152" width="200" height="56" rx="6"/>
+<text class="t" x="614.0" y="176.0" text-anchor="middle">SrtPlayerImp</text>
+<text class="s" x="614.0" y="193.0" text-anchor="middle">收 TS → 解复用</text>
+<rect class="box" x="734" y="152" width="200" height="56" rx="6"/>
+<text class="t" x="834.0" y="176.0" text-anchor="middle">SrtPusherImp</text>
+<text class="s" x="834.0" y="193.0" text-anchor="middle">读 TS 源 → 发送</text>
+<rect class="key" x="514" y="250" width="420" height="64" rx="6"/>
+<text class="t" x="724.0" y="278.0" text-anchor="middle">SrtCaller</text>
+<text class="s" x="724.0" y="295.0" text-anchor="middle">主动握手 · ACK/NAK · 重传（独立实现，未复用 SrtTransport）</text>
+<path class="la" d="M190,86 L190,150"/>
+<path class="la" d="M362,86 L212,150"/>
+<path class="la" d="M660,86 L660,150"/>
+<path class="la" d="M826,86 L834,150"/>
+<path class="lb" d="M125,208 L125,248"/>
+<path class="la" d="M256,282 L222,282"/>
+<text class="s" x="239" y="274" text-anchor="middle">继承</text>
+<path class="la" d="M220,180 L254,180"/>
+<text class="s" x="237" y="172" text-anchor="middle">查找</text>
+<path class="la" d="M614,208 L614,248"/>
+<path class="la" d="M834,208 L834,248"/>
+<text class="s" x="622" y="232">继承</text>
+<text class="s" x="842" y="232">继承</text>
+<rect class="lane" x="10" y="354" width="940" height="66" rx="8"/>
+<text class="h" x="22" y="373">两边共用的零件</text>
+<rect class="box" x="150" y="368" width="150" height="40" rx="6"/>
+<text class="t" x="225.0" y="392.5" text-anchor="middle">Packet · HSExt · Ack</text>
+<rect class="box" x="310" y="368" width="150" height="40" rx="6"/>
+<text class="t" x="385.0" y="392.5" text-anchor="middle">PacketRecvQueue</text>
+<rect class="box" x="470" y="368" width="150" height="40" rx="6"/>
+<text class="t" x="545.0" y="392.5" text-anchor="middle">PacketSendQueue</text>
+<rect class="box" x="630" y="368" width="150" height="40" rx="6"/>
+<text class="t" x="705.0" y="392.5" text-anchor="middle">Crypto</text>
+<rect class="box" x="790" y="368" width="150" height="40" rx="6"/>
+<text class="t" x="865.0" y="392.5" text-anchor="middle">Statistic</text>
+<path class="la" d="M125,314 L125,352"/>
+<path class="la" d="M724,314 L724,352"/>
+<rect class="warm" x="10" y="444" width="940" height="42" rx="6"/>
+<text class="t" x="480.0" y="469.5" text-anchor="middle">ZLToolKit：Socket · UdpServer · EventPoller（epoll）· Timer · ResourcePool</text>
+<path class="la" d="M480,420 L480,442"/>
+</svg>

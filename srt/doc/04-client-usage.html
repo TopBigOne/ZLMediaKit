@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>04 使用流程（二）：zl 当客户端、C API 与排错 · zl srt 导读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+
+<h1>04 使用流程（二）：zl 当客户端、C API 与排错</h1>
+<div class="page-meta">对应代码：当前工作区（<code>41aa5e45</code> 及未提交改动）· 涉及文件：<code>server/WebApi.cpp</code>、<code>src/Player/</code>、<code>src/Pusher/</code>、<code>srt/SrtCaller.cpp</code>、<code>api/source/mk_common.cpp</code></div>
+
+<p class="lead">zl 也能主动出击：从别的 SRT 服务器拉流过来分发，或把本地流用 SRT 推出去。上层代码不直接接触 <code>srt/</code>，只要 URL 以 <code>srt://</code> 开头，工厂函数就会选到它。</p>
+
+<h2>一、怎么选到 SRT</h2>
+<div class="code-title"><a class="src" data-path="src/Player/PlayerBase.cpp" data-line="84"></a> 拉流工厂</div>
+<pre><code>#ifdef ENABLE_SRT
+    if (strcasecmp("srt", prefix.data()) == 0) {
+        return PlayerBase::Ptr(new SrtPlayerImp(poller), release_func);
+    }
+#endif<span class="c">//ENABLE_SRT</span></code></pre>
+<div class="code-title"><a class="src" data-path="src/Pusher/PusherBase.cpp" data-line="92"></a> 推流工厂</div>
+<pre><code>#ifdef ENABLE_SRT
+    if (strcasecmp("srt", prefix.data()) == 0) {
+        return PusherBase::Ptr(new SrtPusherImp(poller, std::dynamic_pointer_cast&lt;TSMediaSource&gt;(src)), release_func);
+    }
+#endif<span class="c">//ENABLE_SRT</span></code></pre>
+
+<h2>二、拉流代理</h2>
+<pre>curl -G 'http://zl的IP:端口/index/api/addStreamProxy' \
+  -d secret=你的secret -d vhost=__defaultVhost__ -d app=proxy -d stream=s1 \
+  --data-urlencode 'url=srt://对端IP:9000?streamid=#!::r=live/test'</pre>
+<p>URL 里有 <code>#</code>、<code>?</code>、<code>,</code>，一定要做 URL 编码，用 <code>--data-urlencode</code> 最省事。成功返回 <code>key</code>，之后可用 <code>rtsp://zl的IP/proxy/s1</code> 等地址播放。</p>
+<figure class="svg-fig"><img src="assets/svg/04-caller.svg" alt="图 1 · addStreamProxy 从请求到返回"><figcaption>图 1 · addStreamProxy 从请求到返回</figcaption></figure>
+<ol class="steps">
+<li><b>创建代理</b>：API 把请求参数全部拷给播放器，所以 <code>latency</code>、<code>passPhrase</code> 可以直接写在 API 参数里。
+<div class="code-title"><a class="src" data-path="server/WebApi.cpp" data-line="677"></a> 参数透传</div>
+<pre><code>for (auto &amp;pr : args) {
+    (*player)[pr.first] = pr.second;
+}
+
+if (timeout_sec &gt; 0.1f) {
+    <span class="c">// 播放握手超时时间</span>
+    (*player)[Client::kTimeoutMS] = timeout_sec * 1000;
+}</code></pre></li>
+<li><b>连接</b>：解析域名，绑定随机端口，开始握手。
+<div class="code-title"><a class="src" data-path="srt/SrtCaller.cpp" data-line="87"></a> onConnect</div>
+<pre><code>_socket = Socket::createSocket(_poller, false);
+_socket-&gt;bindUdpSock(0, _url._addr.ss_family == AF_INET ? "0.0.0.0" : "::");
+_socket-&gt;bindPeerAddr((struct sockaddr *)&amp;_url._addr, 0, true);
+
+weak_ptr&lt;SrtCaller&gt; weak_self = shared_from_this();
+_socket-&gt;setOnRead([weak_self](const Buffer::Ptr &amp;buf, struct sockaddr *addr, int addr_len) mutable {
+    auto strong_self = weak_self.lock();
+    if (!strong_self) {
+        return;
+    }
+    strong_self-&gt;inputSockData((uint8_t*)buf-&gt;data(), buf-&gt;size(), addr);
+});
+
+doHandshake();</code></pre></li>
+<li><b>握手</b>：发 INDUCTION，收到 cookie 后发 CONCLUSION，每 200ms 重发直到成功。</li>
+<li><b>收数据</b>：TS 解码后先进 <code>HlsDemuxer</code>，它按时间戳平滑输出，弥补了接收队列不做定时交付这一点。
+<div class="code-title"><a class="src" data-path="srt/SrtPlayer.cpp" data-line="166"></a> TS → 解码 → 平滑输出</div>
+<pre><code>if (!_demuxer) {
+    auto demuxer = std::make_shared&lt;HlsDemuxer&gt;();
+    demuxer-&gt;start(getPoller(), this);
+    _demuxer = std::move(demuxer);
+}
+
+if (!_decoder &amp;&amp; _demuxer) {
+    _decoder = DecoderImp::createDecoder(DecoderImp::decoder_ts, _demuxer.get());
+}
+
+if (_decoder &amp;&amp; _demuxer) {
+    _decoder-&gt;input(reinterpret_cast&lt;const uint8_t *&gt;(pkt-&gt;payloadData()), pkt-&gt;payloadSize());
+}</code></pre></li>
+<li><b>成功的时机</b>：不是握手成功，而是<b>解析出音视频轨道</b>之后（<a class="src" data-path="srt/SrtPlayer.cpp" data-line="154"></a>）。握手通了但没有数据，API 不会立即返回成功。</li>
+<li><b>对外提供</b>：<code>PlayerProxy</code> 建 Muxer（<a class="src" data-path="src/Player/PlayerProxy.cpp" data-line="415"></a>），断线会自动重连。</li></ol>
+
+<h2>三、推流代理</h2>
+<pre>curl -G 'http://zl的IP:端口/index/api/addStreamPusherProxy' \
+  -d secret=你的secret -d schema=ts -d vhost=__defaultVhost__ -d app=live -d stream=test \
+  --data-urlencode 'dst_url=srt://对端IP:9000?streamid=#!::r=live/copy,m=publish'</pre>
+<ul><li><b><code>schema</code> 必须是 <code>ts</code></b>，因为 SRT 只发 TS，其他类型会被拒绝：
+<div class="code-title"><a class="src" data-path="src/Pusher/PusherBase.cpp" data-line="45"></a> 检查源类型</div>
+<pre><code>if (strcasecmp("srt", prefix.data()) == 0) {
+    auto ts_src = std::dynamic_pointer_cast&lt;TSMediaSource&gt;(src);
+    if (!ts_src) {
+        return false;
+    }
+}</code></pre></li>
+<li>目标 URL 别忘了 <code>m=publish</code>，否则对端会当成播放。</li>
+<li>握手成功后，挂到 TS 源上读数据并发送（<a class="src" data-path="srt/SrtPusher.cpp" data-line="92"></a>），和服务端播放是同一个思路。</li></ul>
+<div class="callout tip"><p class="title">实测</p><p>拉流代理和推流代理都用上面的命令，在本机让 zl 连自己跑通：分别出现了 <code>proxy/s1</code>（来源 pull）和 <code>live/copy</code>（来源 srt_push）。</p></div>
+
+<h3>客户端参数</h3>
+<table><tr><th>参数</th><th>默认</th><th>说明</th></tr>
+<tr><td><code>timeout_sec</code></td><td>10 秒</td><td>握手超时，也是之后没收到数据的超时。每隔一半时间查一次</td></tr>
+<tr><td><code>latency</code></td><td>0</td><td>毫秒。0 表示按 RTT 自动估算（<a class="src" data-path="srt/SrtCaller.cpp" data-line="339"></a>）</td></tr>
+<tr><td><code>passPhrase</code></td><td>空</td><td>对端口令，注意 P 大写（<a class="src" data-path="src/Common/config.cpp" data-line="429"></a>）</td></tr></table>
+<div class="callout warn"><p><code>latency</code>、<code>passphrase</code> 写在 <code>srt://</code> URL 里<b>不起作用</b>：<code>SrtUrl::parse</code> 只读取 <code>streamid</code>（<a class="src" data-path="srt/SrtCaller.cpp" data-line="45"></a>）。要写成 API 参数。</p></div>
+
+<h2>四、在自己的程序里用</h2>
+<h3>C API：启动 SRT 服务</h3>
+<div class="code-title"><a class="src" data-path="api/source/mk_common.cpp" data-line="346"></a> mk_srt_server_start 和 MediaServer 做的是同一件事</div>
+<pre><code>srtServer = std::make_shared&lt;UdpServer&gt;();
+srtServer-&gt;setOnCreateSocket([](const EventPoller::Ptr &amp;poller, const Buffer::Ptr &amp;buf, struct sockaddr *, int) {
+    if (!buf) {
+        return Socket::createSocket(poller, false);
+    }
+    auto new_poller = SRT::SrtSession::queryPoller(buf);
+    if (!new_poller) {
+        <span class="c">// 握手第一阶段</span>
+        return Socket::createSocket(poller, false);
+    }
+    return Socket::createSocket(new_poller, false);
+});
+srtServer-&gt;start&lt;SRT::SrtSession&gt;(port);
+return srtServer-&gt;getPort();</code></pre>
+<pre>mk_env_init2(...);            // 先初始化 zl
+mk_srt_server_start(9000);    // 返回实际端口，0 表示失败</pre>
+<p>现成例子见 <a class="src" data-path="api/tests/server.c" data-line="596"></a>。</p>
+<h3>C++：拉一路 SRT</h3>
+<pre>auto player = std::make_shared&lt;MediaPlayer&gt;();
+(*player)[Client::kLatency] = 200;            // 毫秒
+player-&gt;setOnPlayResult([](const SockException &amp;ex) {
+    // ex 为空表示成功，此时可以 getTracks() 取轨道、加 delegate 收帧
+});
+player-&gt;play("srt://1.2.3.4:9000?streamid=#!::r=live/test");</pre>
+<p>把 URL 换成 <code>rtsp://</code> 也是同样写法，这就是工厂模式的好处。这段是用法示意，未单独编译。</p>
+
+<h2>五、排错</h2>
+<p>很多关键日志是 Trace 级别，排查时用 <code>MediaServer -l 0</code> 启动。</p>
+<table><tr><th>现象 / 日志</th><th>原因</th><th>处理</th></tr>
+<tr><td>没有 <code>Induction from</code></td><td>包没到 zl</td><td>查 UDP 端口、防火墙、IP</td></tr>
+<tr><td><code>stream id not vaild</code></td><td>Stream ID 格式错</td><td>以 <code>#!::</code> 开头，<code>r</code> 至少两段</td></tr>
+<tr><td><code>Password required or unexpected</code></td><td>一边有口令、一边没有</td><td>统一口令设置</td></tr>
+<tr><td><code>Incorrect passphrase</code></td><td>口令不同</td><td>核对口令</td></tr>
+<tr><td>推流却被当成播放</td><td>漏了 <code>m=publish</code></td><td>补上</td></tr>
+<tr><td><code>未找到该流</code></td><td>没有 ts 源</td><td>确认流在线、<code>enable_ts=1</code></td></tr>
+<tr><td><code>禁止 srt 推流</code></td><td>hook 拒绝</td><td>查 <code>on_publish</code> 返回</td></tr>
+<tr><td><code>cached frame ... too much</code></td><td>hook 回复太慢</td><td>让 hook 尽快返回</td></tr>
+<tr><td>频繁 <code>pkt lost</code>、花屏</td><td>重传来不及</td><td>加大 latency；查内核 UDP 丢包；降码率</td></tr>
+<tr><td><code>media source (schema) and  push url not match</code></td><td>推流代理的 schema 不对</td><td>改成 <code>schema=ts</code></td></tr></table>
+
+</main>
+</body>
+</html>

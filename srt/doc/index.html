@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>总览：srt 的代码都干了什么 · zl srt 导读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+
+<h1>总览：srt 的代码都干了什么</h1>
+<div class="page-meta">对应代码：当前工作区（<code>41aa5e45</code> 及未提交改动）· 涉及目录：<code>srt/</code></div>
+
+<p class="lead">一句话：<b><code>srt/</code> 是 zl 自己写的一份 SRT 协议实现（没有用 libsrt），负责在 UDP 上可靠地收发 MPEG-TS。</b>别人可以用 SRT 把流推给 zl、从 zl 拉流；zl 也能主动去别的 SRT 服务器拉流或推流。</p>
+<p>它做六件事：<b>握手建连</b>、<b>收包排序</b>、<b>丢包重传</b>、<b>可选加密</b>、<b>把 TS 接进 zl 的媒体源</b>、<b>作为客户端连别人</b>。下面逐个讲。</p>
+
+<h2>代码分层</h2>
+<figure class="svg-fig"><img src="assets/svg/00-layers.svg" alt="图 1 · 左边是服务端，右边是客户端，两套状态机各写各的，共用下面的报文、队列、加密零件"><figcaption>图 1 · 左边是服务端，右边是客户端，两套状态机各写各的，共用下面的报文、队列、加密零件</figcaption></figure>
+<table><tr><th>文件</th><th>干什么</th></tr>
+<tr><td><code>SrtSession</code></td><td>UDP 会话。首包时找到对应的连接，之后只转交数据</td></tr>
+<tr><td><code>SrtTransport</code></td><td>服务端协议主体：握手、ACK / NAK、重传、超时。配置默认值也在这里</td></tr>
+<tr><td><code>SrtTransportImp</code></td><td>服务端业务：解析 Stream ID、鉴权、推流进 Muxer、播放读 TS 源</td></tr>
+<tr><td><code>SrtCaller</code></td><td>客户端协议主体；<code>SrtPlayer</code> / <code>SrtPusher</code> 在它上面实现拉流和推流</td></tr>
+<tr><td><code>Packet</code>、<code>HSExt</code>、<code>Ack</code></td><td>报文编解码</td></tr>
+<tr><td><code>PacketQueue</code>、<code>PacketSendQueue</code></td><td>接收队列（排序、找缺口）、发送队列（留着等重传）</td></tr>
+<tr><td><code>Crypto</code></td><td>口令派生密钥、AES-CTR 加解密，依赖 OpenSSL</td></tr>
+<tr><td><code>Statistic</code></td><td>估算收包速率和链路容量，填进 ACK</td></tr>
+<tr><td><code>NackContext</code></td><td>没有启用，成员已被注释掉（<a class="src" data-path="srt/SrtTransport.hpp" data-line="138"></a>）</td></tr></table>
+
+<h2>一、握手建连</h2>
+<figure class="svg-fig"><img src="assets/svg/00-handshake.svg" alt="图 2 · 两来两回：第一轮拿 cookie，第二轮协商延迟、流名和加密"><figcaption>图 2 · 两来两回：第一轮拿 cookie，第二轮协商延迟、流名和加密</figcaption></figure>
+<ul>
+<li><b>第一轮 INDUCTION</b>：zl 新建连接对象，用对端地址算出一个 cookie 发回去，并每 200ms 重发一次，防止应答丢失（<a class="src" data-path="srt/SrtTransport.cpp" data-line="217"></a>）。</li>
+<li><b>第二轮 CONCLUSION</b>：客户端带上 cookie、延迟、Stream ID 和密钥材料。zl 协商完就建好收发队列。</li></ul>
+<p>延迟怎么定：两轮握手的间隔约等于一个 RTT，乘以 <code>latencyMul</code>（默认 4），至少 120ms，再和对端要求取大值。</p>
+<div class="code-title"><a class="src" data-path="srt/SrtTransport.cpp" data-line="235"></a> 握手间隔当作 RTT，估算延迟</div>
+<pre><code>uint32_t srt_flag = 0xbf;
+uint16_t delay = DurationCountMicroseconds(_now - _induction_ts) * getLatencyMul() / 1000;
+if (delay &lt;= 120) {
+    delay = 120;
+}</code></pre>
+<div class="code-title"><a class="src" data-path="srt/SrtTransport.cpp" data-line="255"></a> 和对端要求取大值</div>
+<pre><code>if (req) {
+    if (req-&gt;srt_flag != srt_flag) {
+        WarnL &lt;&lt; "  flag " &lt;&lt; req-&gt;srt_flag;
+    }
+    srt_flag = req-&gt;srt_flag;
+    delay = delay &lt;= req-&gt;recv_tsbpd_delay ? req-&gt;recv_tsbpd_delay : delay;
+}</code></pre>
+<p>Stream ID 决定“推还是拉、哪条流”，格式是 <code>#!::r=应用/流名,m=publish</code>。没有 <code>m=publish</code> 就当作播放。</p>
+
+<h2>二、收包排序与丢包重传</h2>
+<figure class="svg-fig"><img src="assets/svg/00-arq.svg" alt="图 3 · 接收端发现缺口就报 NAK，发送端从队列里找出来重发"><figcaption>图 3 · 接收端发现缺口就报 NAK，发送端从队列里找出来重发</figcaption></figure>
+<p>接收队列的规则很简单：<b>连续的包马上交付；有缺口就等；等超过 latency 就跳过。</b></p>
+<div class="code-title"><a class="src" data-path="srt/PacketQueue.cpp" data-line="263"></a> 插入 → 连续交付 → 超时跳过</div>
+<pre><code>tryInsertPkt(pkt);
+
+DataPacket::Ptr it = _pkt_buf[_start];
+while (it) {
+    out.push_back(it);
+    _size--;
+    _pkt_buf[_start] = nullptr;
+    _pkt_expected_seq = genExpectedSeq(_pkt_expected_seq + 1);
+    _start = (_start + 1) % _pkt_cap;
+    it = _pkt_buf[_start];
+}
+while (timeLatency() &gt; _pkt_latency &amp;&amp; TLPKTDrop()) {
+    it = _pkt_buf[_start];
+    if (it) {
+        _pkt_buf[_start] = nullptr;
+        out.push_back(it);
+        _size--;
+    }
+    _pkt_expected_seq = genExpectedSeq(_pkt_expected_seq + 1);
+    _start = (_start + 1) % _pkt_cap;
+}
+return true;</code></pre>
+<p>反馈在每次收到包时顺便检查：缺口按 RTT 间隔报 NAK，进度每 10ms 报一次 ACK。</p>
+<div class="code-title"><a class="src" data-path="srt/SrtTransport.cpp" data-line="510"></a> NAK 与 ACK 的发送时机</div>
+<pre><code>auto nak_interval = (_rtt + _rtt_variance * 4) / 2;
+if (nak_interval &lt;= 20 * 1000) {
+    nak_interval = 20 * 1000;
+}
+if (_nak_ticker.elapsedTime(_now) &gt; nak_interval) {
+    auto lost = _recv_buf-&gt;getLostSeq();
+    if (!lost.empty()) {
+        sendNAKPacket(lost);
+    }
+    _nak_ticker.resetTime(_now);
+}
+
+if (_ack_ticker.elapsedTime(_now) &gt; 10 * 1000) {
+    _light_ack_pkt_count = 0;
+    _ack_ticker.resetTime(_now);
+    <span class="c">// send a ack per 10 ms for receiver</span>
+    if(_last_ack_pkt_seq != _recv_buf-&gt;getExpectedSeq()){
+        <span class="c">//TraceL&lt;&lt;"send a ack packet";</span>
+        sendACKPacket();</code></pre>
+<p>发送端收到 NAK 后，从发送队列找包、置重传标志再发；已经被淘汰的，就发 DROPREQ 告诉对端别等了。</p>
+<div class="code-title"><a class="src" data-path="srt/SrtTransport.cpp" data-line="453"></a> 重传，或通知对端放弃</div>
+<pre><code>auto re_list = _send_buf-&gt;findPacketBySeq(it.first, it.second - 1);
+for (auto&amp; pkt : re_list) {
+    pkt-&gt;R = 1;
+    pkt-&gt;storeToHeader();
+    sendPacket(pkt, flush);
+    empty = false;
+}
+if (empty) {
+    sendMsgDropReq(it.first, it.second - 1);
+}</code></pre>
+<div class="callout tip"><p class="title">实测</p><p>本机用 libsrt 1.5.4 从 zl 拉流 7 秒，中间人为丢掉 38 个数据包（约 5%）：对端发来 33 个 NAK，zl 重传 37 个包，另发 1 个 DROPREQ。</p></div>
+
+<h2>三、可选加密</h2>
+<ol><li>口令经 PBKDF2 派生出 KEK（<a class="src" data-path="srt/Crypto.cpp" data-line="338"></a>）。</li>
+<li>真正加密数据的密钥 SEK 是随机数，用 KEK 包起来，在握手里交换。</li>
+<li>每个包用 AES-CTR 加密，IV 由盐和包序号算出（<a class="src" data-path="srt/Crypto.cpp" data-line="347"></a>），所以乱序到达也能独立解密。</li>
+<li>发满 2<sup>25</sup> 个包换一次密钥，提前 4000 个包通知对端（<a class="src" data-path="srt/Crypto.hpp" data-line="82"></a>）。</li></ol>
+<p>双方必须一致：一边有口令、一边没有，或口令不同，握手都会被拒绝。</p>
+
+<h2>四、接进 zl 的媒体源</h2>
+<p>SRT 只管运输 TS，不关心编码。收到的 TS 交给 <code>DecoderImp</code> 解出音视频帧，再进 <code>MultiMediaSourceMuxer</code>，于是 RTSP、RTMP、HLS、WebRTC 等都能播。反过来，播放时直接读 <code>ts</code> 源的数据发出去。详细流程见 <a href="03-server-usage.html">03</a>。</p>
+
+<h2>五、作为客户端</h2>
+<p><code>SrtCaller</code> 主动发起握手，拉流用 <code>SrtPlayerImp</code>，推流用 <code>SrtPusherImp</code>。它和 <code>SrtTransport</code> 有大段相似代码，<b>改协议逻辑时两边都要看</b>。详细流程见 <a href="04-client-usage.html">04</a>。</p>
+
+<h2>和标准 SRT 的差异</h2>
+<table><tr><th>现象</th><th>说明</th></tr>
+<tr><td>不按时间平滑交付</td><td>标准实现按“时间戳 + 延迟”定时交付；zl 收到连续包就立刻交付，latency 只决定缺口最多等多久</td></tr>
+<tr><td>light ACK 不会触发</td><td>计数每次都被清零（<a class="src" data-path="srt/SrtTransport.cpp" data-line="540"></a>），到不了 64。常规 ACK 正常，不影响使用</td></tr>
+<tr><td>RTT 平滑权重相反</td><td>新样本占 7/8（<a class="src" data-path="srt/SrtTransport.cpp" data-line="601"></a>），草案是旧值占 7/8，所以 RTT 跟得快、抖得也大</td></tr>
+<tr><td>没有拥塞控制和 FEC</td><td>源有多快就发多快；带宽不够时要靠降码率解决</td></tr>
+<tr><td>客户端初始序号固定为 0</td><td>随机生成的代码被注释了（<a class="src" data-path="srt/SrtCaller.cpp" data-line="69"></a>）</td></tr></table>
+
+<h2>怎么读这套文档</h2>
+<div class="cards">
+<a class="card" href="01-linux-network.html"><div class="card-title">01 Linux 技术点：网络 IO</div><p>UDP socket、端口复用、epoll、批量收发</p></a>
+<a class="card" href="02-linux-thread-time.html"><div class="card-title">02 Linux 技术点：线程与时间</div><p>绑核、管道唤醒、定时器、时钟、锁</p></a>
+<a class="card" href="03-server-usage.html"><div class="card-title">03 使用流程：zl 当服务端</div><p>启动、推流、播放、断开</p></a>
+<a class="card" href="04-client-usage.html"><div class="card-title">04 使用流程：zl 当客户端</div><p>拉流代理、推流代理、C API、排错</p></a></div>
+<p>想要一页看完的版本，见 <a href="../../src/doc/10-srt.html">src/doc 的 10 SRT</a>。</p>
+
+</main>
+</body>
+</html>

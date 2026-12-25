@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6e7781"/></marker>
+<marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/></marker>
+<marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#cf222e"/></marker>
+<style>
+.lane{fill:#fbfcfd;stroke:#d0d7de;stroke-dasharray:5 4} .box{fill:#f6f7f9;stroke:#d0d7de} .key{fill:#e8f1fc;stroke:#1a6fd1;stroke-width:1.5}
+.warm{fill:#fff8e1;stroke:#bf8700;stroke-width:1.3} .bad{fill:#fff0f0;stroke:#cf222e;stroke-dasharray:4 3} .ok{fill:#eaf7ed;stroke:#1f883d}
+.t{font-size:13px;font-weight:600;fill:#1f2328} .s{font-size:11.5px;fill:#57606a} .h{font-size:12.5px;font-weight:600;fill:#57606a}
+.la{stroke:#6e7781;stroke-width:1.3;fill:none;marker-end:url(#a)} .lb{stroke:#1a6fd1;stroke-width:1.6;fill:none;marker-end:url(#b)} .lr{stroke:#cf222e;stroke-width:1.4;fill:none;marker-end:url(#r);stroke-dasharray:5 3}
+.life{stroke:#d0d7de;stroke-dasharray:4 4}
+</style></defs>
+<rect width="960" height="420" fill="#fff"/>
+
+<rect class="lane" x="10" y="10" width="940" height="96" rx="8"/>
+<text class="h" x="22" y="29">一个 EventPoller 线程的循环</text>
+<rect class="box" x="30" y="40" width="200" height="52" rx="6"/>
+<text class="t" x="130.0" y="62.0" text-anchor="middle">getMinDelay</text>
+<text class="s" x="130.0" y="79.0" text-anchor="middle">跑到期定时器，算超时</text>
+<path class="la" d="M230,66 L260,66"/>
+<rect class="key" x="262" y="40" width="200" height="52" rx="6"/>
+<text class="t" x="362.0" y="62.0" text-anchor="middle">epoll_wait</text>
+<text class="s" x="362.0" y="79.0" text-anchor="middle">最多睡到下个定时器</text>
+<path class="la" d="M462,66 L492,66"/>
+<rect class="box" x="494" y="40" width="200" height="52" rx="6"/>
+<text class="t" x="594.0" y="62.0" text-anchor="middle">按 fd 查回调</text>
+<text class="s" x="594.0" y="79.0" text-anchor="middle">_event_map</text>
+<path class="la" d="M694,66 L724,66"/>
+<rect class="box" x="726" y="40" width="200" height="52" rx="6"/>
+<text class="t" x="826.0" y="62.0" text-anchor="middle">执行回调</text>
+<text class="s" x="826.0" y="79.0" text-anchor="middle">不能阻塞</text>
+<path class="la" d="M826,92 L826,118 L130,118 L130,94"/>
+<rect class="lane" x="10" y="136" width="300" height="270" rx="8"/>
+<text class="h" x="22" y="155">EPOLLIN：收</text>
+<rect class="lane" x="330" y="136" width="300" height="270" rx="8"/>
+<text class="h" x="342" y="155">EPOLLOUT：发</text>
+<rect class="lane" x="650" y="136" width="300" height="270" rx="8"/>
+<text class="h" x="662" y="155">管道可读：跨线程任务</text>
+<rect class="key" x="30" y="166" width="260" height="56" rx="6"/>
+<text class="t" x="160.0" y="190.0" text-anchor="middle">recvmmsg</text>
+<text class="s" x="160.0" y="207.0" text-anchor="middle">一次最多 32 个包</text>
+<rect class="box" x="30" y="246" width="260" height="56" rx="6"/>
+<text class="t" x="160.0" y="270.0" text-anchor="middle">逐包 onRecv</text>
+<text class="s" x="160.0" y="287.0" text-anchor="middle">→ SrtTransport::inputSockData</text>
+<path class="la" d="M160,222 L160,244"/>
+<rect class="warm" x="30" y="326" width="260" height="56" rx="6"/>
+<text class="t" x="160.0" y="350.0" text-anchor="middle">再收，直到 EAGAIN</text>
+<text class="s" x="160.0" y="367.0" text-anchor="middle">边沿触发必须读空</text>
+<path class="la" d="M160,302 L160,324"/>
+<rect class="key" x="350" y="166" width="260" height="56" rx="6"/>
+<text class="t" x="480.0" y="190.0" text-anchor="middle">sendmmsg</text>
+<text class="s" x="480.0" y="207.0" text-anchor="middle">一次发出攒下的多个包</text>
+<rect class="warm" x="350" y="246" width="260" height="56" rx="6"/>
+<text class="t" x="480.0" y="270.0" text-anchor="middle">内核缓冲满 → EAGAIN</text>
+<text class="s" x="480.0" y="287.0" text-anchor="middle">剩余留在用户态队列</text>
+<path class="la" d="M480,222 L480,244"/>
+<rect class="box" x="350" y="326" width="260" height="56" rx="6"/>
+<text class="t" x="480.0" y="350.0" text-anchor="middle">监听 EPOLLOUT</text>
+<text class="s" x="480.0" y="367.0" text-anchor="middle">可写后继续，发完取消</text>
+<path class="la" d="M480,302 L480,324"/>
+<rect class="box" x="670" y="166" width="260" height="56" rx="6"/>
+<text class="t" x="800.0" y="190.0" text-anchor="middle">async(task)</text>
+<text class="s" x="800.0" y="207.0" text-anchor="middle">任务入队 + 写 1 字节管道</text>
+<rect class="key" x="670" y="246" width="260" height="56" rx="6"/>
+<text class="t" x="800.0" y="270.0" text-anchor="middle">epoll_wait 被唤醒</text>
+<text class="s" x="800.0" y="287.0" text-anchor="middle">读空管道，取出整个队列</text>
+<path class="la" d="M800,222 L800,244"/>
+<rect class="box" x="670" y="326" width="260" height="56" rx="6"/>
+<text class="t" x="800.0" y="350.0" text-anchor="middle">在本线程依次执行</text>
+<text class="s" x="800.0" y="367.0" text-anchor="middle">所以连接状态不用加锁</text>
+<path class="la" d="M800,302 L800,324"/>
+</svg>

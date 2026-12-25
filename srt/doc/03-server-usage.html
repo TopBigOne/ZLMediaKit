@@ -1,0 +1,165 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>03 使用流程（一）：zl 当服务端 · zl srt 导读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+
+<h1>03 使用流程（一）：zl 当服务端</h1>
+<div class="page-meta">对应代码：当前工作区（<code>41aa5e45</code> 及未提交改动）· 涉及文件：<code>server/main.cpp</code>、<code>srt/SrtSession.cpp</code>、<code>srt/SrtTransportImp.cpp</code>、<code>src/TS/</code></div>
+
+<p class="lead">最常见的用法：zl 监听 UDP 9000，别人用 ffmpeg / OBS 推上来，或用 ffplay / VLC 拉走。本篇从启动讲到断开，每一步对应到代码。</p>
+
+<h2>一、先跑起来</h2>
+<pre># 推流（URL 用单引号，防止 shell 处理 # 和 !）
+ffmpeg -re -stream_loop -1 -i test.ts -c copy -f mpegts \
+  'srt://zl的IP:9000?streamid=#!::r=live/test,m=publish'
+
+# 播放
+ffplay 'srt://zl的IP:9000?streamid=#!::r=live/test'
+
+# 看有没有推上来
+curl 'http://zl的IP:端口/index/api/getMediaList?secret=你的secret&amp;schema=ts'</pre>
+<p>要求 ffmpeg 编译时带了 libsrt，用 <code>ffmpeg -protocols | grep -w srt</code> 确认（注意别和 <code>srtp</code> 混淆）。没有的话，可以让 ffmpeg 发 UDP，再用 libsrt 自带的工具转成 SRT，本文的实测就是这么做的：</p>
+<pre>srt-live-transmit -c:1316 'udp://127.0.0.1:19100' \
+  'srt://127.0.0.1:9000?streamid=%23!::r=live/test,m=publish'
+ffmpeg -re -stream_loop -1 -i test.ts -c copy -f mpegts 'udp://127.0.0.1:19100?pkt_size=1316'</pre>
+<h3>Stream ID 写法</h3>
+<table><tr><th>键</th><th>含义</th><th>例子</th></tr>
+<tr><td><code>r</code></td><td>应用/流名，必填，只取前两段</td><td><code>r=live/test</code></td></tr>
+<tr><td><code>m</code></td><td>等于 <code>publish</code> 是推流，其他都是播放</td><td><code>m=publish</code></td></tr>
+<tr><td><code>h</code></td><td>虚拟主机，可省略</td><td><code>h=__defaultVhost__</code></td></tr>
+<tr><td>其他</td><td>原样传给鉴权 hook</td><td><code>token=abc</code></td></tr></table>
+<p>必须以 <code>#!::</code> 开头，否则握手后立刻断开（<a class="src" data-path="srt/SrtTransportImp.cpp" data-line="80"></a>）。</p>
+
+<h2>二、启动监听</h2>
+<div class="code-title"><a class="src" data-path="server/main.cpp" data-line="403"></a> 建 UdpServer，指定选线程的方法，读端口</div>
+<pre><code>auto srtSrv = std::make_shared&lt;UdpServer&gt;();
+srtSrv-&gt;setOnCreateSocket([](const EventPoller::Ptr &amp;poller, const Buffer::Ptr &amp;buf, struct sockaddr *, int) {
+    if (!buf) {
+        return Socket::createSocket(poller, false);
+    }
+    auto new_poller = SRT::SrtSession::queryPoller(buf);
+    if (!new_poller) {
+        <span class="c">// 握手第一阶段</span>
+        return Socket::createSocket(poller, false);
+    }
+    return Socket::createSocket(new_poller, false);
+});
+
+uint16_t srtPort = mINI::Instance()[SRT::kPort];</code></pre>
+<div class="code-title"><a class="src" data-path="server/main.cpp" data-line="475"></a> 真正开始监听；port=0 表示不启用</div>
+<pre><code>if (srtPort) { srtSrv-&gt;start&lt;SRT::SrtSession&gt;(srtPort, listen_ip); }</code></pre>
+<p>编译开关是 <code>ENABLE_SRT</code>，默认打开（<a class="src" data-path="CMakeLists.txt" data-line="57"></a>）。</p>
+
+<h2>三、推流流程</h2>
+<figure class="svg-fig"><img src="assets/svg/03-push.svg" alt="图 1 · 推流：鉴权和收数据同时进行，鉴权通过前的帧先缓存"><figcaption>图 1 · 推流：鉴权和收数据同时进行，鉴权通过前的帧先缓存</figcaption></figure>
+<ol class="steps">
+<li><b>首包找连接</b>：<code>SrtSession</code> 只在第一个包时查一次，INDUCTION 就新建 <code>SrtTransportImp</code>。
+<div class="code-title"><a class="src" data-path="srt/SrtSession.cpp" data-line="34"></a> 首包找 transport，之后直接转交</div>
+<pre><code>if (_find_transport) {
+    <span class="c">// 只允许寻找一次transport</span>
+    _find_transport = false;
+    _transport = querySrtTransport(data, size, getPoller());
+    if (_transport) {
+        _transport-&gt;setSession(static_pointer_cast&lt;Session&gt;(shared_from_this()));
+    }
+    InfoP(this);
+}
+_ticker.resetTime();
+
+if (_transport) {
+    _transport-&gt;inputSockData(data, size, &amp;_peer_addr);
+} else {
+    <span class="c">// WarnL&lt;&lt; "ingore  data";</span>
+}</code></pre></li>
+<li><b>判断方向</b>：握手完成后解析 Stream ID，推流就建 TS 解码器并发起鉴权。
+<div class="code-title"><a class="src" data-path="srt/SrtTransportImp.cpp" data-line="66"></a> 推流还是播放</div>
+<pre><code>auto kv = Parser::parseArgs(_media_info.params);
+if (kv["m"] == "publish") {
+    _is_pusher = true;
+    _decoder = DecoderImp::createDecoder(DecoderImp::decoder_ts, this);
+    emitOnPublish();
+} else {
+    _is_pusher = false;
+    emitOnPlay();
+}</code></pre></li>
+<li><b>鉴权</b>：广播推流事件，<code>WebHook</code> 会去请求你配置的 <code>on_publish</code>；没人监听就直接放行。
+<div class="code-title"><a class="src" data-path="srt/SrtTransportImp.cpp" data-line="193"></a> 发起推流鉴权</div>
+<pre><code><span class="c">// 触发推流鉴权事件</span>
+auto flag = NOTICE_EMIT(BroadcastMediaPublishArgs, Broadcast::kBroadcastMediaPublish, MediaOriginType::srt_push, _media_info, invoker, *this);
+if (!flag) {
+    <span class="c">// 该事件无人监听,默认不鉴权</span>
+    invoker("", ProtocolOption());
+}</code></pre></li>
+<li><b>收数据</b>：排好序的 TS 交给解码器，解出的帧回到 <code>inputFrame</code>。Muxer 还没建好就先存着，超过 200 个会丢弃。
+<div class="code-title"><a class="src" data-path="srt/SrtTransportImp.cpp" data-line="307"></a> 未就绪先缓存</div>
+<pre><code>bool SrtTransportImp::inputFrame(const Frame::Ptr &amp;frame) {
+    if (_muxer) {
+        return _muxer-&gt;inputFrame(frame);
+    }
+    if (_cached_func.size() &gt; 200) {
+        WarnL &lt;&lt; "cached frame of track(" &lt;&lt; frame-&gt;getCodecName() &lt;&lt; ") is too much, now dropped";
+        return false;
+    }
+    auto frame_cached = Frame::getCacheAbleFrame(frame);
+    lock_guard&lt;recursive_mutex&gt; lck(_func_mtx);
+    _cached_func.emplace_back([this, frame_cached]() { _muxer-&gt;inputFrame(frame_cached); });
+    return true;
+}</code></pre></li>
+<li><b>生成媒体源</b>：鉴权通过后建 <code>MultiMediaSourceMuxer</code>，回放缓存，各协议的源随之注册。</li></ol>
+<div class="callout tip"><p class="title">实测</p><p>推一路 H264 + AAC 后，<code>getMediaList</code> 里同时出现 hls、ts、rtsp、rtmp、fmp4 五种源，来源类型都是 <code>srt_push</code>。</p></div>
+
+<h2>四、播放流程</h2>
+<figure class="svg-fig"><img src="assets/svg/03-play.svg" alt="图 2 · 播放：读 TS 源，切片，发送，留一份等重传"><figcaption>图 2 · 播放：读 TS 源，切片，发送，留一份等重传</figcaption></figure>
+<ol class="steps">
+<li><b>鉴权后找源</b>：固定找 <code>ts</code> 协议的源。没有时最多等 <code>maxStreamWaitMS</code>（默认 15 秒），期间会触发 <code>on_stream_not_found</code>，可以借此按需拉流。
+<div class="code-title"><a class="src" data-path="srt/SrtTransportImp.cpp" data-line="225"></a> 找 ts 源</div>
+<pre><code>MediaInfo info = _media_info;
+info.schema = TS_SCHEMA;
+std::weak_ptr&lt;SrtTransportImp&gt; weak_self = static_pointer_cast&lt;SrtTransportImp&gt;(shared_from_this());
+MediaSource::findAsync(info, getSession(), [weak_self](const MediaSource::Ptr &amp;src) {</code></pre></li>
+<li><b>成为读者</b>：挂到 TS 源的环形缓冲上，数据来了在自己的线程回调。
+<div class="code-title"><a class="src" data-path="srt/SrtTransportImp.cpp" data-line="259"></a> 收到一批 TS 就发送</div>
+<pre><code>strong_self-&gt;_ts_reader-&gt;setReadCB([weak_self](const TSMediaSource::RingDataType &amp;ts_list) {
+    auto strong_self = weak_self.lock();
+    if (!strong_self) {
+        <span class="c">// 本对象已经销毁</span>
+        return;
+    }
+    size_t i = 0;
+    auto size = ts_list-&gt;size();
+    ts_list-&gt;for_each([&amp;](const TSPacket::Ptr &amp;ts) { strong_self-&gt;onSendTSData(ts, ++i == size); });
+});</code></pre></li>
+<li><b>切片发送</b>：<code>onSendTSData</code> 按最多 1316 字节切片，加序号和时间戳；加密（如需要）后发送，并放进发送队列。
+<div class="code-title"><a class="src" data-path="srt/SrtTransport.cpp" data-line="851"></a> 先发出，再留一份</div>
+<pre><code>pkt-&gt;storeToData((uint8_t *)data, size);
+sendPacket(pkt, flush);
+_send_buf-&gt;inputPacket(pkt);
+return;</code></pre></li>
+<li><b>处理反馈</b>：收到 ACK 就清理，收到 NAK 就重传，见<a href="index.html">总览</a>第二节。</li></ol>
+<p>因此：<b>不管原来是 RTSP、RTMP 还是 WebRTC 推上来的，只要开着 <code>[protocol] enable_ts=1</code>（默认开），都能用 SRT 播放。</b></p>
+
+<h2>五、断开与换网络</h2>
+<ul><li><b>主动断开</b>：对端发 SHUTDOWN，zl 走 <code>onShutdown</code>，注销登记并关闭会话（<a class="src" data-path="srt/SrtTransport.cpp" data-line="898"></a>）。</li>
+<li><b>超时</b>：<code>timeoutSec</code>（默认 5 秒）没收到任何包就断开。检查周期是它的一半，所以实际会晚一点。</li>
+<li><b>换网络</b>：客户端地址变了，但包里的 socket id 没变。新会话据此找到原连接并接管，流不中断，日志为 <code>srt network changed</code>（<a class="src" data-path="srt/SrtTransport.cpp" data-line="53"></a>）。</li>
+<li><b>API 踢流</b>：<code>close_streams</code> 最终调用 <a class="src" data-path="srt/SrtTransportImp.cpp" data-line="147"></a>。</li></ul>
+
+<h2>六、配置</h2>
+<table><tr><th><code>[srt]</code> 配置</th><th>默认</th><th>怎么调</th></tr>
+<tr><td><code>port</code></td><td>9000</td><td>UDP 端口，防火墙要放行 UDP</td></tr>
+<tr><td><code>timeoutSec</code></td><td>5</td><td>网络差可以加大</td></tr>
+<tr><td><code>latencyMul</code></td><td>4</td><td>丢包多就加大，换来更长的重传等待</td></tr>
+<tr><td><code>pktBufSize</code></td><td>8192</td><td>收发队列包数。高码率加高延迟时才需要加大</td></tr>
+<tr><td><code>passPhrase</code></td><td>空</td><td>设置后，所有客户端都必须带相同口令（libsrt 要求 10～79 个字符）</td></tr></table>
+<p>单个客户端想要更大延迟，在自己的 URL 上设 <code>latency</code> 即可，zl 会取较大值。注意单位：ffmpeg 是微秒，srt-live-transmit 是毫秒。</p>
+
+</main>
+</body>
+</html>

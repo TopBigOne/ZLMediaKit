@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+<defs>
+<marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#6e7781"/></marker>
+<marker id="b" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/></marker>
+<marker id="r" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0,0 L10,5 L0,10 z" fill="#cf222e"/></marker>
+<style>
+.lane{fill:#fbfcfd;stroke:#d0d7de;stroke-dasharray:5 4} .box{fill:#f6f7f9;stroke:#d0d7de} .key{fill:#e8f1fc;stroke:#1a6fd1;stroke-width:1.5}
+.warm{fill:#fff8e1;stroke:#bf8700;stroke-width:1.3} .bad{fill:#fff0f0;stroke:#cf222e;stroke-dasharray:4 3} .ok{fill:#eaf7ed;stroke:#1f883d}
+.t{font-size:13px;font-weight:600;fill:#1f2328} .s{font-size:11.5px;fill:#57606a} .h{font-size:12.5px;font-weight:600;fill:#57606a}
+.la{stroke:#6e7781;stroke-width:1.3;fill:none;marker-end:url(#a)} .lb{stroke:#1a6fd1;stroke-width:1.6;fill:none;marker-end:url(#b)} .lr{stroke:#cf222e;stroke-width:1.4;fill:none;marker-end:url(#r);stroke-dasharray:5 3}
+.life{stroke:#d0d7de;stroke-dasharray:4 4}
+</style></defs>
+<rect width="960" height="440" fill="#fff"/>
+
+<rect class="box" x="20" y="12" width="190" height="40" rx="6"/>
+<text class="t" x="115.0" y="36.5" text-anchor="middle">WebApi 线程</text>
+<rect class="box" x="250" y="12" width="190" height="40" rx="6"/>
+<text class="t" x="345.0" y="36.5" text-anchor="middle">PlayerProxy</text>
+<rect class="key" x="480" y="12" width="240" height="40" rx="6"/>
+<text class="t" x="600.0" y="36.5" text-anchor="middle">SrtPlayerImp（自己的 poller）</text>
+<rect class="box" x="750" y="12" width="190" height="40" rx="6"/>
+<text class="t" x="845.0" y="36.5" text-anchor="middle">远端 SRT 服务器</text>
+<line class="life" x1="115" y1="52" x2="115" y2="428"/>
+<line class="life" x1="345" y1="52" x2="345" y2="428"/>
+<line class="life" x1="600" y1="52" x2="600" y2="428"/>
+<line class="life" x1="845" y1="52" x2="845" y2="428"/>
+<path class="la" d="M115,86 L345,86"/>
+<text class="s" x="230.0" y="79" text-anchor="middle">addStreamProxy：拷贝参数</text>
+<path class="la" d="M345,112 L600,112"/>
+<text class="s" x="472.5" y="105" text-anchor="middle">createPlayer(&quot;srt://…&quot;) + play</text>
+<text class="s" x="608" y="138">SrtUrl::parse：解析域名、streamid</text>
+<text class="s" x="608" y="156">async → onConnect：bind 随机端口</text>
+<path class="lb" d="M600,186 L845,186"/>
+<text class="s" x="722.5" y="179" text-anchor="middle">INDUCTION（200ms 重发）</text>
+<path class="la" d="M845,212 L600,212"/>
+<text class="s" x="722.5" y="205" text-anchor="middle">cookie</text>
+<path class="lb" d="M600,238 L845,238"/>
+<text class="s" x="722.5" y="231" text-anchor="middle">CONCLUSION + StreamID</text>
+<path class="la" d="M845,264 L600,264"/>
+<text class="s" x="722.5" y="257" text-anchor="middle">CONCLUSION 应答</text>
+<path class="la" d="M845,296 L600,296"/>
+<text class="s" x="722.5" y="289" text-anchor="middle">DATA（TS）</text>
+<path class="lb" d="M600,322 L845,322"/>
+<text class="s" x="722.5" y="315" text-anchor="middle">ACK / NAK / 空闲 1s 保活</text>
+<text class="s" x="608" y="346">DecoderImp → HlsDemuxer（按 dts 平滑）</text>
+<path class="lb" d="M600,376 L345,376"/>
+<text class="s" x="472.5" y="369" text-anchor="middle">addTrackCompleted → 播放成功</text>
+<path class="la" d="M345,402 L115,402"/>
+<text class="s" x="230.0" y="395" text-anchor="middle">HTTP 应答 code=0，返回 key</text>
+<text class="s" x="353" y="420">建 Muxer，之后和本地推流一样对外提供</text>
+</svg>
