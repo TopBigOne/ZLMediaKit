@@ -167,8 +167,15 @@ bool H265RtmpEncoder::inputFrame(const Frame::Ptr &frame) {
 
 // 生成 sequence header（时间戳 0）：enhanced 用 PacketTypeSequenceStart + 'hvc1'（无 CTS 字段），
 // 国内扩展用 CodecID=12 + AVCPacketType=0 + 3 字节 0 CTS；载荷都是 hvcC。
-// extra_data 为空（参数集未就绪或未开 ENABLE_MP4）时 CHECK 会抛异常。
+// extra_data 为空（未开 ENABLE_MP4 或参数集无效）时只告警并跳过，不输出 sequence header；
+// 调用方 RtmpMuxer::makeConfigPacket 不关心返回值，后续帧照常输出。
 void H265RtmpEncoder::makeConfigPacket() {
+    // HEVCDecoderConfigurationRecord
+    auto extra_data = getTrack()->getExtraData();
+    if (!extra_data) {
+        WarnL << "H265 extra_data 为空，跳过生成 rtmp 配置包";
+        return;
+    }
     auto pkt = RtmpPacket::create();
     GET_CONFIG(bool, enhanced, Rtmp::kEnhanced);
     if (enhanced) {
@@ -188,9 +195,6 @@ void H265RtmpEncoder::makeConfigPacket() {
         pkt->buffer.append("\x0\x0\x0", 3);
     }
 
-    // HEVCDecoderConfigurationRecord
-    auto extra_data = getTrack()->getExtraData();
-    CHECK(extra_data);
     pkt->buffer.append(extra_data->data(), extra_data->size());
     pkt->body_size = pkt->buffer.size();
     pkt->chunk_id = CHUNK_VIDEO;

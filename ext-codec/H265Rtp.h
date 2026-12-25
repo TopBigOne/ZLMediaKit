@@ -30,7 +30,7 @@ namespace mediakit {
  */
 // 数据流：RtspSession/RtpProcess 等收到 RTP -> inputRtp() -> 按 RFC 7798 拆/拼出完整 NALU
 //        -> outputFrame() 生成 dts -> RtpCodec::inputFrame() -> H265Track。
-// 支持三种载荷：单 NALU(type<48)、AP 聚合包(48)、FU 分片(49)；PACI(50) 不支持。
+// 支持三种载荷：单 NALU(type<48)、AP 聚合包(48)、FU 分片(49)；PACI(50) 与 DONL 字段不支持。
 // 返回值语义：inputRtp 返回 true 表示该 RTP 是一个 GOP 起点，供上层 RTP 环形缓存定位 GOP。
 class H265RtpDecoder : public RtpCodec {
 public:
@@ -61,7 +61,9 @@ private:
 
 private:
     bool _is_gop = false;           // 上一个 RTP 是否属于 GOP 起点，用于只在 GOP 第一个包返回 true
-    bool _using_donl_field = false; // sprop-max-don-diff>0 时 AP/FU 会携带 DONL，目前恒为 false（未从 SDP 解析）
+    // sprop-max-don-diff>0 时 AP/FU 会携带 DONL，目前恒为 false（未从 SDP 解析，DONL 不支持）；
+    // 已知限制：对端开启 DONL 时 AP/FU 载荷解析会整体错位
+    bool _using_donl_field = false;
     bool _gop_dropped = false;      // 检测到丢包后置 true，丢弃后续帧直到下一个关键帧，避免花屏
     bool _fu_dropped = true;        // 当前 FU 是否不完整；初始 true 表示必须先收到 S 位分片
     uint16_t _last_seq = 0;

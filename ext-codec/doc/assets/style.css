@@ -247,3 +247,10 @@ figure.svg-fig figcaption { color: var(--fg-soft); font-size: 13px; margin-top: 
 
 details { border: 1px solid var(--border); border-radius: 8px; padding: 8px 14px; margin: 12px 0; }
 details > summary { cursor: pointer; font-weight: 600; }
+
+/* 07 页修复状态标签 */
+.st { display: inline-block; padding: 0 6px; border-radius: 4px; font-size: 12px; font-weight: 600; white-space: nowrap; border: 1px solid var(--border); }
+.st.fixed { color: var(--tip); border-color: var(--tip); }
+.st.partial { color: var(--warn); border-color: var(--warn); }
+.st.wontfix { color: var(--fg-soft); }
+.st.open { color: var(--danger); border-color: var(--danger); }

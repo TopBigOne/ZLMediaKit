@@ -243,12 +243,21 @@ void VP9RtpDecoder::obtainFrame() {
 bool VP9RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
     auto seq = rtp->getSeq();
     bool is_gop = decodeRtp(rtp);
-    if (!_gop_dropped && seq != (uint16_t)(_last_seq + 1) && _last_seq) {
+    if (!_gop_dropped && seq != (uint16_t)(_last_seq + 1) && _has_last_seq) {
         _gop_dropped = true;
         WarnL << "start drop VP9 gop, last seq:" << _last_seq << ", rtp:\r\n" << rtp->dumpString();
     }
     _last_seq = seq;
+    _has_last_seq = true;
     return is_gop;
+}
+
+static size_t sumSizes(const std::vector<size_t> &sizes) {
+    size_t ret = 0;
+    for (auto size : sizes) {
+        ret += size;
+    }
+    return ret;
 }
 
 bool VP9RtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
@@ -273,11 +282,20 @@ bool VP9RtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
         return false;
     }
     // InfoL << rtp->dumpString() << "\n" << info.dump();
-    // B=1：层帧开始，丢弃之前未完成的残帧
-    bool start = info.beginningOfLayerFrame;
+    if (info.beginningOfLayerFrame && !_frame_drop && _frame->_pts != stamp) {
+        // 时间戳变化但上一时间单元没收到 marker：若其最后一个层帧已以 E 结束且序号连续，按完整帧输出，否则丢弃
+        if (seq == (uint16_t)(_last_seq + 1) && !_layer_sizes.empty() && sumSizes(_layer_sizes) == _frame->_buffer.size()) {
+            outputFrame(rtp);
+        }
+        _frame_drop = true;
+    }
+    // 一帧 = 一个时间单元：前一帧已输出/无效时的 B=1 包开始新时间单元，丢弃之前未完成的残帧；
+    // SVC 流中同一时间单元后续空间层的 B=1 包(同时间戳)接在已有层帧之后
+    bool start = info.beginningOfLayerFrame && _frame_drop;
     if (start) {
         _frame->_pts = stamp;
         _frame->_buffer.clear();
+        _layer_sizes.clear();
         _frame_drop = false;
     }
 
@@ -287,25 +305,48 @@ bool VP9RtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
     }
 
     if (!start && seq != (uint16_t)(_last_seq + 1)) {
-        // 中间的或末尾的rtp包，其seq必须连续，否则说明rtp丢包，那么该帧不完整，必须得丢弃
+        // 中间的或末尾的rtp包(含后续空间层首包)，其seq必须连续，否则说明rtp丢包，那么该帧不完整，必须得丢弃
         _frame_drop = true;
         _frame->_buffer.clear();
+        _layer_sizes.clear();
         return false;
     }
     // Append data
     _frame->_buffer.append((char *)payload + offset, payload_size - offset);
-    // 以 E 位而非 marker 作为帧结束：非分层流两者等价；
-    // 若是空间分层(SVC)流，同一时间戳的每个空间层会各自输出成一帧
-    if (info.endingOfLayerFrame) { // rtp->getHeader()->mark
-        // 确保下一个包必须是beginningOfLayerFrame
+    if (info.endingOfLayerFrame) {
+        // 一个层帧结束，记录其长度
+        _layer_sizes.push_back(_frame->_buffer.size() - sumSizes(_layer_sizes));
+    }
+    // 按 RFC 9628 以 marker(时间单元结束)而非 E 位(层帧结束)作为帧结束：非分层流两者等价；
+    // 空间分层(SVC)流中同一时间戳的各空间层在此合并为一帧输出
+    if (rtp->getHeader()->mark) {
+        if (!info.endingOfLayerFrame) {
+            // 不规范的末包缺 E 位，剩余数据作为最后一个层帧
+            _layer_sizes.push_back(_frame->_buffer.size() - sumSizes(_layer_sizes));
+        }
+        // 确保下一个包必须是新时间单元的 beginningOfLayerFrame
         _frame_drop = true;
         // 该帧最后一个rtp包,输出frame
         outputFrame(rtp);
     }
-    return info.keyFrame();
+    // 只有时间单元首包(基础层首包)才可能是关键帧首包，后续空间层首包不算
+    return start && info.keyFrame();
 }
 
 void VP9RtpDecoder::outputFrame(const RtpPacket::Ptr &rtp) {
+    if (_layer_sizes.size() > 1 && _layer_sizes.size() <= 8) {
+        // 多个层帧合成 superframe：末尾追加 index = marker + 各帧长度(4 字节小端) + marker，
+        // marker = 0b110 | (bytes_per_framesize - 1)(2bit) | (frames_in_superframe - 1)(3bit)
+        uint8_t marker = 0xC0 | (3 << 3) | (uint8_t)(_layer_sizes.size() - 1);
+        _frame->_buffer.push_back(marker);
+        for (auto size : _layer_sizes) {
+            for (int i = 0; i < 4; ++i) {
+                _frame->_buffer.push_back((char)((size >> (8 * i)) & 0xFF));
+            }
+        }
+        _frame->_buffer.push_back(marker);
+    }
+    _layer_sizes.clear();
     if (_frame->dropAble()) {
         // 不参与dts生成  [AUTO-TRANSLATED:dff3b747]
         // Not involved in dts generation

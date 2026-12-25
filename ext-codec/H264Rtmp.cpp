@@ -21,12 +21,16 @@ void H264RtmpDecoder::inputRtmp(const RtmpPacket::Ptr &pkt) {
     if (pkt->isConfigFrame()) {
         // AVC sequence header：跳过 5 字节 tag 头，余下是 AVCDecoderConfigurationRecord，直接交给 Track 解析 SPS/PPS
         CHECK_RET(pkt->size() > 5);
+        if (pkt->size() >= 10) {
+            // AVCDecoderConfigurationRecord 第 5 字节（tag body 第 10 字节）低 2 位为 lengthSizeMinusOne
+            _nal_size_len = ((uint8_t)pkt->data()[9] & 0x03) + 1;
+        }
         getTrack()->setExtraData((uint8_t *)pkt->data() + 5, pkt->size() - 5);
         return;
     }
 
-    // 5 字节 tag 头 + 至少 4 字节 NALU 长度
-    CHECK_RET(pkt->size() > 9);
+    // 5 字节 tag 头 + 至少 _nal_size_len 字节 NALU 长度 + 1 字节数据
+    CHECK_RET(pkt->size() > 5 + _nal_size_len);
     uint8_t *cts_ptr = (uint8_t *)(pkt->buffer.data() + 2);
     // 24 位有符号数符号扩展：先加 0xff800000 再异或 0xff800000，
     // 最高位(bit23)为 0 时结果不变，为 1 时高 8 位被置 1，得到负的 int32（B 帧前的帧可能出现负 cts）
@@ -36,19 +40,24 @@ void H264RtmpDecoder::inputRtmp(const RtmpPacket::Ptr &pkt) {
 }
 
 /*
- * 拆分 AVCC 格式：[4B 大端 NALU 长度][NALU][4B 长度][NALU]...，每个 NALU 单独输出，共享同一 dts/pts。
- * 这里固定按 4 字节长度解析，没有使用 sequence header 中的 lengthSizeMinusOne（见报告）。
- * 长度越界时直接丢弃该包剩余部分。
+ * 拆分 AVCC 格式：[NB 大端 NALU 长度][NALU][NB 长度][NALU]...，每个 NALU 单独输出，共享同一 dts/pts。
+ * N 为 sequence header 中的 lengthSizeMinusOne + 1（_nal_size_len，默认 4）。
+ * 长度为 0 的 NALU 跳过（避免输出只有起始码的空帧）；长度越界时直接丢弃该包剩余部分。
  */
 void H264RtmpDecoder::splitFrame(const uint8_t *data, size_t size, uint32_t dts, uint32_t pts) {
     auto end = data + size;
-    while (data + 4 < end) {
-        uint32_t frame_len = load_be32(data);
-        data += 4;
-        if (data + frame_len > end) {
+    while (data + _nal_size_len < end) {
+        uint32_t frame_len = 0;
+        for (size_t i = 0; i < _nal_size_len; ++i) {
+            frame_len = (frame_len << 8) | data[i];
+        }
+        data += _nal_size_len;
+        if (frame_len > (size_t)(end - data)) {
             break;
         }
-        outputFrame((const char *)data, frame_len, dts, pts);
+        if (frame_len) {
+            outputFrame((const char *)data, frame_len, dts, pts);
+        }
         data += frame_len;
     }
 }

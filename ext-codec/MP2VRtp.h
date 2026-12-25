@@ -47,7 +47,8 @@ static constexpr size_t kMP2VHeaderSize = 4; // 不含 T=1 时的 4 字节 MPEG-
  * RFC 2250
  *
  * 组帧策略：以"时间戳变化"或"marker 位"作为帧结束，剥掉 RFC 2250 头后拼接 ES；
- * 丢包时以 GOP 为单位丢弃（_gop_dropped），直到下一个 I 帧才恢复输出，避免花屏。
+ * 丢包时残缺帧整帧丢弃（丢到下一帧起点），并以 GOP 为单位丢弃（_gop_dropped），
+ * 直到下一个 I 帧才恢复输出，避免花屏。
  */
 class MP2VRtpDecoder : public RtpCodec {
 public:
@@ -69,7 +70,8 @@ private:
 
 private:
     bool _gop_dropped = true;    // 当前 GOP 是否已因丢包作废；初始为 true，等第一个 I 帧才开始输出
-    bool _drop_flag = false;     // 当前帧内检测到丢包，丢弃本帧剩余分片
+    bool _drop_flag = false;     // 检测到丢包且未到下一帧起点，丢弃时间戳为 _drop_stamp 的剩余分片
+    uint64_t _drop_stamp = 0;    // 被丢弃帧的时间戳（毫秒，与 _frame->_pts 同单位）
     uint16_t _last_seq = 0;      // 上一个 RTP 包序号，用于连续性检测
     uint8_t _picture_type = 0;   // 当前帧首包 RFC 2250 头中的 P 字段
     MP2VFrame::Ptr _frame;       // 正在拼接的帧
@@ -83,6 +85,8 @@ private:
  *
  * 每帧先解析一次 picture header 填好 TR/P/运动矢量参数，再按 MTU 均匀切片；
  * 不发送 T=1 的 MPEG-2 扩展头，也不按 slice 边界对齐切分（实现简化）。
+ * 已知限制：不完全符合 RFC 2250 对 MPEG-2 的建议（包不保证以 slice 开头，严格按 slice 重同步的
+ * 接收端丢包后恢复变慢）；要符合需按 slice 起始码重写切片逻辑，当前未做。
  */
 class MP2VRtpEncoder : public RtpCodec {
 public:

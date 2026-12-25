@@ -16,7 +16,7 @@
     { file: '05-jpeg-mp2v.html', title: '05 JPEG / MPEG-2 视频' },
     { group: '实践' },
     { file: '06-usage.html', title: '06 在自己的代码里用 ext-codec' },
-    { file: '07-known-issues.html', title: '07 已知疑似问题' }
+    { file: '07-known-issues.html', title: '07 已知问题与修复状态' }
   ];
 
   var here = decodeURIComponent(location.pathname.split('/').pop() || 'index.html');

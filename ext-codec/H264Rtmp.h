@@ -30,7 +30,8 @@ namespace mediakit {
  *   byte0: FrameType(高 4 位, 1=关键帧 2=非关键帧) | CodecID(低 4 位, 7=AVC)
  *   byte1: AVCPacketType  0=sequence header(AVCDecoderConfigurationRecord) 1=NALU 2=end of sequence
  *   byte2~4: CompositionTime(cts)，有符号 24 位大端，pts = dts + cts
- *   byte5~ : type=0 时为 AVCDecoderConfigurationRecord；type=1 时为若干 [4 字节大端长度 + NALU]（AVCC 格式）
+ *   byte5~ : type=0 时为 AVCDecoderConfigurationRecord；type=1 时为若干 [N 字节大端长度 + NALU]（AVCC 格式），
+ *            N = lengthSizeMinusOne + 1，取自 sequence header（AVCDecoderConfigurationRecord 第 5 字节低 2 位），默认 4
  * RTMP 消息时间戳即 dts（毫秒）。
  */
 class H264RtmpDecoder : public RtmpCodec {
@@ -52,6 +53,10 @@ public:
 private:
     void outputFrame(const char *data, size_t len, uint32_t dts, uint32_t pts);
     void splitFrame(const uint8_t *data, size_t size, uint32_t dts, uint32_t pts);
+
+private:
+    // AVCC 中 NALU 长度字段的字节数（lengthSizeMinusOne + 1），收到 sequence header 时更新；未收到时按最常见的 4 字节
+    size_t _nal_size_len = 4;
 };
 
 /**

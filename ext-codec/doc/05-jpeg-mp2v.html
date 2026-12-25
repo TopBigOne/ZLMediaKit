@@ -22,8 +22,8 @@ JPEG 的 RTP 格式（RFC 2435）很特别：不传 JFIF 头，接收端要自�
 
 <h3>Frame 与 Track</h3>
 <ul>
-<li><b>JPEGFrame</b>（<a class="src" data-path="ext-codec/JPEG.h" data-line="64"></a>）：每张图都是关键帧，没有前缀；多带一个 <code>pix_type</code>，即 RFC 2435 的 type（0 = 4:2:2，1 = 4:2:0），RTP 打包时写进主头。<code>kJFIFSize = 20</code>：SOI(2) + 标准 APP0/JFIF 段(18)，打包时直接跳过。插件的 <code>getFrameFromPtr</code> 构造的是 <code>pix_type=0</code> 的 JPEGFrame。</li>
-<li><b>JPEGTrack</b>（<a class="src" data-path="ext-codec/JPEG.h" data-line="24"></a>）：<code>inputFrame</code>（<a class="src" data-path="ext-codec/JPEG.cpp" data-line="18"></a>）分三个阶段——先在码流里找 SOF0 取宽高（<a class="src" data-path="ext-codec/JPEG.cpp" data-line="35"></a>），再记下一帧的 dts，再下一帧用 dts 差算 fps；fps &gt; 0 才 ready。<b>ready 之前的帧都被吞掉</b>，所以开头会丢 2~3 帧；只认 SOF0，progressive JPEG 永远不会 ready。</li>
+<li><b>JPEGFrame</b>（<a class="src" data-path="ext-codec/JPEG.h" data-line="65"></a>）：每张图都是关键帧，没有前缀；多带一个 <code>pix_type</code>，即 RFC 2435 的 type（0 = 4:2:2，1 = 4:2:0），RTP 打包时作为 type 的初值，SOF0 能判定采样格式时以 SOF0 为准。插件的 <code>getFrameFromPtr</code> 构造的是 <code>pix_type=1</code>（4:2:0，最常见）的 JPEGFrame（<a class="src" data-path="ext-codec/JPEG.cpp" data-line="90"></a>）。<code>kJFIFSize = 20</code>（SOI + 标准 APP0）现在只是帧长下限，打包不再按它跳过。</li>
+<li><b>JPEGTrack</b>（<a class="src" data-path="ext-codec/JPEG.h" data-line="24"></a>）：<code>inputFrame</code>（<a class="src" data-path="ext-codec/JPEG.cpp" data-line="19"></a>）分三个阶段——先在码流里找 SOF0 取宽高（<a class="src" data-path="ext-codec/JPEG.cpp" data-line="37"></a>），再记下一帧的 dts，再下一帧用 dts 差算 fps（只在 dts 增大时计算，相等或回退时重新记录起点，<a class="src" data-path="ext-codec/JPEG.cpp" data-line="23"></a>）；fps &gt; 0 才 ready。<b>ready 之前的帧都被吞掉</b>，所以开头会丢 2~3 帧；只认 SOF0，progressive JPEG 永远不会 ready；SOF0 是逐字节搜 <code>FF C0</code> 找的，带 EXIF 缩略图时可能取到缩略图的分辨率（见 07）。</li>
 <li><b>SDP</b>：用 <code>DefaultSdp</code>，RTSP 里一般是静态 PT 26，不需要 rtpmap / fmtp。</li>
 </ul>
 
@@ -38,11 +38,11 @@ JPEG 的 RTP 格式（RFC 2435）很特别：不传 JFIF 头，接收端要自�
 <li><p><b>主头 8 字节</b>：Type-specific、Fragment Offset(24bit)、Type、Q、宽/8、高/8。type 64~127 还有 4 字节 Restart 头；Q ≥ 128 时首包带量化表头。</p></li>
 <li><p><b>首包（off == 0）定量化表</b>：<code>jpeg_parse_packet</code>（<a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="492"></a>）里 Q 1~99 用标准表按质量因子缩放（<a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="437"></a>）；Q 128~254 用带内表并按 Q 缓存，后续帧可以不带；Q 255 必须带内表。然后清掉旧帧（上一帧没等到 marker 包就作废），<code>jpeg_create_header</code>（<a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="319"></a>）按 type / 宽高 / 量化表 / restart interval 生成 SOI、APP0、[DRI]、DQT、4 张标准 Huffman 表、SOF0、SOS。</p></li>
 <li><p><b>后续分片</b>：时间戳必须与首包相同，<code>offset</code> 必须正好等于已收扫描数据长度，否则判定丢包、等下一个首包重新同步。</p></li>
-<li><p><b>出帧</b>：marker 包补 <code>FF D9</code>（EOI）返回 0。<code>JPEGRtpDecoder::inputRtp</code>（<a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="928"></a>）把重组好的数据 move 进 Buffer，构造 <code>JPEGFrame(type, buffer, RTP 时间戳 / 90)</code> 输出。返回值恒为 false（每帧都是关键帧，不需要 GOP 标记）。</p></li>
+<li><p><b>出帧</b>：marker 包补 <code>FF D9</code>（EOI）返回 0。<code>JPEGRtpDecoder::inputRtp</code>（<a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="982"></a>）把重组好的数据 move 进 Buffer，构造 <code>JPEGFrame(type, buffer, RTP 时间戳 / 90)</code> 输出。返回值恒为 false（每帧都是关键帧，不需要 GOP 标记）。</p></li>
 </ol>
 
 <h3>RTP 打包</h3>
-<p><code>JPEGRtpEncoder::inputFrame</code>（<a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="958"></a>）跳过固定 20 字节 JFIF 头，帧若是 <code>JPEGFrameType</code> 就取 <code>pixType()</code> 作 type，否则默认 1。<code>rtpSendJpeg</code>（<a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="702"></a>，移植自 FFmpeg <code>ff_rtp_send_jpeg</code>）预解析各 marker 段：DQT 记下量化表，SOF0 校验色度 1x1 采样并取宽高，DHT 要求是标准 Huffman 表（RFC 2435 不传 DHT），DRI 置 type |= 0x40，遇到 SOS 结束；然后按 MTU 分片，Q 固定 255（量化表随首包发送），末片置 marker。这条路径对输入 JPEG 的格式假设很强，几处越界读和"非标准 JFIF 头长度"问题见 <a href="07-known-issues.html">07</a>。</p>
+<p><code>JPEGRtpEncoder::inputFrame</code>（<a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="1012"></a>）把整帧（从 SOI 起）交给 <code>rtpSendJpeg</code>，帧若是 <code>JPEGFrameType</code> 就取 <code>pixType()</code> 作 type 初值，否则默认 1。<code>rtpSendJpeg</code>（<a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="705"></a>，移植自 FFmpeg <code>ff_rtp_send_jpeg</code>）从 SOI 起按标记段逐段解析（<a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="741"></a>，每段先校验段长不越界，APPn/COM 等段直接跳过）：DQT 记下量化表；SOF0 校验色度 1x1 采样、按 Y 采样因子确定 type（0x21 → 0 即 4:2:2，0x22 → 1 即 4:2:0）并取宽高，超过 2040 像素时打一次 Warn（RFC 2435 宽高只有 1 字节、以 8 像素为单位）；DHT 要求是标准 Huffman 表（RFC 2435 不传 DHT）；DRI 置 type |= 0x40；遇到 SOS 结束。然后按 MTU 分片，有 DQT 时 Q=255（量化表随首包发送），没有 DQT 时 Q=50（即标准量化表，<a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="898"></a>），末片置 marker。</p>
 
 <h2>MPEG-2 Video</h2>
 
@@ -55,8 +55,8 @@ JPEG 的 RTP 格式（RFC 2435）很特别：不传 JFIF 头，接收端要自�
 <h3>RTP（RFC 2250）</h3>
 <p>4 字节 MPEG Video-specific header：<code>MBZ(5) T TR(10) | AN N S B E P(3) | FBV BFC FFV FFC</code>，T=1 时后面还有 4 字节 MPEG-2 扩展头。</p>
 <ul>
-<li><b>解包</b>（<a class="src" data-path="ext-codec/MP2VRtp.cpp" data-line="75"></a>）：只用 T（决定头长）和 P（帧类型）。帧边界两种判定：时间戳变化（上一帧的 marker 包丢了也能切帧）和 marker 位。<code>outputFrame</code> 用 <code>DtsGenerator</code> 推 dts（有 B 帧），丢 GOP 逻辑与 H264 相同；<code>inputRtp</code> 返回"本包结束了一个 I 帧且之前不在丢 GOP 状态"。</li>
-<li><b>打包</b>（<a class="src" data-path="ext-codec/MP2VRtp.cpp" data-line="268"></a>）：<code>parsePictureInfo</code> 从帧里取 temporal reference、picture type、f_code 填进头部（<a class="src" data-path="ext-codec/MP2VRtp.cpp" data-line="232"></a>，T 固定为 0）；整帧按 <code>MaxSize − 4</code> 固定长度切片，首片 B=1，末片 E=1 并置 marker，关键帧首片 <code>key_pos=true</code>。RFC 2250 建议按 slice 边界切分，这里没有做（见 07）。</li>
+<li><b>解包</b>（<a class="src" data-path="ext-codec/MP2VRtp.cpp" data-line="83"></a>）：只用 T（决定头长）和 P（帧类型）。帧边界两种判定：时间戳变化（兼容不置 marker 的发送端）和 marker 位。seq 不连续时先丢弃正在拼的残缺帧，若跳变后的包不是帧起点（负载不以 sequence/GOP/picture header 开头），继续丢弃同一时间戳的分片直到下一帧（<a class="src" data-path="ext-codec/MP2VRtp.cpp" data-line="119"></a>），因此不会输出残缺帧。<code>outputFrame</code> 用 <code>DtsGenerator</code> 推 dts（有 B 帧），丢 GOP 逻辑与 H264 相同；<code>inputRtp</code> 返回"本包结束了一个 I 帧且之前不在丢 GOP 状态"。</li>
+<li><b>打包</b>（<a class="src" data-path="ext-codec/MP2VRtp.cpp" data-line="286"></a>）：<code>parsePictureInfo</code> 从帧里取 temporal reference、picture type、f_code 填进头部（<a class="src" data-path="ext-codec/MP2VRtp.cpp" data-line="250"></a>，T 固定为 0）；整帧按 <code>MaxSize − 4</code> 固定长度切片，首片 B=1，末片 E=1 并置 marker，关键帧首片 <code>key_pos=true</code>。RFC 2250 建议按 slice 边界切分，这里没有做（见 07）。</li>
 </ul>
 
 <div class="callout"><div class="title">什么时候会用到这两种编码</div>

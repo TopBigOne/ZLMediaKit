@@ -28,7 +28,9 @@ namespace mediakit {
 /**
  * VP9 rtp解码类
  * 将 VP9 over rtsp-rtp 解复用出 VP9Frame
- * 策略：B=1 开始新帧，E=1 输出(以层帧为单位，而非 marker)；帧内丢包丢帧，
+ * 策略：一帧 = 一个时间单元(RFC 9628 中 marker=1 表示时间单元结束)。时间戳变化(或前一帧已结束)
+ * 时的 B=1 包开始新帧，marker=1 输出；空间分层(SVC)时同一时间戳的多个层帧按序拼成一帧，
+ * 并在末尾追加 superframe index(VP9 规范 Annex B)。帧内丢包丢帧，
  * 检测到丢包或 descriptor 非法则丢弃至下一个关键帧。
  */
 class VP9RtpDecoder : public RtpCodec {
@@ -51,10 +53,14 @@ private:
 private:
     // 检测到丢包后置位，直到收到关键帧才恢复输出
     bool _gop_dropped = false;
-    // 当前帧无效(等待 B=1 首包)，初始为 true
+    // 当前帧无效或已输出(等待新时间单元的 B=1 首包)，初始为 true
     bool _frame_drop = true;
-    // 上一个包序号，0 被当作"尚未收到"
+    // 是否已收到过包(_last_seq 是否有效)；不用 _last_seq==0 判断，避免 seq 回绕到 0 时漏检丢包
+    bool _has_last_seq = false;
+    // 上一个包序号
     uint16_t _last_seq = 0;
+    // 当前时间单元内已结束(E=1)的各层帧长度，用于生成 superframe index
+    std::vector<size_t> _layer_sizes;
     VP9Frame::Ptr _frame;
     DtsGenerator _dts_generator;
 };

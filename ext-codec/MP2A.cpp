@@ -207,8 +207,8 @@ RtpCodec::Ptr getRtpDecoderByCodecId() {
     return std::make_shared<MP2ARtpDecoder>();
 }
 
-// RTMP 走通用封装（1 字节 FLV 音频头 + 原始帧）；FLV 没有 MP2 的 SoundFormat，Factory::getAmfByCodecId 也未映射 CodecMP2A，
-// 因此 getAudioRtmpFlags 会返回 0（即 Linear PCM），实际基本不可用
+// RTMP 走通用封装（1 字节 FLV 音频头 + 原始帧）；FLV 没有 MP2 的 SoundFormat，Factory::getAmfByCodecId 把 CodecMP2A
+// 映射为 MP3(SoundFormat=2)。注意 FLV 头只能表示 44.1k/22.05k/11.025k，48k/32k 的 MP2A 仍会在 getAudioRtmpFlags 中失败
 RtmpCodec::Ptr getRtmpEncoderByTrack(const Track::Ptr &track) {
     return std::make_shared<CommonRtmpEncoder>(track);
 }

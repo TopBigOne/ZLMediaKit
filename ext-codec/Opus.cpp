@@ -20,19 +20,19 @@ namespace mediakit {
 
 /*
  * 解析 OpusHead（"OpusHead" 魔数 + version + channels + pre_skip + input_sample_rate + gain + mapping_family）。
- * 注意 input_sample_rate 只是“原始输入采样率”的提示信息，Opus 解码/RTP 时钟始终是 48k；
- * 这里把它写入 _sample_rate 后，若 OpusHead 中不是 48000，默认 SDP 会输出 opus/<非48000>，与 RFC 7587 不符。
+ * 注意 input_sample_rate 只是“原始输入采样率”的提示信息，Opus 解码/RTP 时钟始终是 48k（RFC 7587），
+ * 所以只取声道数，采样率保持 48000，不用 input_sample_rate 覆盖（否则 SDP 会变成 opus/16000/… 且 RTP 时钟错误）。
  */
 void OpusTrack::setExtraData(const uint8_t *data, size_t size) {
     opus_head_t header;
     if (opus_head_load(data, size, &header) > 0) {
         // Successfully parsed Opus header
-        _sample_rate = header.input_sample_rate;
         _channels = header.channels;
     }
 }
 
-// 由当前声道/采样率合成一个最小 OpusHead（19 字节，mapping_family=0 即单/双声道），供 MP4/enhanced-RTMP 使用
+// 由当前声道/采样率合成一个最小 OpusHead（19 字节，mapping_family=0 即单/双声道），供 MP4/enhanced-RTMP 使用；
+// 采样率恒为 48000，因此 input_sample_rate 字段也写 48000（原始提示值不保留，不影响解码）
 Buffer::Ptr OpusTrack::getExtraData() const {
     struct opus_head_t opus {};
     opus.version = 1;

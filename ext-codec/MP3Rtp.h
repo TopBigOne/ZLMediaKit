@@ -40,7 +40,8 @@ private:
 
 
 /*
- * 解码：去掉 4 字节头后每个 RTP 包直接输出为一帧，不处理 Frag_offset 分片重组。
+ * 解码：去掉 4 字节头，按 Frag_offset 重组分片，出帧时间戳取帧首包的 RTP 时间戳（按 track 采样率时钟换算成 ms）；
+ * 分片丢失或未收齐的帧整帧丢弃，不输出残缺帧。
  */
 class MP3RtpDecoder : public RtpCodec {
 public:
@@ -55,10 +56,11 @@ private:
 
     void flushData();
 
+    size_t getFrameLength() const;
 
 private:
-    uint64_t _last_dts = 0;
-    FrameImp::Ptr _frame;
+    uint32_t _frag_stamp = 0;   // 正在重组的帧的 RTP 时间戳（RTP 时钟），用于校验后续分片属于同一帧
+    FrameImp::Ptr _frame;       // 正在重组的帧
 };
 
 }//namespace mediakit

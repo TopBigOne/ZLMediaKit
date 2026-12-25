@@ -156,10 +156,13 @@ static bool getAVCInfo(const char *sps_raw, size_t sps_len, int &iVideoWidth, in
         }
 
         // 非 High 系列 profile 的 SPS 中没有色度格式字段，规范推定为 4:2:0（chroma_format_idc = 1）
+        // profile 列表按 H.264 7.3.2.1.1；144 为旧版 High 4:4:4（已从规范删除），与 FFmpeg 一致保留兼容
         uint32_t chroma_format_idc = 1;
         if (profile_idc == 100 || profile_idc == 110 || profile_idc == 122 ||
             profile_idc == 244 || profile_idc == 44  || profile_idc == 83  ||
-            profile_idc == 86  || profile_idc == 118 || profile_idc == 128) {
+            profile_idc == 86  || profile_idc == 118 || profile_idc == 128 ||
+            profile_idc == 138 || profile_idc == 139 || profile_idc == 134 ||
+            profile_idc == 135 || profile_idc == 144) {
             chroma_format_idc = bs.read_ue();
             if (chroma_format_idc > 3) {
                 return false;
@@ -323,9 +326,9 @@ bool getAVCInfo(const string &strSps, int &iVideoWidth, int &iVideoHeight, float
     return getAVCInfo(strSps.data(), strSps.size(), iVideoWidth, iVideoHeight, iVideoFps);
 }
 
-// 朴素子串查找，供 splitH264 搜索起始码使用；注意循环条件是 i < len - sublen，不会匹配恰好位于缓冲区末尾的子串
+// 朴素子串查找，供 splitH264 搜索起始码使用；循环到 i == len - sublen，包含恰好位于缓冲区末尾的子串
 static const char *memfind(const char *buf, ssize_t len, const char *subbuf, ssize_t sublen) {
-    for (auto i = 0; i < len - sublen; ++i) {
+    for (ssize_t i = 0; i <= len - sublen; ++i) {
         if (memcmp(buf + i, subbuf, sublen) == 0) {
             return buf + i;
         }
@@ -352,7 +355,8 @@ void splitH264(
             // 找到下一帧  [AUTO-TRANSLATED:7161f54a]
             // Find the next frame
             // 注：若上一个 NALU 末尾恰好带 trailing_zero_8bits(0x00)，这里也会被当作 4 字节起始码的一部分，不影响解码
-            if (*(next_start - 1) == 0x00) {
+            // next_start > ptr：prefix 为 0 且数据开头即 00 00 01 时，不能回看缓冲区之前的字节
+            if (next_start > ptr && *(next_start - 1) == 0x00) {
                 // 这个是00 00 00 01开头  [AUTO-TRANSLATED:b0d79e9e]
                 // This starts with 00 00 00 01
                 next_start -= 1;
@@ -375,7 +379,10 @@ void splitH264(
         }
         // 未找到下一帧,这是最后一帧  [AUTO-TRANSLATED:58365453]
         // The next frame was not found, this is the last frame
-        cb(start - prefix, end - start + prefix, prefix);
+        // 起始码恰好位于缓冲区末尾时（memfind 现在能匹配到末尾位置），其后没有任何 NALU 数据，不输出这个只有起始码的空段
+        if (end > start) {
+            cb(start - prefix, end - start + prefix, prefix);
+        }
         break;
     }
 }
@@ -443,6 +450,10 @@ bool H264Track::ready() const {
  */
 bool H264Track::inputFrame(const Frame::Ptr &frame) {
     using H264FrameInternal = FrameInternal<H264FrameNoCacheAble>;
+    // 只有起始码、没有 NALU header 的空帧直接丢弃，避免下面读越界
+    if (frame->size() <= frame->prefixSize()) {
+        return false;
+    }
     int type = H264_TYPE(frame->data()[frame->prefixSize()]);
     if ((type == H264Frame::NAL_B_P || type == H264Frame::NAL_IDR) && ready()) {
         return inputFrame_l(frame);
@@ -535,8 +546,7 @@ toolkit::Buffer::Ptr H264Track::getExtraData() const {
     extra_data.append((char *)&size, 2);
     extra_data.append(_sps);
     // pps
-    // 注意：此字节实际是 numOfPictureParameterSets = 1，不是 version（原注释有误，仅说明不改）
-    extra_data.push_back(1); // version
+    extra_data.push_back(1); // number of pps
     size = (uint16_t)_pps.size();
     size = htons(size);
     extra_data.append((char *)&size, 2);
@@ -573,11 +583,11 @@ void H264Track::setExtraData(const uint8_t *data, size_t bytes) {
     uint16_t sps_size = data[offset] << 8 | data[offset + 1];
     auto sps_ptr = data + offset + 2;
     offset += (2 + sps_size);
-    CHECK(bytes >= offset + 2); // + pps_size
+    CHECK(bytes >= offset + 3); // + numOfPictureParameterSets + pps_size
     _sps.assign((char *)sps_ptr, sps_size);
 
-    // 按 avcC 布局，SPS 之后应先有 1 字节 numOfPictureParameterSets 再是 2 字节 ppsLength；
-    // 这里直接从 offset 读 ppsLength，没有跳过该计数字节（疑似问题，见报告；按要求不改代码）
+    // 按 avcC 布局，SPS 之后先是 1 字节 numOfPictureParameterSets，再是 2 字节 ppsLength，与 getExtraData 写入的格式对称
+    offset += 1;
     uint16_t pps_size = data[offset] << 8 | data[offset + 1];
     auto pps_ptr = data + offset + 2;
     offset += (2 + pps_size);
@@ -611,6 +621,10 @@ Track::Ptr H264Track::clone() const {
  *   - 其他：关键帧前若源流没带 SPS/PPS，就由 Track 补插，保证 GOP 缓存从配置帧开始，新播放者能立即解码。
  */
 bool H264Track::inputFrame_l(const Frame::Ptr &frame) {
+    // splitH264 可能切出只有起始码的空段（如连续两个起始码），同样丢弃
+    if (frame->size() <= frame->prefixSize()) {
+        return false;
+    }
     int type = H264_TYPE(frame->data()[frame->prefixSize()]);
     if (type == H264Frame::NAL_AUD) {
         // AUD帧丢弃

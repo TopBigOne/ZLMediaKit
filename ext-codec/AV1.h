@@ -52,14 +52,49 @@ public:
     }
 
     /**
-     * 关键帧判断：取第一个 OBU header 的 obu_type(bit3~6)，等于 1(OBU_SEQUENCE_HEADER) 即视为关键帧。
+     * 关键帧判断：跳过开头的 Temporal Delimiter(2)/Metadata(5)/Padding(15) OBU，
+     * 第一个其他 OBU 的 obu_type(bit3~6) 等于 1(OBU_SEQUENCE_HEADER) 即视为关键帧。
      * 原因：编码器在随机接入点(关键帧)前都会重复发送 Sequence Header，解码器拿到它才能开始解码，
      * 因此"以 Sequence Header 开头的 TU"就是可作为 GOP 起点的帧；这样不必深入解析 frame header 的 frame_type。
-     * 注意：只看第一个 OBU，若 TU 以 Temporal Delimiter(type=2) 开头则会判为非关键帧。
+     * 被跳过的 OBU 必须带 obu_size 才能定位下一个 OBU；空帧或数据不足返回 false。
      */
     bool keyFrame() const override {
-        auto ptr = (uint8_t *) this->data() + this->prefixSize();
-        return (*ptr & 0x78) >> 3 == 1;
+        auto ptr = (const uint8_t *) this->data() + this->prefixSize();
+        auto end = (const uint8_t *) this->data() + this->size();
+        while (ptr < end) {
+            uint8_t header = *ptr++;
+            int type = (header & 0x78) >> 3;
+            if (type == 1) {
+                return true;
+            }
+            if (type != 2 && type != 5 && type != 15) {
+                return false;
+            }
+            if (header & 0x04) {
+                // extension header
+                ++ptr;
+            }
+            if (!(header & 0x02)) {
+                // 无 obu_size，无法定位下一个 OBU
+                return false;
+            }
+            // leb128 obu_size，最多 8 字节
+            uint64_t obu_size = 0;
+            bool done = false;
+            for (int i = 0; i < 8 && ptr < end; ++i) {
+                uint8_t byte = *ptr++;
+                obu_size |= uint64_t(byte & 0x7F) << (7 * i);
+                if (!(byte & 0x80)) {
+                    done = true;
+                    break;
+                }
+            }
+            if (!done || obu_size > (uint64_t)(end - ptr)) {
+                return false;
+            }
+            ptr += obu_size;
+        }
+        return false;
     }
     // Sequence Header 与图像数据在同一个 TU 内一起传输，不存在单独的"配置帧"
     bool configFrame() const override { return false; }

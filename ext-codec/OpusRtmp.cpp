@@ -23,18 +23,24 @@ namespace mediakit {
  *   ExHeader(9)  -> 跳过 4 字节 FourCC；SequenceStart 为 OpusHead，否则为 Opus 包
  *   AAC(10)      -> 兼容“套 AAC 壳”的推流：再跳 1 字节 AACPacketType，config 当作 extradata
  *   其它(如 13)  -> 去掉 1 字节头即为 Opus 包
- * 注意整个函数没有长度校验：空包会越界读 data[0]，ExHeader 包不足 5 字节时 size 变负数，
- * 再以 size_t 传给 outputFrame/setExtraData 会被当成超大长度。
+ * 数据来自远端推流，每剥一层头之前都校验剩余长度，长度不足（含剥完后为空）的包直接丢弃。
  */
 void OpusRtmpDecoder::inputRtmp(const RtmpPacket::Ptr &pkt) {
     auto data = pkt->data();
     int size = pkt->size();
+    if (size < 1) {
+        return;
+    }
     auto flags = (uint8_t)data[0];
     auto codec = (RtmpAudioCodec)(flags >> 4);
     auto type = flags & 0x0F;   // enhanced 模式下是 AudioPacketType；传统模式下是 rate/size/type 位
     data++; size--;
     if (codec == RtmpAudioCodec::ex_header) {
         // @todo parse enhance audio header and check fourcc
+        if (size <= 4) {
+            WarnL << "Invalid enhanced rtmp opus packet, size: " << pkt->size();
+            return;
+        }
         data += 4;   // FourCC，当前不校验是否真的是 'Opus'
         size -= 4;
         // AudioPacketType 与视频 PacketType 的 0/1 取值相同，所以借用 RtmpPacketType 枚举；
@@ -46,6 +52,9 @@ void OpusRtmpDecoder::inputRtmp(const RtmpPacket::Ptr &pkt) {
         }
     } else {
         if (codec == RtmpAudioCodec::aac) {
+            if (size <= 1) {
+                return;
+            }
             uint8_t pkt_type = *data;
             data++; size--;
             if (pkt_type == (uint8_t)RtmpAACPacketType::aac_config_header) {
@@ -53,8 +62,11 @@ void OpusRtmpDecoder::inputRtmp(const RtmpPacket::Ptr &pkt) {
                 return;
             }
         }
+        if (size <= 0) {
+            return;
+        }
         outputFrame(data, size, pkt->time_stamp, pkt->time_stamp);
-    } 
+    }
 }
 
 // 通过 Factory 按 track 的 codec 构造帧（引用 pkt 内存、不拷贝）

@@ -151,11 +151,11 @@ static inline void bytestream2_put_be16(PutByteContext *p, uint16_t value) {
 }
 
 static inline void bytestream2_put_be24(PutByteContext *p, uint32_t value) {
-    if (!p->eof && (p->buffer_end - p->buffer >= 2)) {
+    if (!p->eof && (p->buffer_end - p->buffer >= 3)) {
         p->buffer[0] = value >> 16;
         p->buffer[1] = value >> 8;
         p->buffer[2] = value & 0x00FF;
-        p->buffer += 2;
+        p->buffer += 3;
     } else {
         p->eof = 1;
     }
@@ -334,7 +334,7 @@ static int jpeg_create_header(uint8_t *buf, int size, uint32_t type, uint32_t w,
 
     /* JFIF header */
     // APP0 段：长度 16 | "JFIF\0" | 版本 | 密度单位 0(无单位) | X/Y 密度 1:1 | 无缩略图
-    // SOI(2) + APP0(18) 正好 20 字节，与 JPEGFrame::kJFIFSize 对应
+    // SOI(2) + APP0(18) 正好 20 字节（JPEGFrame::kJFIFSize 即按此取的最小帧长）
     jpeg_put_marker(&pbc, APP0);
     bytestream2_put_be16(&pbc, 16);
     bytestream2_put_buffer(&pbc, (const uint8_t *) "JFIF", 5);
@@ -689,15 +689,18 @@ static inline void bytestream_put_buffer(uint8_t **b, const uint8_t *src, unsign
 
 /**
  * 发送一帧 JPEG（移植自 FFmpeg ff_rtp_send_jpeg）。
- * 1. 预解析 JPEG 头部各 marker 段：
+ * 1. 从 SOI 起按标记段逐段解析 JPEG 头部（每段先校验段长不越界，段内读取不超出本段）：
  *      DQT  -> 记下各量化表指针（最多 4 张），首包放进量化表头；
- *      SOF0 -> 校验色度为 1x1 采样，取以 8 像素为单位的宽高；
+ *      SOF0 -> 校验色度为 1x1 采样；按 Y 采样因子确定 type（0x21 -> 0 即 4:2:2，0x22 -> 1 即 4:2:0，
+ *              其它采样 RFC 2435 无法表达，沿用传入值）；取以 8 像素为单位的宽高；
  *      DHT  -> 逐表比对是否为标准 Huffman 表，RFC 2435 不传 DHT，非标准表接收端无法解码；
  *      DRI  -> 置 type |= 0x40 并取 restart interval；
+ *      APPn/COM 等其它段 -> 整段跳过（EXIF/缩略图内部的标记不会被误认）；
  *      SOS  -> 头部结束，i 跳到扫描数据起点后 break。
- * 2. 去掉头部与结尾 EOI，只剩扫描数据；
+ * 2. 去掉头部与结尾 EOI，只剩扫描数据（RFC 2435 负载从扫描数据开始）；
  * 3. 按 MTU 分片：每片 = 主头(8) [+ restart 头(4)] [+ 首片量化表头(4 + 64*n)] + 数据，
- *    Q 固定 255（表随首包传、接收端不缓存），offset 递增，最后一片置 marker，时间戳全帧一致。
+ *    有 DQT 时 Q=255（表随首包传、接收端不缓存）；无 DQT 时 Q=50（RFC 2435 中 Q=50 即标准量化表），
+ *    offset 递增，最后一片置 marker，时间戳全帧一致。
  */
 void JPEGRtpEncoder::rtpSendJpeg(const uint8_t *buf, int size, uint64_t pts, uint8_t type)
 {
@@ -711,26 +714,48 @@ void JPEGRtpEncoder::rtpSendJpeg(const uint8_t *buf, int size, uint64_t pts, uin
     int default_huffman_tables = 0;
     uint8_t *out = nullptr;
     uint16_t restart_interval = 0;
+    bool found_sos = false;
 
     /* preparse the header for getting some info */
-    for (i = 0; i < size; i++) {
-        if (buf[i] != 0xff)
+    // 按标记段遍历：FF xx | Len(2，含自身) | 段内容；SOI/RSTn/TEM 没有长度字段，段间 FF 为填充字节
+    for (i = 0; i + 4 <= size;) {
+        int marker, seg_len, seg_end;
+        if (buf[i] != 0xff) {
+            av_log(s1, AV_LOG_ERROR, "Invalid JPEG marker. Aborted!\n");
+            return;
+        }
+        marker = buf[i + 1];
+        if (marker == 0xff) {
+            i++;
             continue;
+        }
+        if (marker == SOI || marker == TEM || (marker >= RST0 && marker <= RST7)) {
+            i += 2;
+            continue;
+        }
+        if (marker == EOI) {
+            break;
+        }
+        seg_len = AV_RB16(&buf[i + 2]);
+        seg_end = i + 2 + seg_len;
+        if (seg_len < 2 || seg_end > size) {
+            av_log(s1, AV_LOG_ERROR, "Too short JPEG header. Aborted!\n");
+            return;
+        }
 
-        if (buf[i + 1] == DQT) {
+        if (marker == DQT) {
             int tables, j;
-            if (buf[i + 4] & 0xF0)
-                av_log(s1, AV_LOG_WARNING,
-                       "Only 8-bit precision is supported.\n");
-
             /* a quantization table is 64 bytes long */
             // DQT 段长度 Lq 含 2 字节自身，每表 1 字节 Pq/Tq + 64 字节，整除 65 即表数；
             // 表数据从 buf[i+5] 开始（FF DB | Lq(2) | Pq/Tq(1)），表间距 65
-            tables = AV_RB16(&buf[i + 2]) / 65;
-            if (i + 5 + tables * 65 > size) {
+            tables = seg_len / 65;
+            if (i + 4 + tables * 65 > seg_end) {
                 av_log(s1, AV_LOG_ERROR, "Too short JPEG header. Aborted!\n");
                 return;
             }
+            if (tables && (buf[i + 4] & 0xF0))
+                av_log(s1, AV_LOG_WARNING,
+                       "Only 8-bit precision is supported.\n");
             if (nb_qtables + tables > 4) {
                 av_log(s1, AV_LOG_ERROR, "Invalid number of quantisation tables\n");
                 return;
@@ -739,10 +764,14 @@ void JPEGRtpEncoder::rtpSendJpeg(const uint8_t *buf, int size, uint64_t pts, uin
             for (j = 0; j < tables; j++)
                 qtables[nb_qtables + j] = buf + i + 5 + j * 65;
             nb_qtables += tables;
-            // 大致忽略DQT/qtable所占字节数，提高搜寻速度  [AUTO-TRANSLATED:63423997]
-            // Roughly ignore the number of bytes occupied by DQT/qtable to improve search speed
-            i += tables << 6;
-        } else if (buf[i + 1] == SOF0) {
+        } else if (marker == SOF0) {
+            int width, height;
+            // SOF0 段：Lf(2) | P(1) | Y(2) | X(2) | Nf(1) | 每分量 3 字节（Ci, Hi/Vi, Tqi），3 分量时 Lf = 17
+            if (seg_len < 17) {
+                av_log(s1, AV_LOG_ERROR,
+                       "Only 3-component JPEG is supported. Aborted!\n");
+                return;
+            }
             // buf[i+14]/buf[i+17] 是第 2、3 分量（Cb/Cr）的采样因子，必须为 0x11（1x1），
             // 因为 RFC 2435 只能表达 Y 为 2x1/2x2、色度 1x1 的情形
             if (buf[i + 14] != 17 || buf[i + 17] != 17) {
@@ -750,91 +779,109 @@ void JPEGRtpEncoder::rtpSendJpeg(const uint8_t *buf, int size, uint64_t pts, uin
                        "Only 1x1 chroma blocks are supported. Aborted!\n");
                 return;
             }
-            // RTP 主头宽高以 8 像素为单位且只有 1 字节，超过 2040 像素会被截断
-            h = (buf[i + 5] * 256 + buf[i + 6]) / 8;
-            w = (buf[i + 7] * 256 + buf[i + 8]) / 8;
-            // 大致忽略SOF0所占字节数，提高搜寻速度  [AUTO-TRANSLATED:438cbf70]
-            // Roughly ignore the number of bytes occupied by SOF0 to improve search speed
-            i += 16;
-        } else if (buf[i + 1] == DHT) {
+            // buf[i+11] 是 Y 的采样因子，与解码端 jpeg_create_header 的含义一致：
+            // 0x21（2x1）-> type 0（4:2:2），0x22（2x2）-> type 1（4:2:0）；保留可能已置的 0x40（DRI）位
+            if (buf[i + 11] == 0x21) {
+                type &= 0x40;
+            } else if (buf[i + 11] == 0x22) {
+                type = (type & 0x40) | 1;
+            } else {
+                av_log(s1, AV_LOG_WARNING, "Unsupported luma sampling for RFC 2435.\n");
+            }
+            height = buf[i + 5] * 256 + buf[i + 6];
+            width = buf[i + 7] * 256 + buf[i + 8];
+            // RTP 主头宽高以 8 像素为单位且只有 1 字节，超过 2040 像素会被截断（RFC 2435 本身的限制）
+            if ((width > 2040 || height > 2040) && !_size_warned) {
+                _size_warned = true;
+                WarnL << "JPEG resolution " << width << "x" << height
+                      << " exceeds RFC 2435 limit 2040x2040, width/height in RTP header will be truncated";
+            }
+            h = height / 8;
+            w = width / 8;
+        } else if (marker == DHT) {
             // default_huffman_tables 位图：bit0~3 依次为 DC 亮度/DC 色度/AC 亮度/AC 色度 与标准表一致，
             // bit4 表示"见过 DHT 段"。最终必须是 0（无 DHT，隐含标准表）或 31（4 张全是标准表）。
             // 一张 DC 表 = 1(Tc/Th) + 16 + 12 = 29 字节，AC 表 = 1 + 16 + 162 = 179 字节
-            int dht_size = AV_RB16(&buf[i + 2]);
+            // j 从段长字段的第 2 字节开始，buf[j+1] 为每张表的 Tc/Th；dht_size 为段内剩余字节，保证读取不出段
+            int dht_size = seg_len - 2;
+            int j = i + 3;
             default_huffman_tables |= 1 << 4;
-            i += 3;
-            dht_size -= 2;
-            if (i + dht_size >= size)
-                continue;
             while (dht_size > 0)
-                switch (buf[i + 1]) {
+                switch (buf[j + 1]) {
                 case 0x00:
                     if (   dht_size >= 29
-                        && !memcmp(buf + i +  2, avpriv_mjpeg_bits_dc_luminance + 1, 16)
-                        && !memcmp(buf + i + 18, avpriv_mjpeg_val_dc, 12)) {
+                        && !memcmp(buf + j +  2, avpriv_mjpeg_bits_dc_luminance + 1, 16)
+                        && !memcmp(buf + j + 18, avpriv_mjpeg_val_dc, 12)) {
                         default_huffman_tables |= 1;
-                        i += 29;
+                        j += 29;
                         dht_size -= 29;
                     } else {
-                        i += dht_size;
+                        j += dht_size;
                         dht_size = 0;
                     }
                     break;
                 case 0x01:
                     if (   dht_size >= 29
-                        && !memcmp(buf + i +  2, avpriv_mjpeg_bits_dc_chrominance + 1, 16)
-                        && !memcmp(buf + i + 18, avpriv_mjpeg_val_dc, 12)) {
+                        && !memcmp(buf + j +  2, avpriv_mjpeg_bits_dc_chrominance + 1, 16)
+                        && !memcmp(buf + j + 18, avpriv_mjpeg_val_dc, 12)) {
                         default_huffman_tables |= 1 << 1;
-                        i += 29;
+                        j += 29;
                         dht_size -= 29;
                     } else {
-                        i += dht_size;
+                        j += dht_size;
                         dht_size = 0;
                     }
                     break;
                 case 0x10:
                     if (   dht_size >= 179
-                        && !memcmp(buf + i +  2, avpriv_mjpeg_bits_ac_luminance   + 1, 16)
-                        && !memcmp(buf + i + 18, avpriv_mjpeg_val_ac_luminance, 162)) {
+                        && !memcmp(buf + j +  2, avpriv_mjpeg_bits_ac_luminance   + 1, 16)
+                        && !memcmp(buf + j + 18, avpriv_mjpeg_val_ac_luminance, 162)) {
                         default_huffman_tables |= 1 << 2;
-                        i += 179;
+                        j += 179;
                         dht_size -= 179;
                     } else {
-                        i += dht_size;
+                        j += dht_size;
                         dht_size = 0;
                     }
                     break;
                 case 0x11:
                     if (   dht_size >= 179
-                        && !memcmp(buf + i +  2, avpriv_mjpeg_bits_ac_chrominance + 1, 16)
-                        && !memcmp(buf + i + 18, avpriv_mjpeg_val_ac_chrominance, 162)) {
+                        && !memcmp(buf + j +  2, avpriv_mjpeg_bits_ac_chrominance + 1, 16)
+                        && !memcmp(buf + j + 18, avpriv_mjpeg_val_ac_chrominance, 162)) {
                         default_huffman_tables |= 1 << 3;
-                        i += 179;
+                        j += 179;
                         dht_size -= 179;
                     } else {
-                        i += dht_size;
+                        j += dht_size;
                         dht_size = 0;
                     }
                     break;
                 default:
-                    i += dht_size;
+                    j += dht_size;
                     dht_size = 0;
                     continue;
             }
-        } else if (buf[i + 1] == SOS) {
+        } else if (marker == SOS) {
             /* SOS is last marker in the header */
-            i += AV_RB16(&buf[i + 2]) + 2;
-            if (i > size) {
-                av_log(s1, AV_LOG_ERROR,
-                       "Insufficient data. Aborted!\n");
+            i = seg_end;
+            found_sos = true;
+            break;
+        } else if (marker == DRI) {
+            // DRI 段：Lr(2) = 4 | Ri(2)
+            if (seg_len < 4) {
+                av_log(s1, AV_LOG_ERROR, "Too short JPEG header. Aborted!\n");
                 return;
             }
-            break;
-        } else if (buf[i + 1] == DRI) {
             // 有 restart marker：RTP type 加 64，每包携带 Restart Marker 头
             type |= 0x40;
             restart_interval = AV_RB16(&buf[i + 4]);
         }
+        // APPn（JFIF/EXIF 等）、COM 及其它段：整段跳过
+        i = seg_end;
+    }
+    if (!found_sos) {
+        av_log(s1, AV_LOG_ERROR, "No SOS marker found. Aborted!\n");
+        return;
     }
     if (default_huffman_tables && default_huffman_tables != 31) {
         av_log(s1, AV_LOG_ERROR,
@@ -845,6 +892,13 @@ void JPEGRtpEncoder::rtpSendJpeg(const uint8_t *buf, int size, uint64_t pts, uin
         av_log(s1, AV_LOG_WARNING,
                "RFC 2435 suggests two quantization tables, %d provided\n",
                nb_qtables);
+
+    // 有 DQT：Q=255，量化表随首包发送。无 DQT（缩略格式，表不在帧内）：没有表可发，Q=255 会被接收端拒收，
+    // 改用 Q=50 —— 按 RFC 2435 附录 A 的缩放公式 Q=50 正好是标准量化表本身，即假设输入使用标准表
+    uint8_t q = nb_qtables ? 255 : 50;
+    if (!nb_qtables)
+        av_log(s1, AV_LOG_WARNING,
+               "No quantization tables in JPEG, assuming standard tables (Q=50)\n");
 
     /* skip JPEG header */
     // 此时 i 指向 SOS 段之后，即扫描数据起点；JFIF 头一概不发，由接收端重建
@@ -876,11 +930,11 @@ void JPEGRtpEncoder::rtpSendJpeg(const uint8_t *buf, int size, uint64_t pts, uin
         p = rtp_packet->getPayload();
 
         /* set main header */
-        // Type-specific=0 | Fragment Offset | Type | Q=255（量化表在首包带内传输）| Width | Height
+        // Type-specific=0 | Fragment Offset | Type | Q（255：量化表在首包带内传输；50：标准表）| Width | Height
         bytestream_put_byte(&p, 0);
         bytestream_put_be24(&p, off);
         bytestream_put_byte(&p, type);
-        bytestream_put_byte(&p, 255);
+        bytestream_put_byte(&p, q);
         bytestream_put_byte(&p, w);
         bytestream_put_byte(&p, h);
 
@@ -953,13 +1007,11 @@ bool JPEGRtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool) {
 
 ////////////////////////////////////////////////////////////////////////
 
-// 编码入口：跳过 SOI + APP0(JFIF) 共 20 字节，从 DQT 起交给 rtpSendJpeg 预解析；
-// 帧若来自 JPEGFrame 则取其 pixType 作为 RFC 2435 type，否则默认 1（4:2:0）
+// 编码入口：整帧（从 SOI 起）交给 rtpSendJpeg 按标记段解析，APPn/COM 等段在那里逐段跳过；
+// type 初值：帧若来自 JPEGFrame 则取其 pixType，否则默认 1（4:2:0）；SOF0 能判定采样格式时以 SOF0 为准
 bool JPEGRtpEncoder::inputFrame(const Frame::Ptr &frame) {
-    // JFIF头固定20个字节长度  [AUTO-TRANSLATED:bd63b447]
-    // JFIF header is fixed at 20 bytes in length
-    auto ptr = (uint8_t *)frame->data() + frame->prefixSize() + JPEGFrameImp::kJFIFSize;
-    auto len = frame->size() - frame->prefixSize() - JPEGFrameImp::kJFIFSize;
+    auto ptr = (uint8_t *)frame->data() + frame->prefixSize();
+    auto len = frame->size() - frame->prefixSize();
     auto pts = frame->pts();
     auto type = 1;
     auto jpeg = dynamic_pointer_cast<JPEGFrameType>(frame);

@@ -37,7 +37,7 @@
   <text class="s" x="30" y="232">TS 的一个 PES 常装好几帧：</text>
   <text class="s" x="30" y="250">AACTrack::inputFrame 按</text>
   <text class="s" x="30" y="268">aac_frame_length 切子帧，</text>
-  <text class="sm" x="30" y="288">dts += 1024*1000/采样率</text>
+  <text class="sm" x="30" y="288">dts 按累计采样数推算</text>
   <rect class="box" x="20" y="318" width="270" height="62" rx="6"/>
   <text class="tm" x="30" y="338">getFrameFromPtr</text>
   <text class="s" x="30" y="356">首字节是 FFF 同步字 → prefix=7，</text>

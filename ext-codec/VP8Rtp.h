@@ -53,7 +53,9 @@ private:
     bool _gop_dropped = false;
     // 当前帧无效(未收到帧首包或中途丢包)，初始为 true 以等待第一个帧首包
     bool _frame_drop = true;
-    // 上一个包的序号，0 被当作"尚未收到"
+    // 是否已收到过包(_last_seq 是否有效)；不用 _last_seq==0 判断，避免 seq 回绕到 0 时漏检丢包
+    bool _has_last_seq = false;
+    // 上一个包的序号
     uint16_t _last_seq = 0;
     VP8Frame::Ptr _frame;
     DtsGenerator _dts_generator;

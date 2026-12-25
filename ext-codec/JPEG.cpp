@@ -13,13 +13,15 @@ namespace mediakit {
  *   阶段 1：分辨率未知 -> 扫描本帧 SOF0 段拿宽高；
  *   阶段 2：记录下一帧 dts 到 _tmp；
  *   阶段 3：再下一帧用 dts 差（毫秒）算 fps，fps > 0 即 ready。
+ *           dts 相同或回退时无法估算（避免除零得 inf / 无符号下溢），以该帧 dts 重新起算。
  * 就绪前的帧全部丢弃（返回 false），所以开头会丢 2~3 帧。
  */
 bool JPEGTrack::inputFrame(const Frame::Ptr &frame) {
     if (!ready()) {
         if (_height > 0 && _width > 0) {
             if (_tmp == 0) _tmp = frame->dts();
-            else _fps = 1000.0 / (frame->dts() - _tmp); // 只用相邻两帧估算，dts 单位为毫秒
+            else if (frame->dts() > _tmp) _fps = 1000.0 / (frame->dts() - _tmp); // 只用相邻两帧估算，dts 单位为毫秒
+            else _tmp = frame->dts();
         } else getVideoResolution((uint8_t*)frame->data(), frame->size());
         return false;
     }
@@ -82,9 +84,10 @@ RtmpCodec::Ptr getRtmpDecoderByTrack(const Track::Ptr &track) {
     return nullptr;
 }
 
-// 外部（如 C API / 推流输入）直接给出整张 JPEG 内存时使用；pix_type 固定传 0（RFC 2435 type 0 = 4:2:2）
+// 外部（如 C API / 推流输入）直接给出整张 JPEG 内存时使用；此时不知道采样格式，pix_type 传默认值 1
+// （RFC 2435 type 1 = 4:2:0，MJPEG 最常见）。RTP 编码时以 SOF0 中 Y 的采样因子为准，该值仅在 SOF0 无法判定时兜底
 Frame::Ptr getFrameFromPtr(const char *data, size_t bytes, uint64_t dts, uint64_t pts) {
-    return std::make_shared<JPEGFrame<FrameFromPtr>>(0, CodecJPEG, (char *)data, bytes, dts, pts);
+    return std::make_shared<JPEGFrame<FrameFromPtr>>(1, CodecJPEG, (char *)data, bytes, dts, pts);
 }
 
 } // namespace

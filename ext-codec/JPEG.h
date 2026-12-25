@@ -59,26 +59,27 @@ public:
  * 或 FrameFromBuffer<FrameFromPtr>（RTP 解码器重建后持有自己的 buffer）。
  * _pix_type 即 RFC 2435 主头里的 type：0 = YUV 4:2:2（Y 采样 2x1），1 = YUV 4:2:0（Y 采样 2x2），
  * 解码端 jpeg_create_header 也是按这个含义生成 SOF0 采样因子的。
+ * RTP 编码时优先按 SOF0 中 Y 的采样因子（0x21/0x22）确定 type，_pix_type 只在 SOF0 无法判定时使用。
  */
 template <typename Parent>
 class JPEGFrame : public Parent, public JPEGFrameType {
 public:
     // SOI(2 字节) + 标准 APP0/JFIF 段(2 字节 marker + 16 字节内容) = 20 字节；
-    // RTP 编码时直接跳过这 20 字节，因为 RFC 2435 不传 JFIF 头，接收端会自行重建
+    // 仅作为帧长度的下限做合法性检查。RTP 编码不再按固定 20 字节跳过，而是逐段解析 JPEG 标记段
     static constexpr auto kJFIFSize = 20u;
     /**
      *  JPEG/MJPEG帧
-     * @param pix_type pixel format type; AV_PIX_FMT_YUVJ422P || (AVCOL_RANGE_JPEG && AV_PIX_FMT_YUV422P) : 1; AV_PIX_FMT_YUVJ420P || (AVCOL_RANGE_JPEG && AV_PIX_FMT_YUV420P) : 0
+     * @param pix_type RFC 2435 type：0 = 4:2:2（AV_PIX_FMT_YUVJ422P），1 = 4:2:0（AV_PIX_FMT_YUVJ420P）
      *  JPEG/MJPEG frame
-     * @param pix_type pixel format type; AV_PIX_FMT_YUVJ422P || (AVCOL_RANGE_JPEG && AV_PIX_FMT_YUV422P) : 1; AV_PIX_FMT_YUVJ420P || (AVCOL_RANGE_JPEG && AV_PIX_FMT_YUV420P) : 0
-     
+     * @param pix_type RFC 2435 type: 0 = 4:2:2 (AV_PIX_FMT_YUVJ422P), 1 = 4:2:0 (AV_PIX_FMT_YUVJ420P)
+
      * [AUTO-TRANSLATED:d746e541]
      */
     template <typename... ARGS>
     JPEGFrame(uint8_t pix_type, ARGS &&...args) : Parent(std::forward<ARGS>(args)...) {
         _pix_type = pix_type;
-        // JFIF头固定20个字节长度  [AUTO-TRANSLATED:bd63b447]
-        // JFIF header is fixed at 20 bytes in length
+        // 帧长度下限检查（不足一个最小 JFIF 头的数据不可能是合法 JPEG）
+        // Minimum frame length check
         CHECK(this->size() > kJFIFSize);
     }
     size_t prefixSize() const override { return 0; } // JPEG 没有 H264 那种 00 00 00 01 前缀

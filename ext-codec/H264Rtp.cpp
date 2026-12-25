@@ -308,11 +308,15 @@ void H264RtpEncoder::packRtp(const char *ptr, size_t len, uint64_t pts, bool is_
 void H264RtpEncoder::packRtpFu(const char *ptr, size_t len, uint64_t pts, bool is_mark, bool gop_pos){
     auto packet_size = getRtpInfo().getMaxSize() - 2;
     // len-1 <= packet_size 时一个 FU 包就能装下，FU-A 规定不能 S/E 同时置位，所以退回小包模式
-    // （注：此时走 STAP-A 的包长为 len+3，可能比 maxSize 多 1~2 字节，见报告）
     if (len <= packet_size + 1) {
         // 小于FU-A打包最小字节长度要求，采用STAP-A/Single NAL unit packet per H.264 模式  [AUTO-TRANSLATED:b83bb4d1]
         // Less than the minimum byte length requirement for FU-A packaging, use STAP-A/Single NAL unit packet per H.264 mode
-        packRtpSmallFrame(ptr, len, pts, is_mark, gop_pos);
+        if (len + 3 <= getRtpInfo().getMaxSize()) {
+            packRtpSmallFrame(ptr, len, pts, is_mark, gop_pos);
+        } else {
+            // STAP-A 包长 len+3 会超过 maxSize，而 len <= maxSize - 1，Single NALU 一定放得下（packetization-mode=1 也允许 1~23 类型的单 NALU 包）
+            packRtpSingleNalu(ptr, len, pts, is_mark, gop_pos);
+        }
         return;
     }
 

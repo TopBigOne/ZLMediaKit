@@ -85,8 +85,10 @@ private:
 
 /**
  * JPEG RTP 编码器：完整 JPEG 帧 -> 若干 RTP 包
- * 剥离 JFIF 头只发扫描数据，Q 固定填 255 并在首包携带量化表（DQT 里抠出来的），
+ * 按标记段解析 JPEG 头（APPn/COM 等整段跳过），只发 SOS 之后的扫描数据；
+ * 有 DQT 时 Q 填 255 并在首包携带量化表（DQT 里抠出来的），无 DQT 时 Q 填 50（标准量化表）；
  * 按 MTU 分片，fragment offset 递增，最后一片置 marker。
+ * 宽高超过 2040 像素时 RTP 主头会截断（RFC 2435 本身的限制），只告警一次。
  */
 class JPEGRtpEncoder : public RtpCodec {
 public:
@@ -95,8 +97,11 @@ public:
     bool inputFrame(const Frame::Ptr &frame) override;
 
 private:
-    // buf/size 为跳过 JFIF(APP0) 后的数据，type 为 RFC 2435 type（0:4:2:2, 1:4:2:0）
+    // buf/size 为从 SOI 开始的整帧 JPEG，type 为 RFC 2435 type 初值（0:4:2:2, 1:4:2:0），SOF0 能判定时以 SOF0 为准
     void rtpSendJpeg(const uint8_t *buf, int size, uint64_t pts, uint8_t type);
+
+private:
+    bool _size_warned = false; // 是否已告警过宽高超出 RFC 2435 上限
 };
 }//namespace mediakit
 #endif //ZLMEDIAKIT_JPEGRTP_H

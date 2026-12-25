@@ -21,15 +21,15 @@ namespace mediakit {
 
 /*
  * 生成 18 字节 WAVEFORMATEX：wFormatTag 区分 A-law(6)/μ-law(7)，压缩后每采样 8bit。
- * nAvgBytesPerSec/nBlockAlign 按 8000Hz 单声道写死，若 setExtraData 改成了其他规格会与之不一致。
+ * 每个采样 1 字节，故 nBlockAlign = 声道数，nAvgBytesPerSec = 采样率 * 声道数。
  */
 Buffer::Ptr G711Track::getExtraData() const {
     struct wave_format_t wav {};
     wav.wFormatTag = getCodecId() == CodecG711A ? WAVE_FORMAT_ALAW : WAVE_FORMAT_MULAW;
     wav.nChannels = getAudioChannel();
     wav.nSamplesPerSec = getAudioSampleRate();
-    wav.nAvgBytesPerSec = 8000;
-    wav.nBlockAlign = 1;
+    wav.nAvgBytesPerSec = getAudioSampleRate() * getAudioChannel();
+    wav.nBlockAlign = getAudioChannel();
     wav.wBitsPerSample = 8;   // 存储位宽 8bit（track 的 sample_bit=16 指解码后的 PCM）
     auto buff = BufferRaw::create(18 + wav.cbSize);
     wave_format_save(&wav, (uint8_t*)buff->data(), buff->size());
@@ -61,7 +61,7 @@ CodecId getCodecU() {
 }
 
 Track::Ptr getTrackByCodecId_l(CodecId codec, int sample_rate, int channels, int sample_bit) {
-    return std::make_shared<G711Track>(codec, sample_rate, 1, 16);
+    return std::make_shared<G711Track>(codec, sample_rate, channels, 16);
 }
 
 Track::Ptr getTrackByCodecIdA(int sample_rate, int channels, int sample_bit) {
@@ -72,7 +72,7 @@ Track::Ptr getTrackByCodecIdU(int sample_rate, int channels, int sample_bit) {
     return getTrackByCodecId_l(CodecG711U, sample_rate, channels, sample_bit);
 }
 
-// 注意：SDP 中的采样率/声道虽被传入，但 G711Track 构造函数会忽略，统一按 8000/1 处理
+// 静态 PT 无 rtpmap 时 SdpParser 已按 RTP_PT_MAP 填好 8000/1；rtpmap 未写声道时默认 1
 Track::Ptr getTrackBySdp_l(CodecId codec, const SdpTrack::Ptr &track) {
     return std::make_shared<G711Track>(codec, track->_samplerate, track->_channel, 16);
 }

@@ -261,11 +261,12 @@ void VP8RtpDecoder::obtainFrame() {
 bool VP8RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
     auto seq = rtp->getSeq();
     bool ret = decodeRtp(rtp);
-    if (!_gop_dropped && seq != (uint16_t)(_last_seq + 1) && _last_seq) {
+    if (!_gop_dropped && seq != (uint16_t)(_last_seq + 1) && _has_last_seq) {
         _gop_dropped = true;
         WarnL << "start drop vp8 gop, last seq:" << _last_seq << ", rtp:\r\n" << rtp->dumpString();
     }
     _last_seq = seq;
+    _has_last_seq = true;
     return ret;
 }
 
@@ -351,8 +352,8 @@ bool VP8RtpEncoder::inputFrame(const Frame::Ptr &frame) {
     RTPVideoHeaderVP8 info;
     info.InitRTPVideoHeaderVP8();
     info.beginningOfPartition = true;
-    // 注意：VP8Frame::dropAble() 恒为 false，这里会让每个包都带 N=1(非参考帧)，语义疑似取反
-    info.nonReference = !frame->dropAble();
+    // N 位(非参考帧)与 dropAble 同义；VP8Frame::dropAble() 恒为 false，故 N 恒为 0
+    info.nonReference = frame->dropAble();
     uint8_t header[20];
     // 未设置 PictureID 等可选字段，descriptor 只有 1 字节
     int header_size = info.Write(header, sizeof(header));

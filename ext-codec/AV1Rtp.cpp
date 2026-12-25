@@ -392,7 +392,7 @@ AV1RtpDecoder::AggregationHeader AV1RtpDecoder::parseAggregationHeader(uint8_t h
  *  3. N=1：新的 coded video sequence 开始，重置状态并标记当前 TU 为序列起点；
  *  4. 序号空洞 / 孤立续片 / payload 非法：将当前 TU 标为 _drop_frame；
  *  5. marker=1：TU 收尾，完整且已收到 Sequence Header 才输出。
- * 返回值：本包结束并输出了一个 TU 时为 true。
+ * 返回值：本包是否关键帧 TU 的第一个包(新 TU 首包且 N=1 或首个 OBU 为 Sequence Header)，与 VP8/VP9 一致。
  */
 bool AV1RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
     auto payload_size = rtp->getPayloadSize();
@@ -417,6 +417,21 @@ bool AV1RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
 
     const uint8_t* data = payload + kAggregationHeaderSize;
     size_t remaining = payload_size - kAggregationHeaderSize;
+
+    // 返回值按基类约定为"是否关键帧第一个 RTP 包"(RtspMediaSourceImp 用作 GOP 定位)：
+    // 新 TU 的首包(时间戳变化或首次收包)，且 N=1 或首个 OBU 为 Sequence Header 时成立。
+    bool key_first = false;
+    if (!_has_last_stamp || rtp_stamp != _last_rtp_stamp) {
+        key_first = agg_header.starts_new_coded_video_sequence;
+        if (!key_first && !agg_header.first_obu_is_fragment && remaining > 0) {
+            const uint8_t *ptr = data;
+            size_t left = remaining;
+            uint64_t element_size = 0;
+            // W!=1 时首个 element 带 leb128 长度前缀
+            bool ok = agg_header.num_obu_elements == 1 || (readLeb128(ptr, left, element_size) && element_size > 0);
+            key_first = ok && left > 0 && obuType(*ptr) == kObuTypeSequenceHeader;
+        }
+    }
 
     // 序号空洞必须在更新 _last_seq 之前判断；marker 只是 SHOULD，不能作为唯一判据。
     bool seq_gap = _has_last_seq && seq != (uint16_t)(_last_seq + 1);
@@ -517,7 +532,7 @@ bool AV1RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
             _last_dts = stamp;
             _last_rtp_stamp = rtp_stamp;
             _has_last_stamp = true;
-            return false;
+            return key_first;
         }
         _last_dts = stamp;
         _last_rtp_stamp = rtp_stamp;
@@ -526,18 +541,16 @@ bool AV1RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
             WarnL << "AV1 RTP packet before keyframe, dropping";
             _frame->_buffer.clear();
             obtainFrame();
-            return false;
+            return key_first;
         }
-        // 注意：基类约定返回值是"是否关键帧第一个 RTP 包"(RtspMediaSourceImp 用作 GOP 定位)，
-        // 这里却在每个 TU 的末包返回 true，与 VP8/VP9 解码器语义不一致
         flushFrame(stamp);
-        return true;
+        return key_first;
     }
 
     _last_dts = stamp;
     _last_rtp_stamp = rtp_stamp;
     _has_last_stamp = true;
-    return false;
+    return key_first;
 }
 
 /**

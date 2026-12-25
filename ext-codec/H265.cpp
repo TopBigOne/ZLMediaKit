@@ -478,6 +478,10 @@ bool H265Track::ready() const {
  *          必须按起始码拆成多个 NALU 逐个处理，否则参数集会被当作一帧整体转发、Track 也拿不到 SPS。
  */
 bool H265Track::inputFrame(const Frame::Ptr &frame) {
+    // 空帧（只有起始码或长度为 0）没有 NALU header，直接丢弃，避免下面越界读
+    if (frame->size() <= frame->prefixSize()) {
+        return false;
+    }
     int type = H265_TYPE(frame->data()[frame->prefixSize()]);
     if (!frame->configFrame() && type != H265Frame::NAL_SEI_PREFIX && ready()) {
         return inputFrame_l(frame);
@@ -664,7 +668,9 @@ void H265Track::insertConfigFrame(const Frame::Ptr &frame) {
 }
 
 // ---- 以下工具仅用于生成 SDP fmtp 的 profile-id/level-id/tier-flag（RFC 7798 7.1） ----
-// 与上面的 H265BS 功能重叠，是另一套更简单的实现；注意它们不在匿名命名空间里，具有外部链接。
+// 与上面的 H265BS 功能重叠，是另一套更简单的实现；放在匿名命名空间内，仅本文件可见，避免 ODR 冲突。
+namespace {
+
 class BitReader {
 public:
     BitReader(const uint8_t* data, size_t size) : _data(data), _size(size), _bitPos(0) {}
@@ -718,7 +724,7 @@ std::vector<uint8_t> removeEmulationPrevention(const uint8_t *data, size_t size)
 // 注意：下面的字段偏移是按 SPS 布局写的（id(4)+max_sub_layers(3)+nesting(1) 后紧接 profile_tier_level）；
 // VPS 在 PTL 前还有 reserved/max_layers/0xffff 等 24 bit，实际调用方也只传 SPS。
 // 只读 general 部分，不需要遍历子层，因此 max_sub_layers_minus1 读出后未使用。
-// BitReader 越界会抛 std::runtime_error，本函数不捕获。
+// BitReader 越界会抛 std::runtime_error，本函数不捕获，由调用方 H265Sdp 捕获并降级。
 HevcProfileInfo parse_hevc_profile_tier_level(const uint8_t *nalu, size_t size) {
     // 去掉起始码 (00 00 01 或 00 00 00 01)
     size_t offset = 0;
@@ -771,6 +777,8 @@ HevcProfileInfo parse_hevc_profile_tier_level(const uint8_t *nalu, size_t size) 
     return info;
 }
 
+} // namespace
+
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 /**
@@ -805,9 +813,20 @@ public:
         _printer << "a=rtpmap:" << payload_type << " " << getCodecName(CodecH265) << "/" << 90000 << "\r\n";
 
         // fmtp（RFC 7798 7.1）：profile/level/tier 让对端判断能否解码；sprop-vps/sps/pps 为 base64 的参数集，
-        // 对端（如 H265Track getTrackBySdp）可直接据此建 Track，无需等待带内参数集
-        auto info = parse_hevc_profile_tier_level((uint8_t *)strSPS.data(), strSPS.size());
-        _printer << "a=fmtp:" << payload_type << " level-id=" << info.level_id << "; profile-id=" << info.profile_id << "; tier-flag=" << info.tier_flag << "; ";
+        // 对端（如 H265Track getTrackBySdp）可直接据此建 Track，无需等待带内参数集。
+        // SPS 过短/畸形时解析会抛异常：捕获后只省略 level-id/profile-id/tier-flag，仍输出 sprop-*，不影响 SDP 生成
+        HevcProfileInfo info;
+        bool ptl_ok = false;
+        try {
+            info = parse_hevc_profile_tier_level((uint8_t *)strSPS.data(), strSPS.size());
+            ptl_ok = true;
+        } catch (const std::exception &ex) {
+            WarnL << "解析H265 SPS profile_tier_level失败, sdp将不输出level-id/profile-id/tier-flag: " << ex.what();
+        }
+        _printer << "a=fmtp:" << payload_type << " ";
+        if (ptl_ok) {
+            _printer << "level-id=" << info.level_id << "; profile-id=" << info.profile_id << "; tier-flag=" << info.tier_flag << "; ";
+        }
         _printer << "sprop-vps=";
         _printer << encodeBase64(strVPS) << "; ";
         _printer << "sprop-sps=";

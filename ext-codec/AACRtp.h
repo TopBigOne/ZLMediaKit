@@ -57,6 +57,7 @@ private:
 
 private:
     uint64_t _last_dts = 0;   // 上一个 RTP 包的时间戳(ms)，用于估算一包多 AU 时每个 AU 的时间间隔
+    uint16_t _last_seq = 0;   // 上一个 RTP 包的 seq，用于发现分片丢失
     FrameImp::Ptr _frame;     // 正在拼装的 AU（AU 跨多个 RTP 包分片时会累积多次）
 };
 

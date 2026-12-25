@@ -87,6 +87,7 @@ private:
  * （供 RTSP 播放、WebRTC 播放等使用）。
  * 打包策略（RFC 6184）：
  *   - NALU 能放进一个包：配置 rtp.h264_stap_a=1 时用只含一个 NALU 的 STAP-A（兼容 WebRTC），否则用 Single NALU；
+ *     STAP-A 多出的 3 字节放不下、但 Single NALU 放得下时，改用 Single NALU，保证不超过 MaxSize；
  *   - 放不下：FU-A 分片。
  * marker 位：一个访问单元（同一时间戳的所有 NALU）的最后一个 RTP 包置 1。由于事先不知道某个 NALU 是否是 AU 的最后一个，
  *   普通模式下会缓存一帧（_last_frame），等下一帧到来比较 pts 再决定；低延迟模式则每个 NALU 都置 marker。

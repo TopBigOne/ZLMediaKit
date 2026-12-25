@@ -69,9 +69,17 @@ bool MP2VRtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
  *
  * 解码只用到 T（决定头长）和 P（帧类型），其余字段对重组 ES 无影响，故注释掉。
  * 帧边界两种判定：
- *   1. 时间戳变化：上一帧 marker 包丢了也能切帧（先把旧帧输出，再开始新帧）；
+ *   1. 时间戳变化：兼容不置 marker 的发送端（seq 连续时才输出旧帧，再开始新帧）；
  *   2. marker 位：正常的帧结束，立即输出，减少一帧延迟。
+ * 丢包（seq 跳变）：丢弃正在拼接的残缺帧；若跳变后的包不是帧起点，继续丢弃同一时间戳的分片，
+ * 直到时间戳变化或收到该帧 marker（_drop_flag/_drop_stamp），保证残缺帧不会被输出。
  */
+// 负载是否以 sequence header(B3) / GOP header(B8) / picture header(00) 开头，即一帧的起点
+static bool isFrameStart(const uint8_t *data, size_t size) {
+    return size >= 4 && data[0] == 0x00 && data[1] == 0x00 && data[2] == 0x01
+        && (data[3] == 0xB3 || data[3] == 0xB8 || data[3] == 0x00);
+}
+
 bool MP2VRtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
     auto payload_size = rtp->getPayloadSize();
     if (payload_size <= (ssize_t)kMP2VHeaderSize) {
@@ -100,30 +108,40 @@ bool MP2VRtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
     auto es_data = payload + header_size;
     auto es_size = payload_size - header_size;
 
-    // 检查是否为新帧（时间戳变化）
-    if (!_frame->_buffer.empty() && stamp != _frame->_pts) {
-        // 时间戳变化，输出上一帧
-        outputFrame(rtp);
-    }
-
-    // 注意：下方 seq 跳变分支会 clear buffer，导致同一帧的后续分片也会走进这里被当作"新帧开始"，
-    // 从而 _drop_flag 被复位，残缺的帧尾仍会被拼接（最终靠 keyFrame/GOP 丢弃逻辑兜底）
-    if (_frame->_buffer.empty()) {
-        // 新帧开始
-        _frame->_pts = stamp;
-        _drop_flag = false;
-        _picture_type = picture_type;
+    // 先检测 seq 不连续，再处理时间戳切帧：否则上一帧 marker 包丢失时，
+    // 新帧首包会先触发"时间戳变化输出上一帧"，把缺尾的帧输出出去
+    if (seq != (uint16_t)(_last_seq + 1) && _last_seq) {
+        bool new_frame = _frame->_buffer.empty() || stamp != _frame->_pts;
+        // 正在拼接的帧（如有）已残缺，整帧丢弃
+        _frame->_buffer.clear();
+        // 本包若是新帧起点（时间戳变了且负载以 sequence/GOP/picture header 开头），从本包开始正常组帧；
+        // 否则本包是某帧的中间分片，丢弃同一时间戳的后续分片，直到下一帧起点
+        _drop_flag = !(new_frame && isFrameStart(es_data, es_size));
+        _drop_stamp = stamp;
     }
 
     if (_drop_flag) {
-        return false;
+        if (stamp == _drop_stamp) {
+            if (rtp->getHeader()->mark) {
+                // 被丢弃帧的最后一个分片，下一个包即新帧起点
+                _drop_flag = false;
+            }
+            return false;
+        }
+        // 时间戳变化 = 被丢弃帧已结束，本包是新帧起点
+        _drop_flag = false;
     }
 
-    // 检测 seq 不连续，丢弃当前帧
-    if (!_frame->_buffer.empty() && seq != (uint16_t)(_last_seq + 1) && _last_seq) {
-        _drop_flag = true;
-        _frame->_buffer.clear();
-        return false;
+    // 检查是否为新帧（时间戳变化）
+    if (!_frame->_buffer.empty() && stamp != _frame->_pts) {
+        // 时间戳变化而上一帧没收到 marker：seq 连续（丢包已在上面处理），说明发送端未置 marker，上一帧完整，输出
+        outputFrame(rtp);
+    }
+
+    if (_frame->_buffer.empty()) {
+        // 新帧开始
+        _frame->_pts = stamp;
+        _picture_type = picture_type;
     }
 
     // 追加 ES 数据
@@ -204,23 +222,23 @@ void MP2VRtpEncoder::parsePictureInfo(const uint8_t *data, size_t size) {
 
             // 解析 motion vector codes (vbv_delay 之后)
             // picture header: temporal_reference(10) + picture_coding_type(3) + vbv_delay(16)
-            // 按上面的位布局，full_pel_forward_vector 位于 bit29，即 data[i+7] 的 (>>2)&1；
-            // 下面代码从 data[i+8] 开始取，整体偏后了一个字节（疑似问题，未修改）
-            if (i + 8 < size) {
-                uint8_t extra_byte = data[i + 8];
+            // 按上面的位布局：full_pel_forward_vector 位于 bit29，即 data[i+7] 的 (>>2)&1，
+            // forward_f_code 跨 data[i+7] 低 2 位与 data[i+8] 最高位；backward 两个字段在 data[i+8] 的 bit6~3
+            if (i + 7 < size) {
+                uint8_t extra_byte = data[i + 7];
                 if (_picture_type == 2 /* P */ || _picture_type == 3 /* B */) {
                     // full_pel_forward_vector(1) + forward_f_code(3)
                     _ffv = (extra_byte >> 2) & 0x01;
                     _ffc = ((extra_byte & 0x03) << 1);
-                    if (i + 9 < size) {
-                        _ffc |= (data[i + 9] >> 7) & 0x01;
+                    if (i + 8 < size) {
+                        _ffc |= (data[i + 8] >> 7) & 0x01;
                     }
                 }
                 if (_picture_type == 3 /* B */) {
                     // full_pel_backward_vector(1) + backward_f_code(3) 紧跟在 forward 之后
-                    if (i + 9 < size) {
-                        _fbv = (data[i + 9] >> 6) & 0x01;
-                        _bfc = (data[i + 9] >> 3) & 0x07;
+                    if (i + 8 < size) {
+                        _fbv = (data[i + 8] >> 6) & 0x01;
+                        _bfc = (data[i + 8] >> 3) & 0x07;
                     }
                 }
             }

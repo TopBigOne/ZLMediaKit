@@ -62,6 +62,8 @@ private:
     uint32_t _pkt_dur_ms = 20;            // 每个 RTP 包的时长，可通过 RTP_ENCODER_PKT_DUR_MS 设置（20~180，按 20 向上取整）
     uint32_t _pkt_bytes = 0;              // 每包字节数，首帧时按 _pkt_dur_ms 计算一次
     toolkit::BufferLikeString _buffer;    // 尚未凑满一包的残留数据
+    bool _has_last_stamp = false;         // 是否已输出过包
+    uint64_t _last_stamp = 0;             // 上一个输出包的时间戳(ms，已对齐到 _pkt_dur_ms 网格)
 };
 
 }//namespace mediakit

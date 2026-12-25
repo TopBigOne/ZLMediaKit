@@ -23,6 +23,7 @@ namespace mediakit {
  * 使用 DefaultSdp：RTP 时钟 = track 采样率；PT<96 时不输出 rtpmap。
  * 注意与 RFC 3551 的差异：静态 PT 14 (MPA) 规定时钟为 90000，而 zl 的 Rtsp.h 把 PT 14 映射成 CodecMP3/44100，
  * 两端都是 zl 时能自洽，但对接按标准实现的第三方接收端时时间戳会按 90k 解释。动态 PT 时 rtpmap 名称为 "MP3"（非标准名）。
+ * 这是已知差异，有意保持现状：改成 90k 会破坏与现有 zl 部署之间的互通。
  */
 Sdp::Ptr MP3Track::getSdp(uint8_t payload_type) const {
     return std::make_shared<DefaultSdp>(payload_type, *this);

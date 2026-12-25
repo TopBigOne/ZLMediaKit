@@ -18,9 +18,10 @@ bool VP8Track::inputFrame(const Frame::Ptr &frame) {
     if (frame->keyFrame()) {
         if (frame->size() - frame->prefixSize() < 10)
             return false;
-        // 注意：dataPtr 是 char*，字节 >=0x80 时会符号扩展；不过下一行库函数会用无符号方式重新写入 _width/_height
-        _width = ((dataPtr[7] << 8) + dataPtr[6]) & 0x3FFF;
-        _height = ((dataPtr[9] << 8) + dataPtr[8]) & 0x3FFF;
+        // 按无符号字节取值，避免 char 符号扩展算错宽高(随后库函数也会用无符号方式重写 _width/_height)
+        auto bytes = (const uint8_t *)dataPtr;
+        _width = ((bytes[7] << 8) + bytes[6]) & 0x3FFF;
+        _height = ((bytes[9] << 8) + bytes[8]) & 0x3FFF;
         webm_vpx_codec_configuration_record_from_vp8(&_vpx, &_width, &_height, dataPtr, frame->size() - frame->prefixSize());
         // InfoL << _width << "x" << _height;
     }

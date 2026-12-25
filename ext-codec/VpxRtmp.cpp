@@ -65,9 +65,9 @@ void VpxRtmpDecoder::inputRtmp(const RtmpPacket::Ptr &pkt) {
         uint8_t *cts_ptr = (uint8_t *)(pkt->buffer.data() + 2);
         // SI24 符号扩展为 int32：加 0xff800000 再异或，等价于把 bit23 作为符号位扩展到高 8 位
         int32_t cts = (load_be24(cts_ptr) + 0xff800000) ^ 0xff800000;
-        // 国内扩展(12) Vpx rtmp
-        // 注意：RtmpPacket::isConfigFrame() 经典格式下只识别 H264/H265，对 AV1(13)/VP8(14)/VP9(15) 恒为 false，
-        // 因此这里的配置包分支实际走不到，PacketType=0 的配置包会被当作普通帧输出
+        // 国内扩展 Vpx rtmp：CodecID AV1=13 / VP8=14 / VP9=15
+        // 关键帧且 PacketType=0(AVC 风格 config header，与 makeConfigPacket 对应)即配置包，
+        // 判断逻辑在 RtmpPacket::isConfigFrame()，RtmpMediaSourceImp 缓存配置包也用它，两边保持一致
         if (pkt->isConfigFrame()) {
             getTrack()->setExtraData((uint8_t *)pkt->data() + 5, pkt->size() - 5);
         } else {

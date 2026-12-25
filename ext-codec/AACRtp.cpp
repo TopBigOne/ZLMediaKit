@@ -63,13 +63,13 @@ void AACRtpDecoder::obtainFrame() {
 
 /*
  * RTP -> AAC 帧，支持两种常见情况：
- *  1) 一包多 AU（聚合）：按 AU-header 逐个切出；包内各 AU 的时间间隔用 (本包ts - 上包ts)/AU数 估算，
+ *  1) 一包多 AU（聚合）：按 AU-header 逐个切出；RFC 3640 规定 RTP 时间戳是包内第一个 AU 的时间，
+ *     第 i 个 AU 的 dts = 本包 stamp + i * 间隔，间隔用 (本包ts - 上包ts)/AU数 估算，
  *     估算值不在 [0,100]ms 内（乱序/回绕/首包）时置 0；
- *  2) 一个 AU 跨多包（分片）：每片的 AU-size 都是整帧长度，_frame 累积到 >= AU-size 才输出。
+ *  2) 一个 AU 跨多包（分片）：每片的 AU-size 都是整帧长度，_frame 累积到 >= AU-size 才输出；
+ *     各分片 RTP 时间戳相同，出帧时用的本包 stamp 即该 AU 的时间戳。
+ *     包开始时若还有未拼完的 AU 且 seq 不连续，说明分片丢失，丢弃残缺数据。
  * 假定 fmtp 为 sizelength=13;indexlength=3（每个 AU-header 2 字节），并未真正解析 SDP 参数。
- * 注意：
- *  - 输出帧的 dts 以“上一个包”的时间戳 _last_dts 为基准，而不是本包 stamp，整体会滞后约一个包的时长；
- *  - 没有基于 seq 的丢包检测，分片丢失时可能把残缺数据拼进下一帧。
  */
 bool AACRtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
     auto payload_size = rtp->getPayloadSize();
@@ -106,6 +106,14 @@ bool AACRtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
     auto au_header_ptr = ptr + 2;
     ptr = au_header_ptr + au_headers_size;
 
+    auto seq = rtp->getSeq();
+    if (!_frame->_buffer.empty() && seq != (uint16_t)(_last_seq + 1)) {
+        // 上一个 AU 的分片还没拼完就发生了丢包，残缺数据不能拼进来
+        WarnL << "aac rtp packet loss:" << _last_seq << " -> " << seq << ", drop incomplete frame";
+        _frame->_buffer.clear();
+    }
+    _last_seq = seq;
+
     if (!_last_dts) {
         // 记录第一个时间戳  [AUTO-TRANSLATED:2e85b398]
         // Record the first timestamp
@@ -136,7 +144,7 @@ bool AACRtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
         if (_frame->size() >= (size_t)size) {
             // 设置当前audio unit时间戳  [AUTO-TRANSLATED:eee18d6e]
             // Set the current audio unit timestamp
-            _frame->_dts = _last_dts + i * dts_inc;
+            _frame->_dts = stamp + i * dts_inc;
             flushData();
         }
     }

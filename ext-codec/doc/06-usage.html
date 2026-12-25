@@ -46,7 +46,7 @@ dev-&gt;inputAAC(raw_aac, raw_len, dts_ms, adts_header);   // adts_header 可为
 <li><b>Track 什么时候 ready。</b><code>initVideo</code> 传入的宽高帧率并不进 Track（<a class="src" data-path="src/Common/Device.cpp" data-line="132"></a>），H264/H265 Track 要等收到 SPS/PPS(/VPS) 才 ready，各协议 Muxer 也要等 Track ready 才会创建。编码器必须在关键帧前输出参数集（大多数编码器默认如此）。</li>
 <li><b>帧可以是粘连的。</b><code>getFrameFromPtr</code> 构造的是零拷贝的 <code>H265FrameNoCacheAble</code>，Track 的慢路径会按起始码切开（见 <a href="02-h264-h265.html">02</a>）。<code>DevChannel::inputFrame</code> 用 <code>getCacheAbleFrame</code> 拷贝一次再切到 poller 线程执行（<a class="src" data-path="src/Common/Device.cpp" data-line="142"></a>），所以调用方的内存回调返回后即可复用。</li>
 <li><b>dts 传 0</b> 时 <code>DevChannel</code> 用内部计时器生成（<a class="src" data-path="src/Common/Device.cpp" data-line="76"></a>），pts 传 0 则等于 dts。</li>
-<li><b>其他编码</b>：Opus / G711 / L16 等用 <code>initAudio</code> + <code>inputAudio</code>；任意编码都可以绕过这些便捷函数，直接 <code>addTrack(Factory::getTrackByCodecId(codec, …))</code> + <code>inputFrame(Factory::getFrameFromPtr(codec, …))</code>——这正是 <code>MultiMediaSourceMuxer</code> 的通用接口（帧回调在 <a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="867"></a>）。</li>
+<li><b>其他编码</b>：Opus / G711 / L16 等用 <code>initAudio</code> + <code>inputAudio</code>；任意编码都可以绕过这些便捷函数，直接 <code>addTrack(Factory::getTrackByCodecId(codec, …))</code> + <code>inputFrame(Factory::getFrameFromPtr(codec, …))</code>——这正是 <code>MultiMediaSourceMuxer</code> 的通用接口（帧回调在 <a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="872"></a>）。</li>
 </ul>
 
 <h2>2. C API：mk_media</h2>
@@ -121,7 +121,7 @@ encoder-&gt;makeConfigPacket();</code></pre>
 <table>
 <tr><th>#</th><th>位置</th><th>做什么</th></tr>
 <tr><td>①</td><td><code>src/Extension/Frame.h</code> 的 <code>CODEC_MAP</code>（<a class="src" data-path="src/Extension/Frame.h" data-line="35"></a>）</td><td>加一行 <code>XX(CodecFoo, TrackVideo, 24, "FOO", PSI_STREAM_xxx, MOV_OBJECT_xxx)</code>：枚举值、轨道类型、数值（C API 里的 <code>MKCodecFoo</code>）、SDP 编码名、TS/PS 流类型、MP4 object id 一处定义</td></tr>
-<tr><td>②</td><td><code>ext-codec/Foo.h</code>、<code>Foo.cpp</code></td><td><code>FooFrameHelper</code>（keyFrame / configFrame / dropAble / decodeAble），<code>FooTrack</code>（ready / getSdp / getExtraData / setExtraData / clone，视频可直接继承 <code>VideoTrackImp</code>），文件末尾匿名命名空间里的 8 个回调和 <code>CodecPlugin foo_plugin</code>。照着 <code>VP8.cpp</code>（<a class="src" data-path="ext-codec/VP8.cpp" data-line="78"></a>）写最省事</td></tr>
+<tr><td>②</td><td><code>ext-codec/Foo.h</code>、<code>Foo.cpp</code></td><td><code>FooFrameHelper</code>（keyFrame / configFrame / dropAble / decodeAble），<code>FooTrack</code>（ready / getSdp / getExtraData / setExtraData / clone，视频可直接继承 <code>VideoTrackImp</code>），文件末尾匿名命名空间里的 8 个回调和 <code>CodecPlugin foo_plugin</code>。照着 <code>VP8.cpp</code>（<a class="src" data-path="ext-codec/VP8.cpp" data-line="79"></a>）写最省事</td></tr>
 <tr><td>③</td><td><code>ext-codec/FooRtp.h</code>、<code>FooRtp.cpp</code></td><td>继承 <code>RtpCodec</code>：编码器重写 <code>inputFrame</code>，用 <code>getRtpInfo().makeRtp()</code> 造包、<code>RtpCodec::inputRtp(rtp, key_pos)</code> 输出；解码器重写 <code>inputRtp</code>，组好帧后 <code>RtpCodec::inputFrame(frame)</code>。没有专门 RTP 规范的格式直接返回 <code>CommonRtpEncoder/Decoder</code></td></tr>
 <tr><td>④</td><td><code>src/Extension/Factory.cpp</code></td><td>加一行 <code>REGISTER_CODEC(foo_plugin);</code>。<code>ext-codec/CMakeLists.txt</code> 用 <code>file(GLOB …)</code> 收集源文件（<a class="src" data-path="ext-codec/CMakeLists.txt" data-line="27"></a>），新文件重新运行 cmake 即可编进去</td></tr>
 <tr><td>⑤</td><td>RTMP / FLV</td><td>写 <code>FooRtmp</code> 或复用 <code>CommonRtmp</code> / <code>VpxRtmp</code>；同时改 <code>Factory.cpp</code> 的 <code>getAmfByCodecId</code>、<code>getVideoCodecIdByAmf</code>，以及 <code>Rtmp.h</code> 的 <code>RTMP_CODEC_MAP</code>（<a class="src" data-path="src/Rtmp/Rtmp.h" data-line="393"></a>，FourCC / 传统 codec id）</td></tr>
@@ -135,7 +135,7 @@ encoder-&gt;makeConfigPacket();</code></pre>
 <li>帧对象要按约定用 <code>FrameImp</code>（自持内存，可缓存）或 <code>FrameFromPtr</code>（零拷贝，<code>cacheAble()</code> 为 false）；需要跨调用保存帧时用 <code>Frame::getCacheAbleFrame</code>，H264RtpEncoder 缓存 SPS/PPS 就是这样做的。</li>
 <li>RTP 解码器的 <code>inputRtp</code> 返回值会被 <code>RtspMediaSourceImp</code> 当作 GOP 起点标记，只应在"关键帧（或其前置配置帧）的第一个包"返回 true。</li>
 <li><code>getSdp</code> 里声明的时钟频率要和 RTP 时间戳一致：RtspMuxer 用 <code>sdp-&gt;getSampleRate()</code> 设置打包器的时钟。</li>
-<li>解析外部输入（RTP payload、RTMP 包、extradata）时先做长度检查——<a href="07-known-issues.html">07</a> 里有好几条越界读正是缺了这一步。</li>
+<li>解析外部输入（RTP payload、RTMP 包、extradata）时先做长度检查——<a href="07-known-issues.html">07</a> 里修掉的好几条越界读正是缺了这一步。</li>
 </ul>
 </div>
 

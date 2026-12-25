@@ -127,6 +127,16 @@ uint8_t getAudioRtmpFlags(const Track::Ptr &track) {
                 case 5512: // not MP3
                     flvSampleRate = 0;
                     break;
+                case 48000:
+                case 32000:
+                    // FLV 的 SoundRate 只有 2bit，表示不了 48k/32k；MP3/MP2 的解码端以帧头里的采样率为准，
+                    // 这里沿用 FFmpeg flvenc 的做法写 44100 的标识(常见于 DVB 来源的 48k MP2)
+                    if (flvAudioType == (uint8_t)RtmpAudioCodec::mp3) {
+                        flvSampleRate = 3;
+                        break;
+                    }
+                    WarnL << "FLV does not support sample rate " << iSampleRate << " ,choose from (44100, 22050, 11025)";
+                    return 0;
                 default: WarnL << "FLV does not support sample rate " << iSampleRate << " ,choose from (44100, 22050, 11025)"; return 0;
             }
 
@@ -213,6 +223,10 @@ bool RtmpPacket::isConfigFrame() const {
             }
             // IsExHeader == 0
             switch ((RtmpVideoCodec)getRtmpCodecId()) {
+                // 国内扩展的 AV1/VP8/VP9 沿用 AVC 风格头：PacketType=0 为配置包(av1C/vpcC)
+                case RtmpVideoCodec::av1:
+                case RtmpVideoCodec::vp8:
+                case RtmpVideoCodec::vp9:
                 case RtmpVideoCodec::h265:
                 case RtmpVideoCodec::h264: {
                     return (RtmpH264PacketType)buffer[1] == RtmpH264PacketType::h264_config_header;

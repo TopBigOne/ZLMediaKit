@@ -252,6 +252,8 @@ AMFValue Factory::getAmfByCodecId(CodecId codecId) {
         case CodecOpus: return enhanced ? AMFValue((int)RtmpAudioCodec::fourcc_opus) : AMFValue((int)RtmpAudioCodec::opus);
         case CodecADPCM: return AMFValue((int)RtmpAudioCodec::adpcm);
         case CodecMP3: return AMFValue((int)RtmpAudioCodec::mp3);
+        // FLV 没有 MPEG-1/2 Layer I/II 的 SoundFormat，按惯例借用 MP3(2)，解码端可据 MPEG 音频帧头自行识别 Layer
+        case CodecMP2A: return AMFValue((int)RtmpAudioCodec::mp3);
         case CodecAV1: return enhanced ? AMFValue((int)RtmpVideoCodec::fourcc_av1) : AMFValue((int)RtmpVideoCodec::av1);
         case CodecVP8: return enhanced ? AMFValue((int)RtmpVideoCodec::fourcc_vp8) : AMFValue((int)RtmpVideoCodec::vp8);
         case CodecVP9: return enhanced ? AMFValue((int)RtmpVideoCodec::fourcc_vp9) : AMFValue((int)RtmpVideoCodec::vp9);

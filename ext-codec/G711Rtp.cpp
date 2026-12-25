@@ -28,8 +28,9 @@ void G711RtpEncoder::setOpt(int opt, const toolkit::Any &param) {
  *  - _buffer 中残留的是上一帧尾部数据，它们在时间上早于当前帧，
  *    因此本次第一包的起始时间 = 当前帧 pts - 残留字节对应的时长；
  *  - 之后每出一包 in_pts += _pkt_dur_ms；
- *  - 实际写入 RTP 的时间戳再向上对齐到 _pkt_dur_ms 的整数倍，使输出时间戳落在 20ms 网格上
- *    （输入 pts 抖动较大时，相邻包可能对齐到同一值或跳过一格）。
+ *  - 实际写入 RTP 的时间戳再向上对齐到 _pkt_dur_ms 的整数倍，使输出时间戳落在 20ms 网格上；
+ *    数据是连续切出来的，相邻包理应正好差一格：对齐结果与“上一包 + 一格”只差一格以内（输入 pts 抖动导致的
+ *    重复或跳格）时，直接用“上一包 + 一格”；偏差更大才认为输入时间戳真的跳变，按对齐结果重新同步。
  *  - mark 恒为 false，音频连续流不需要 mark。
  */
 bool G711RtpEncoder::inputFrame(const Frame::Ptr &frame) {
@@ -48,7 +49,16 @@ bool G711RtpEncoder::inputFrame(const Frame::Ptr &frame) {
     _buffer.append(ptr, size);
 
     while (_buffer.size() >= _pkt_bytes) {
-        auto tmp = (in_pts+_pkt_dur_ms-1)/_pkt_dur_ms*_pkt_dur_ms;
+        uint64_t tmp = (in_pts+_pkt_dur_ms-1)/_pkt_dur_ms*_pkt_dur_ms;
+        if (_has_last_stamp) {
+            auto expect = _last_stamp + _pkt_dur_ms;
+            auto diff = (int64_t)(tmp - expect);
+            if (diff >= -(int64_t)_pkt_dur_ms && diff <= (int64_t)_pkt_dur_ms) {
+                tmp = expect;
+            }
+        }
+        _last_stamp = tmp;
+        _has_last_stamp = true;
         RtpCodec::inputRtp(getRtpInfo().makeRtp(TrackAudio, _buffer.data(), _pkt_bytes, false, tmp), false);
          in_pts += _pkt_dur_ms;
         _buffer.erase(0, _pkt_bytes);

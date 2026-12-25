@@ -198,14 +198,16 @@ bool H265RtpDecoder::mergeFu(const RtpPacket::Ptr &rtp, const uint8_t *ptr, ssiz
 
 // 解码入口。除 FU 内部的连续性检查外，这里再做全局 seq 连续性检查：
 // 任何丢包都进入 _gop_dropped，直到 outputFrame 遇到关键帧才恢复输出（_last_seq==0 视为首包，不检查）。
+// 检查放在 decodeRtp 之前，丢包后的第一个包若不是关键帧也会被丢弃；
+// _last_seq 仍在 decodeRtp 之后更新，因为 mergeFu 要用它判断 FU 分片是否连续。
 bool H265RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool) {
     auto seq = rtp->getSeq();
     auto last_is_gop = _is_gop;
-    _is_gop = decodeRtp(rtp);
     if (!_gop_dropped && seq != (uint16_t) (_last_seq + 1) && _last_seq) {
         _gop_dropped = true;
         WarnL << "start drop h265 gop, last seq:" << _last_seq << ", rtp:\r\n" << rtp->dumpString();
     }
+    _is_gop = decodeRtp(rtp);
     _last_seq = seq;
     // 确保有sps rtp的时候，gop从sps开始；否则从关键帧开始  [AUTO-TRANSLATED:115ae07c]
     // Ensure that when there is sps rtp, gop starts from sps; otherwise, it starts from the key frame
@@ -253,7 +255,12 @@ bool H265RtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
 }
 
 // 单 NALU 包：载荷就是完整 NALU（含 2 字节 header），补上起始码即可输出
+// 长度校验：至少要有 2 字节 NALU header；VCL 切片(type<32)还要再有 1 字节，
+// 因为 keyFrame()/decodeAble() 会读 nal_ptr[2]（first_slice_segment_in_pic_flag）。AP 子 NALU 也经此校验。
 bool H265RtpDecoder::singleFrame(const RtpPacket::Ptr &rtp, const uint8_t *ptr, ssize_t size, uint64_t stamp){
+    CHECK_SIZE(size, 2, false);
+    auto min_size = H265_TYPE(ptr[0]) < H265Frame::NAL_VPS ? 3 : 2;
+    CHECK_SIZE(size, min_size, false);
     _frame->_buffer.assign("\x00\x00\x00\x01", 4);
     _frame->_buffer.append((char *) ptr, size);
     _frame->_pts = stamp;
@@ -325,8 +332,8 @@ void H265RtpEncoder::packRtpFu(const char *ptr, size_t len, uint64_t pts, bool i
             uint8_t *payload = rtp->getPayload();
             // FU 第1个字节，表明为FU  [AUTO-TRANSLATED:9cf07fda]
             // FU first byte, indicating FU
-            // Type=49；F 与 LayerId 最高位固定写 0（未从原 header 拷贝，nuh_layer_id 通常为 0）
-            payload[0] = 49 << 1;
+            // Type=49；F 位与 LayerId 最高位沿用原 NALU header（0x81 掩码），保证多层流 nuh_layer_id 不丢失
+            payload[0] = (ptr[0] & 0x81) | (49 << 1);
             // FU 第2个字节貌似固定为1  [AUTO-TRANSLATED:77983091]
             // FU second byte seems to be fixed to 1
             // 实为原 NALU header 第 2 字节（LayerId 低位 + TID），常见值 0x01 即 TID=1，所以看起来“固定为1”

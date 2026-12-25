@@ -63,7 +63,7 @@ protected:
 // 数据流：H265Track -> inputFrame(单个 NALU) -> FrameMerger 把同一帧(同 dts)的多个 NALU 合并为 AVCC 格式
 //        -> 填写 FLV 视频头 -> RtmpCodec::inputRtmp() -> RtmpMediaSource。
 // 配置 rtmp.enhanced 决定输出 Enhanced RTMP('hvc1') 还是国内扩展 CodecID=12；
-// sequence header 由 makeConfigPacket 用 Track::getExtraData()（hvcC）生成。
+// sequence header 由 makeConfigPacket 用 Track::getExtraData()（hvcC）生成；extra_data 为空时告警并跳过。
 class H265RtmpEncoder : public RtmpCodec {
 public:
     using Ptr = std::shared_ptr<H265RtmpEncoder>;

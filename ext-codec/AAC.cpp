@@ -365,7 +365,7 @@ static Frame::Ptr addADTSHeader(const Frame::Ptr &frame_in, const std::string &a
  * AACTrack 入口：把各种来源的 AAC 数据规整为“单帧 + ADTS 头”后交给 AudioTrack 分发。
  *  - 无 ADTS 头（prefixSize==0）：必须已有 _cfg，补头后输入；
  *  - 有 ADTS 头：一个 Frame 可能包含多个 ADTS 帧（TS 的一个 PES 常含多帧），按 aac_frame_length 逐帧切分。
- *    切出来的子帧时间戳按每帧 1024 个采样推算：dts += 1024*1000/采样率 (ms)。
+ *    切出来的子帧时间戳按每帧 1024 个采样推算：第 n 帧 dts = 原 dts + n*1024*1000/采样率 (ms)。
  */
 bool AACTrack::inputFrame(const Frame::Ptr &frame) {
     if (!frame->prefixSize()) {
@@ -378,6 +378,8 @@ bool AACTrack::inputFrame(const Frame::Ptr &frame) {
     // There is an adts header, try to frame
     int64_t dts = frame->dts();
     int64_t pts = frame->pts();
+    // 已切出的采样数累计值；每次由它换算毫秒偏移，避免逐帧加整数毫秒带来的累积误差
+    uint64_t samples = 0;
 
     auto ptr = frame->data();
     auto end = frame->data() + frame->size();
@@ -402,9 +404,15 @@ bool AACTrack::inputFrame(const Frame::Ptr &frame) {
         if (inputFrame_l(sub_frame)) {
             ret = true;
         }
-        // 每个 AAC 帧 1024 个采样；整数毫秒除法会截断（48k 时 21.33ms 记为 21ms），多帧时有累计误差
-        dts += 1024 * 1000 / getAudioSampleRate();
-        pts += 1024 * 1000 / getAudioSampleRate();
+        // 每个 AAC 帧 1024 个采样；第 n 帧偏移 = n*1024*1000/采样率（单次截断，误差 <1ms，不随帧数累积）
+        // 采样率在首个子帧 inputFrame_l 后才可能就绪，为 0 时不推进时间戳，防止除零
+        samples += 1024;
+        auto sample_rate = getAudioSampleRate();
+        if (sample_rate > 0) {
+            auto offset = (int64_t)(samples * 1000 / sample_rate);
+            dts = frame->dts() + offset;
+            pts = frame->pts() + offset;
+        }
     }
     return ret;
 }
@@ -463,7 +471,9 @@ Track::Ptr getTrackByCodecId(int sample_rate, int channels, int sample_bit) {
 
 /*
  * 从 SDP fmtp 的 config=xxxx 解析 ASC。
- * 只取前 4 个十六进制字符（2 字节）：不足左补 0，超出截断——这意味着带 SBR/PS 扩展的长 config 会被裁成基础 ASC。
+ * 不足 4 个十六进制字符时左补 0；超过时完整保留（带 SBR/PS 显式扩展的长 ASC 不能截断，
+ * 否则 HE-AAC 会退化成 AAC-LC 参数）；奇数长度时最后半个字节被忽略。
+ * 非 ENABLE_MP4 的简化实现仍只解析前 13 bit，多出的字节原样作为 extradata 透传给 RTMP/MP4。
  */
 Track::Ptr getTrackBySdp(const SdpTrack::Ptr &track) {
     string aac_cfg_str = findSubString(track->_fmtp.data(), "config=", ";");
@@ -478,12 +488,9 @@ Track::Ptr getTrackBySdp(const SdpTrack::Ptr &track) {
     while (aac_cfg_str.size() < 4) {
         aac_cfg_str = '0' + aac_cfg_str;
     }
-    if (aac_cfg_str.size() > 4) {
-        aac_cfg_str = aac_cfg_str.substr(0, 4);
-    }
     string aac_cfg;
     for (size_t i = 0; i < aac_cfg_str.size() / 2; ++i) {
-        unsigned int cfg;
+        unsigned int cfg = 0;
         sscanf(aac_cfg_str.substr(i * 2, 2).data(), "%02X", &cfg);
         cfg &= 0x00FF;
         aac_cfg.push_back((char)cfg);
