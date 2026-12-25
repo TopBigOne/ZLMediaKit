@@ -343,10 +343,23 @@ void IceTransport::processResponse(const StunPacket::Ptr& packet, const Pair::Pt
     // 收到响应后立即清理请求信息
     _response_handlers.erase(it);
 
-    // 3. 错误响应：401 走长期凭据挑战流程（带 NONCE/REALM 重发）；其余错误码直接丢弃，不回调 handler
+    // 3. 错误响应：
+    //    - 401 走长期凭据挑战流程（带 NONCE/REALM 重发）；
+    //    - 487 Role Conflict（仅限带 ICE-CONTROLLING/ICE-CONTROLLED 的 ICE 连通性检查请求）：认证通过后
+    //      按请求中的角色属性切换角色（RFC 8445 §7.2.5.1），再回调 handler，由其用新角色重发检查；
+    //    - 其余错误码直接丢弃，不回调 handler
     if (packet->getClass() == StunPacket::Class::ERROR_RESPONSE) {
         if (StunAttrErrorCode::Code::Unauthorized == packet->getErrorCode()) {
             return processUnauthorizedResponse(packet, request, pair, std::move(handle));
+        }
+        if (StunAttrErrorCode::Code::RoleConflict == packet->getErrorCode()
+            && (request->hasAttribute(StunAttribute::Type::ICE_CONTROLLING) || request->hasAttribute(StunAttribute::Type::ICE_CONTROLLED))) {
+            if (StunPacket::Authentication::OK != checkResponseAuthentication(request, packet, pair)) {
+                WarnL << "487 role conflict response authentication fail: " << packet->dumpString();
+                return;
+            }
+            onRoleConflictResponse(request);
+            return handle(packet, pair);
         }
         return;
     }
@@ -1721,9 +1734,11 @@ void IceAgent::handleBindingRequest(const StunPacket::Ptr& packet, const Pair::P
 
     //角色冲突
     // 2. 角色冲突处理（双方声明同一角色时按 tiebreaker 比较）：
-    //    - 双方都是 Controlling：对端 tiebreaker 大则本端降为 Controlled 并继续正常应答；否则回 487 Role Conflict
-    //    - 双方都是 Controlled：对端 tiebreaker 大则本端升为 Controlling；否则回 487
-    //    注意：Controlled 分支的胜负判定方向与 RFC 8445 §7.3.1.1 相反（RFC 中 tiebreaker 大的一方应成为 Controlling）
+    //    - 双方都是 Controlling：本端 tiebreaker >= 对端则回 487 Role Conflict（本端保持 Controlling）；
+    //      否则本端降为 Controlled 并继续正常应答
+    //    - 双方都是 Controlled：本端 tiebreaker >= 对端则本端升为 Controlling 并继续正常应答；
+    //      否则回 487（由对端切换为 Controlling）
+    //    即 tiebreaker 大的一方最终成为 Controlling（RFC 8445 §7.3.1.1）
     if (controlling && getRole() == Role::Controlling) {
         if (controlling->getTiebreaker() > _tiebreaker) {
             setRole(Role::Controlled);
@@ -1739,11 +1754,11 @@ void IceAgent::handleBindingRequest(const StunPacket::Ptr& packet, const Pair::P
             return sendPacket(response, pair);
         }
     } else if (controlled && getRole() == Role::Controlled) {
-        if (controlled->getTiebreaker() > _tiebreaker) {
+        if (_tiebreaker >= controlled->getTiebreaker()) {
             setRole(Role::Controlling);
-            InfoL << "rule conflict, election fail, change role to controlling";
+            InfoL << "role conflict, our tiebreaker is larger, change role to controlling";
         } else {
-            InfoL << "rule conflict, election success in controlled, send error";
+            InfoL << "role conflict, peer tiebreaker is larger, send 487";
             auto response = packet->createErrorResponse(StunAttrErrorCode::Code::RoleConflict);
             response->setUfrag(_ufrag);
             response->setPassword(_password);
@@ -1786,6 +1801,18 @@ void IceAgent::handleBindingRequest(const StunPacket::Ptr& packet, const Pair::P
 
 }
 
+void IceAgent::onRoleConflictResponse(const StunPacket::Ptr& request) {
+    // RFC 8445 §7.2.5.1：按请求中携带的角色属性切换，而不是读 487 响应里的属性（响应不要求携带）。
+    // 只在当前角色仍与请求发出时一致时切换，避免多个并发检查都收到 487 时来回切换。
+    if (request->hasAttribute(StunAttribute::Type::ICE_CONTROLLING) && getRole() == Role::Controlling) {
+        InfoL << "487 role conflict, change role to controlled";
+        setRole(Role::Controlled);
+    } else if (request->hasAttribute(StunAttribute::Type::ICE_CONTROLLED) && getRole() == Role::Controlled) {
+        InfoL << "487 role conflict, change role to controlling";
+        setRole(Role::Controlling);
+    }
+}
+
 void IceAgent::handleGatheringCandidateResponse(const StunPacket::Ptr& packet, const Pair::Ptr& pair) {
     // TraceL; 
 
@@ -1817,33 +1844,12 @@ void IceAgent::handleGatheringCandidateResponse(const StunPacket::Ptr& packet, c
 void IceAgent::handleConnectivityCheckResponse(const StunPacket::Ptr& packet, const Pair::Ptr& pair, CandidateTuple& candidate) {
     // TraceL;
 
-    // 1. 错误应答：仅处理 487 Role Conflict，按 tiebreaker 决定是否切换角色，切换后对同一候选重新发起连通性检查。
-    //    注意：processResponse() 会在调用 handler 前丢弃非 401 的错误应答，因此本分支实际不可达
+    // 1. 错误应答：processResponse() 只会把 487 Role Conflict 交给 handler，且已按请求中的角色属性切换了角色
+    //    （onRoleConflictResponse()）。这里用新角色对同一候选重新发起连通性检查（RFC 8445 §7.2.5.1）
     if (StunPacket::Class::SUCCESS_RESPONSE != packet->getClass()) {
         WarnL << "fail, get response: " << packet->dumpString();
         if (packet->getErrorCode() == StunAttrErrorCode::Code::RoleConflict) {
-            InfoL << "process Role Conflict";
-
-            auto controlling = packet->getAttribute<StunAttrIceControlling>();
-            auto controlled = packet->getAttribute<StunAttrIceControlled>();
-            //角色冲突
-            if (controlling && getRole() == Role::Controlling) {
-                if (controlling->getTiebreaker() > _tiebreaker) {
-                    InfoL << "rule conflict, election fail, change role to controlled";
-                    setRole(Role::Controlled);
-                } else {
-                    InfoL << "rule conflict, election success in controlling, skip";
-                    return;
-                }
-            } else if (controlled && getRole() == Role::Controlled) {
-                if (controlled->getTiebreaker() > _tiebreaker) {
-                    InfoL << "rule conflict, election fail, change role to controlling";
-                    setRole(Role::Controlling);
-                } else {
-                    InfoL << "rule conflict, election success in controlled, skip";
-                    return;
-                }
-            }
+            InfoL << "role conflict, retry connectivity check with role: " << (uint32_t)getRole();
             connectivityCheck(pair, candidate);
         }
         return;
@@ -1878,37 +1884,22 @@ void IceAgent::handleConnectivityCheckResponse(const StunPacket::Ptr& packet, co
 void IceAgent::handleNominatedResponse(const StunPacket::Ptr& packet, const Pair::Ptr& pair, CandidateTuple& candidate) {
     // TraceL;
 
-    // 1. 错误应答：仅处理 487 Role Conflict。Controlling 方输掉选举时降为 Controlled 并直接返回（不再提名）；
-    //    Controlled 方输掉时升为 Controlling 并重新提名。
-    //    注意：非 487 的错误应答会落到下面的成功路径（不过 processResponse() 已提前丢弃这些应答，实际不可达）
+    // 1. 错误应答：processResponse() 只会把 487 Role Conflict 交给 handler，且已切换了角色。
+    //    提名请求只在 Controlling 时发出，487 意味着本端已降为 Controlled：不再提名，并把状态从 Nominated
+    //    恢复为 Running，使 onConnected() 能继续处理连通性检查结果、等待对端提名。
+    //    若角色仍是 Controlling（请求发出后角色已被其他路径切换过），则重新提名
     if (StunPacket::Class::SUCCESS_RESPONSE != packet->getClass()) {
         WarnL << "fail, get response: " << packet->dumpString();
         if (packet->getErrorCode() == StunAttrErrorCode::Code::RoleConflict) {
-            //角色冲突
-            InfoL << "process Role Conflict";
-            auto controlling = packet->getAttribute<StunAttrIceControlling>();
-            auto controlled = packet->getAttribute<StunAttrIceControlled>();
-            if (controlling && getRole() == Role::Controlling) {
-                if (controlling->getTiebreaker() > _tiebreaker) {
-                    InfoL << "rule conflict, election fail, change role to controlled";
-                    setRole(Role::Controlled);
-                    return;
-                } else {
-                    InfoL << "rule conflict, election success in controlling, skip";
-                    return;
-                }
-            } else if (controlled && getRole() == Role::Controlled) {
-                if (controlled->getTiebreaker() > _tiebreaker) {
-                    InfoL << "rule conflict, election fail, change role to controlling";
-                    setRole(Role::Controlling);
-                } else {
-                    InfoL << "rule conflict, election success in controlled, skip";
-                    return;
-                }
+            if (getRole() == Role::Controlling) {
+                InfoL << "role conflict, still controlling, nominate again";
+                nominated(pair, candidate);
+            } else if (getState() == State::Nominated) {
+                InfoL << "role conflict, changed to controlled, wait for peer nomination";
+                setState(State::Running);
             }
-            nominated(pair, candidate);
-            return;
         }
+        return;
     }
 
     // 2. 提名请求（USE-CANDIDATE）得到成功应答：该 pair 成为选中 pair，ICE 完成

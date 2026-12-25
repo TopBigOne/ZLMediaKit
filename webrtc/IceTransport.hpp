@@ -781,9 +781,18 @@ protected:
      * @brief 处理 STUN 响应：按 transaction ID 匹配未完成事务、移除事务、认证后回调事务的 handler。
      * @param packet STUN 成功/错误响应
      * @param pair 报文到达的路径（不一定是发送请求所用的 pair 对象）
-     * @note 401 错误响应会触发 processUnauthorizedResponse() 带凭据重发；其他错误响应直接丢弃，不会回调 handler。
+     * @note 401 错误响应会触发 processUnauthorizedResponse() 带凭据重发；
+     *       487 Role Conflict 且请求带 ICE-CONTROLLING/ICE-CONTROLLED 时，认证通过后先调用 onRoleConflictResponse()
+     *       切换角色，再回调 handler 重发检查；其他错误响应直接丢弃，不会回调 handler。
      */
     virtual void processResponse(const StunPacket::Ptr& packet, const Pair::Ptr& pair);
+
+    /**
+     * @brief 收到 487 Role Conflict 错误响应时的角色切换钩子（RFC 8445 §7.2.5.1），在回调 handler 之前调用。
+     * @param request 产生 487 的原始请求，按其中携带的 ICE-CONTROLLING / ICE-CONTROLLED 决定切换方向
+     * @note 基类不处理；IceAgent 重写。
+     */
+    virtual void onRoleConflictResponse(const StunPacket::Ptr& request) {}
 
     /**
      * @brief 尝试按 TURN ChannelData 消息解析（4 字节头：2 字节通道号 + 2 字节数据长度）。
@@ -1602,6 +1611,13 @@ protected:
     void handleBindingRequest(const StunPacket::Ptr& packet, const Pair::Ptr& pair) override;
 
     /**
+     * @brief 487 Role Conflict 的角色切换（RFC 8445 §7.2.5.1）：请求带 ICE-CONTROLLING 则切换为 controlled，
+     *        带 ICE-CONTROLLED 则切换为 controlling。若本端角色在请求发出后已经切换过，则不再重复切换。
+     * @param request 产生 487 的原始 Binding 请求
+     */
+    void onRoleConflictResponse(const StunPacket::Ptr& request) override;
+
+    /**
      * @brief 处理 srflx 收集的 Binding 响应：取 XOR-MAPPED-ADDRESS 生成 srflx candidate（base 为本地 socket 地址）。
      * @param packet Binding 响应
      * @param pair 响应到达的路径
@@ -1610,7 +1626,7 @@ protected:
 
     /**
      * @brief 处理连通性检查的 Binding 响应：成功时（非中继路径）生成本地 prflx candidate，并调用 onConnected()；
-     *        487 角色冲突时按 tiebreaker 决定是否切换角色并重新检查。
+     *        487 角色冲突时（角色已由 onRoleConflictResponse() 切换）用新角色重新检查。
      * @param packet Binding 响应
      * @param pair 响应到达的路径
      * @param candidate 发起检查时的远端 candidate（std::bind 保存的拷贝）
@@ -1619,7 +1635,7 @@ protected:
 
     /**
      * @brief 处理提名 Binding（USE-CANDIDATE）的响应：成功时调用 onCompleted() 完成选路；
-     *        487 角色冲突时按 tiebreaker 决定是否切换角色并重新提名。
+     *        487 角色冲突时（本端已降为 controlled）停止提名并把状态恢复为 Running，等待对端提名。
      * @param packet Binding 响应
      * @param pair 响应到达的路径
      * @param candidate 提名时的远端 candidate
