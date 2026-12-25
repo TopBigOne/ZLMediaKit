@@ -20,11 +20,39 @@
 using namespace std;
 using namespace toolkit;
 
+/*
+ * AAC 编码插件
+ *
+ * 两种封装形态在 zl 内部互转：
+ *   1) ADTS：每帧前带 7 字节自描述头（TS/HLS、裸 .aac 文件、部分 RTSP 设备），
+ *   2) Raw + AudioSpecificConfig(ASC)：帧本身不带头，参数放在 extradata 里（RTMP/FLV、MP4、RTSP mpeg4-generic）。
+ * zl 约定内部 AAC 帧一律带 ADTS 头（AACTrack::inputFrame 负责补头/分帧），
+ * 输出到 RTMP/RTP 时编码器再剥掉 prefixSize() 的 ADTS 头。
+ *
+ * AudioSpecificConfig（ISO 14496-3 1.6.2.1，最常见的 2 字节形式）：
+ *   | audioObjectType(5) | samplingFrequencyIndex(4) | channelConfiguration(4) | GASpecificConfig(3) |
+ *   AOT=2 即 AAC-LC。ADTS 头里的 profile = AOT - 1（只有 2bit，所以 ADTS 只能表达 AOT 1~4）。
+ *
+ * 开启 ENABLE_MP4 时，ADTS/ASC 的互转交给 media-server 的 mpeg4-aac（支持更完整的 ASC，例如 SBR/PS 扩展），
+ * 否则使用本文件里的简化实现（只处理 2 字节 ASC 的前 13 bit）。
+ */
 namespace mediakit{
 
 #ifndef ENABLE_MP4
+// samplingFrequencyIndex -> 采样率；13/14 保留，15 表示“显式 24bit 采样率”（简化实现不支持，查表得 0）
 unsigned const samplingFrequencyTable[16] = { 96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350, 0, 0, 0 };
 
+/*
+ * ADTS 头位域（共 56 bit = 7 字节，protection_absent=1 时无 CRC）：
+ *
+ *  byte0     byte1         byte2                 byte3            byte4     byte5          byte6
+ *  FFFFFFFF  FFFF I LL P   PP SSSS r C          CC o h c s LL      LLLLLLLL  LLL BBBBB      BBBBBB NN
+ *  syncword(12)=0xFFF      profile(2)            channel(3)        aac_frame_length(13)     buffer_fullness(11)
+ *  ID(1) layer(2) prot(1)  sf_index(4) private(1)                                           raw_blocks(2)
+ *
+ * 前 28 bit 是“固定头”（每帧相同），后 28 bit 是“可变头”（帧长等每帧不同）。
+ * 注意 aac_frame_length 包含 7 字节头本身。
+ */
 class AdtsHeader {
 public:
     unsigned int syncword = 0; // 12 bslbf 同步字The bit string ‘1111 1111 1111’，说明一个ADTS帧的开始
@@ -52,6 +80,7 @@ public:
     unsigned int no_raw_data_blocks_in_frame; // 2 uimsfb
 };
 
+// 按上面的位域布局把 AdtsHeader 序列化成 7 字节（大端、MSB first）
 static void dumpAdtsHeader(const AdtsHeader &hed, uint8_t *out) {
     out[0] = (hed.syncword >> 4 & 0xFF); // 8bit
     out[1] = (hed.syncword << 4 & 0xF0); // 4 bit
@@ -75,6 +104,11 @@ static void dumpAdtsHeader(const AdtsHeader &hed, uint8_t *out) {
     out[6] |= (hed.no_raw_data_blocks_in_frame & 0x03); // 2 bit
 }
 
+/*
+ * AudioSpecificConfig(2 字节) -> ADTS 固定头字段
+ * 只取前 13 bit：AOT(5) + sf_index(4) + channel(4)，忽略 GASpecificConfig 以及后续扩展（SBR/PS 等）。
+ * 帧长字段先填 7（只有头），由调用方 dumpAacConfig 按实际负载长度改写。
+ */
 static bool parseAacConfig(const string &config, AdtsHeader &adts) {
     if (config.size() < 2) {
         return false;
@@ -86,15 +120,15 @@ static bool parseAacConfig(const string &config, AdtsHeader &adts) {
     int sampling_frequency_index;
     int channel_configuration;
 
-    audioObjectType = cfg1 >> 3;
-    sampling_frequency_index = ((cfg1 & 0x07) << 1) | (cfg2 >> 7);
-    channel_configuration = (cfg2 & 0x7F) >> 3;
+    audioObjectType = cfg1 >> 3;                                          // 高 5 bit
+    sampling_frequency_index = ((cfg1 & 0x07) << 1) | (cfg2 >> 7);        // 跨字节的 4 bit
+    channel_configuration = (cfg2 & 0x7F) >> 3;                           // 接下来的 4 bit
 
     adts.syncword = 0x0FFF;
-    adts.id = 0;
+    adts.id = 0;                 // 0 = MPEG-4（1 = MPEG-2），对解码无实质影响
     adts.layer = 0;
-    adts.protection_absent = 1;
-    adts.profile = audioObjectType - 1;
+    adts.protection_absent = 1;  // 不带 CRC，因此头长固定 7 字节
+    adts.profile = audioObjectType - 1;  // ADTS profile = AOT - 1（AOT>4 时会被 2bit 截断，简化实现不处理）
     adts.sf_index = sampling_frequency_index;
     adts.private_bit = 0;
     adts.channel_configuration = channel_configuration;
@@ -103,22 +137,33 @@ static bool parseAacConfig(const string &config, AdtsHeader &adts) {
     adts.copyright_identification_bit = 0;
     adts.copyright_identification_start = 0;
     adts.aac_frame_length = 7;
-    adts.adts_buffer_fullness = 2047;
+    adts.adts_buffer_fullness = 2047;  // 0x7FF：VBR 码流
     adts.no_raw_data_blocks_in_frame = 0;
     return true;
 }
 #endif// ENABLE_MP4
 
+/*
+ * 从 ADTS 头读取 aac_frame_length（含 7 字节头），用于把一段连续 ADTS 流切成单帧。
+ * 返回 -1 表示数据不足 7 字节或同步字不对。
+ */
 int getAacFrameLength(const uint8_t *data, size_t bytes) {
     uint16_t len;
     if (bytes < 7) return -1;
     if (0xFF != data[0] || 0xF0 != (data[1] & 0xF0)) {
         return -1;
     }
-    len = ((uint16_t) (data[3] & 0x03) << 11) | ((uint16_t) data[4] << 3) | ((uint16_t) (data[5] >> 5) & 0x07);
+    // 13 bit 帧长：byte3 低 2 bit + byte4 全部 8 bit + byte5 高 3 bit
+    len =((uint16_t) (data[3] & 0x03) << 11) | ((uint16_t) data[4] << 3) | ((uint16_t) (data[5] >> 5) & 0x07);
     return len;
 }
 
+/*
+ * ADTS 头 -> AudioSpecificConfig
+ * 用于只有 ADTS 流、没有 extradata 的场景（如 TS/裸 aac 推流），从首帧头部反推 ASC，
+ * 之后 RTMP/MP4/SDP 才能输出正确的 config。
+ * 简化实现要求 hex 至少有 4 字节（调用方传的是 7 字节 ADTS 头，函数内未校验 length）。
+ */
 string makeAacConfig(const uint8_t *hex, size_t length){
 #ifndef ENABLE_MP4
     if (!(hex[0] == 0xFF && (hex[1] & 0xF0) == 0xF0)) {
@@ -126,6 +171,7 @@ string makeAacConfig(const uint8_t *hex, size_t length){
     }
     // Get and check the 'profile':
     unsigned char profile = (hex[2] & 0xC0) >> 6; // 2 bits
+    // profile 3 对应 AOT 4（AAC-LTP），这里视为不支持
     if (profile == 3) {
         return "";
     }
@@ -140,6 +186,7 @@ string makeAacConfig(const uint8_t *hex, size_t length){
     unsigned char channel_configuration = ((hex[2] & 0x01) << 2) | ((hex[3] & 0xC0) >> 6); // 3 bits
     unsigned char audioSpecificConfig[2];
     unsigned char const audioObjectType = profile + 1;
+    // 按 AOT(5) | sf_index(4) | channel(4) | 000 拼回 2 字节 ASC
     audioSpecificConfig[0] = (audioObjectType << 3) | (sampling_frequency_index >> 1);
     audioSpecificConfig[1] = (sampling_frequency_index << 7) | (channel_configuration << 3);
     return string((char *)audioSpecificConfig,2);
@@ -158,9 +205,14 @@ string makeAacConfig(const uint8_t *hex, size_t length){
 #endif
 }
 
+/*
+ * AudioSpecificConfig + 裸帧长度 -> 7 字节 ADTS 头（写入 out），返回头长度；失败返回 <0（仅 MP4 实现）。
+ * length 是“不含头”的 AAC raw 数据长度，ADTS 的 aac_frame_length = 7 + length。
+ */
 int dumpAacConfig(const string &config, size_t length, uint8_t *out, size_t out_size) {
 #ifndef ENABLE_MP4
     AdtsHeader header;
+    // 注意：返回值未检查，config 不足 2 字节时 header 字段未初始化；AACTrack 保证 _cfg>=2 字节
     parseAacConfig(config, header);
     header.aac_frame_length = (decltype(header.aac_frame_length))(ADTS_HEADER_LEN + length);
     dumpAdtsHeader(header, out);
@@ -180,14 +232,15 @@ int dumpAacConfig(const string &config, size_t length, uint8_t *out, size_t out_
 #endif
 }
 
+// 从 AudioSpecificConfig 提取采样率与声道数（AACTrack::update 使用）
 bool parseAacConfig(const string &config, int &samplerate, int &channels) {
 #ifndef ENABLE_MP4
     AdtsHeader header;
     if (!parseAacConfig(config, header)) {
         return false;
     }
-    samplerate = samplingFrequencyTable[header.sf_index];
-    channels = header.channel_configuration;
+    samplerate = samplingFrequencyTable[header.sf_index];  // sf_index=15（显式采样率）时得到 0
+    channels = header.channel_configuration;               // 0 表示声道配置在 PCE 中，这里不解析
     return true;
 #else
     struct mpeg4_aac_t aac;
@@ -210,6 +263,14 @@ bool parseAacConfig(const string &config, int &samplerate, int &channels) {
  * aac type SDP
  
  * [AUTO-TRANSLATED:c06f00b1]
+ */
+/*
+ * RFC 3640 mpeg4-generic 的 SDP 描述：
+ *   a=rtpmap:<pt> mpeg4-generic/<采样率>/<声道>      —— RTP 时钟 = 音频采样率
+ *   a=fmtp: streamtype=5(音频) mode=AAC-hbr
+ *           sizelength=13;indexlength=3;indexdeltalength=3  —— 每个 AU-header 16 bit = 13bit 长度 + 3bit 索引
+ *           config=<ASC 十六进制>                    —— 接收端靠它初始化解码器（RTP 包里没有 ADTS 头）
+ * AACRtpEncoder/Decoder 就是按 sizelength=13/indexlength=3 这组参数写死实现的。
  */
 class AACSdp : public Sdp {
 public:
@@ -283,6 +344,7 @@ int AACTrack::getAudioChannel() const {
     return _channel;
 }
 
+// 给裸 AAC 帧（如 RTMP/RTP 解出来的）补 7 字节 ADTS 头，生成一个拷贝帧；prefix_size=7，时间戳沿用原帧
 static Frame::Ptr addADTSHeader(const Frame::Ptr &frame_in, const std::string &aac_config) {
     auto frame = FrameImp::create();
     frame->_codec_id = CodecAAC;
@@ -299,6 +361,12 @@ static Frame::Ptr addADTSHeader(const Frame::Ptr &frame_in, const std::string &a
     return frame;
 }
 
+/*
+ * AACTrack 入口：把各种来源的 AAC 数据规整为“单帧 + ADTS 头”后交给 AudioTrack 分发。
+ *  - 无 ADTS 头（prefixSize==0）：必须已有 _cfg，补头后输入；
+ *  - 有 ADTS 头：一个 Frame 可能包含多个 ADTS 帧（TS 的一个 PES 常含多帧），按 aac_frame_length 逐帧切分。
+ *    切出来的子帧时间戳按每帧 1024 个采样推算：dts += 1024*1000/采样率 (ms)。
+ */
 bool AACTrack::inputFrame(const Frame::Ptr &frame) {
     if (!frame->prefixSize()) {
         CHECK(ready());
@@ -316,11 +384,14 @@ bool AACTrack::inputFrame(const Frame::Ptr &frame) {
     while (ptr < end) {
         auto frame_len = getAacFrameLength((uint8_t *)ptr, end - ptr);
         if (frame_len < ADTS_HEADER_LEN) {
+            // 同步字不对或剩余不足一个头：放弃剩余数据
             break;
         }
         if (frame_len == (int)frame->size()) {
+            // 最常见情况：整个 Frame 恰好就是一个 ADTS 帧，直接透传，避免再包一层
             return inputFrame_l(frame);
         }
+        // 子帧引用原 frame 的内存（FrameInternalBase 持有父帧，保证生命周期），不拷贝
         auto sub_frame = std::make_shared<FrameInternalBase<FrameFromPtr>>(frame, (char *)ptr, frame_len, dts, pts, ADTS_HEADER_LEN);
         ptr += frame_len;
         if (ptr > end) {
@@ -331,12 +402,14 @@ bool AACTrack::inputFrame(const Frame::Ptr &frame) {
         if (inputFrame_l(sub_frame)) {
             ret = true;
         }
+        // 每个 AAC 帧 1024 个采样；整数毫秒除法会截断（48k 时 21.33ms 记为 21ms），多帧时有累计误差
         dts += 1024 * 1000 / getAudioSampleRate();
         pts += 1024 * 1000 / getAudioSampleRate();
     }
     return ret;
 }
 
+// 处理单个 ADTS 帧：若还没有 ASC 就从首帧 ADTS 头反推（此后 track 变为 ready），只含头的空帧被丢弃
 bool AACTrack::inputFrame_l(const Frame::Ptr &frame) {
     if (_cfg.empty() && frame->prefixSize()) {
         // 未获取到aac_cfg信息，根据7个字节的adts头生成aac config  [AUTO-TRANSLATED:1b80f562]
@@ -372,6 +445,7 @@ Track::Ptr AACTrack::clone() const {
     return std::make_shared<AACTrack>(*this);
 }
 
+// getBitRate() >> 10 近似换算为 kbps，用于 b=AS
 Sdp::Ptr AACTrack::getSdp(uint8_t payload_type) const {
     return std::make_shared<AACSdp>(getExtraData()->toString(), payload_type, getAudioSampleRate(), getAudioChannel(), getBitRate() >> 10);
 }
@@ -382,10 +456,15 @@ CodecId getCodec() {
     return CodecAAC;
 }
 
+// AAC 的参数以 ASC 为准，忽略外部传入的采样率/声道；创建空 track，等 extradata 或首个 ADTS 帧来填充
 Track::Ptr getTrackByCodecId(int sample_rate, int channels, int sample_bit) {
     return std::make_shared<AACTrack>();
 }
 
+/*
+ * 从 SDP fmtp 的 config=xxxx 解析 ASC。
+ * 只取前 4 个十六进制字符（2 字节）：不足左补 0，超出截断——这意味着带 SBR/PS 扩展的长 config 会被裁成基础 ASC。
+ */
 Track::Ptr getTrackBySdp(const SdpTrack::Ptr &track) {
     string aac_cfg_str = findSubString(track->_fmtp.data(), "config=", ";");
     if (aac_cfg_str.empty()) {
@@ -428,6 +507,7 @@ RtmpCodec::Ptr getRtmpDecoderByTrack(const Track::Ptr &track) {
     return std::make_shared<AACRtmpDecoder>(track);
 }
 
+// 判断外部输入的数据是否以 ADTS 头开头：是则 prefix=7，否则视为裸 AAC（prefix=0）
 size_t aacPrefixSize(const char *data, size_t bytes) {
     uint8_t *ptr = (uint8_t *)data;
     size_t prefix = 0;
@@ -443,6 +523,8 @@ Frame::Ptr getFrameFromPtr(const char *data, size_t bytes, uint64_t dts, uint64_
 
 } // namespace
 
+// 导出给 src/Extension/Factory.cpp 的 REGISTER_CODEC(aac_plugin) 注册
+// RTSP 用 AACRtpEncoder/Decoder（RFC 3640），RTMP 用 AACRtmpEncoder/Decoder（FLV AAC 封装）
 CodecPlugin aac_plugin = { getCodec,
                            getTrackByCodecId,
                            getTrackBySdp,

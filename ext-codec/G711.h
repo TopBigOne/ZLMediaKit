@@ -19,10 +19,16 @@ namespace mediakit{
 /**
  * G711音频通道
  */
+// G.711 A-law(PCMA, CodecG711A) / μ-law(PCMU, CodecG711U)：每个采样 1 字节（由 16bit PCM 对数压缩而来），
+// 无帧结构、无 extradata，任意字节切分都是合法负载。
+// 构造函数无视传入参数，强制 8000Hz/单声道/16bit（描述的是解码后 PCM 位宽），
+// 这也是 RFC 3551 静态 PT 0(PCMU)/8(PCMA) 的规格；只有 setExtraData（如 MP4 的 WAVEFORMATEX）能改写。
 class G711Track : public AudioTrackImp{
 public:
     using Ptr = std::shared_ptr<G711Track>;
     G711Track(CodecId codecId, int sample_rate, int channels, int sample_bit) : AudioTrackImp(codecId, 8000, 1, 16) {}
+
+    // extradata 采用 WAVEFORMATEX（riff-acm），用于 MP4 等容器描述 G711
 
     toolkit::Buffer::Ptr getExtraData() const override;
     void setExtraData(const uint8_t *data, size_t size) override;

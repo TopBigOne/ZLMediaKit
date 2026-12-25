@@ -23,6 +23,8 @@ namespace mediakit {
  
  * [AUTO-TRANSLATED:92aa6cf3]
  */
+// 仅用于静态 PT 0/8。上游 G711 帧长度五花八门（TS/PS/RTMP 里常见 40ms、64ms、甚至 1024 字节），
+// 这里先缓存再按固定时长（默认 20ms = 160 字节）重新切包，RTP 时钟 8000Hz。
 class G711RtpEncoder : public RtpCodec {
 public:
     using Ptr = std::shared_ptr<G711RtpEncoder>;
@@ -57,9 +59,9 @@ private:
     int _sample_rate;
     int _sample_bit;
 
-    uint32_t _pkt_dur_ms = 20;
-    uint32_t _pkt_bytes = 0;
-    toolkit::BufferLikeString _buffer;
+    uint32_t _pkt_dur_ms = 20;            // 每个 RTP 包的时长，可通过 RTP_ENCODER_PKT_DUR_MS 设置（20~180，按 20 向上取整）
+    uint32_t _pkt_bytes = 0;              // 每包字节数，首帧时按 _pkt_dur_ms 计算一次
+    toolkit::BufferLikeString _buffer;    // 尚未凑满一包的残留数据
 };
 
 }//namespace mediakit

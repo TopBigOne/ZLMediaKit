@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>音频编码 · zl ext-codec 导读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+
+<h1>音频：AAC、G711、L16、Opus、MP3、MP2A</h1>
+<div class="page-meta">对应代码：当前工作区（ext-codec 已加注释）· 涉及目录：<code>ext-codec/</code>（<code>AAC*</code>、<code>G711*</code>、<code>L16*</code>、<code>Opus*</code>、<code>MP3*</code>、<code>MP2A*</code>）、<code>src/Extension/</code>（<code>CommonRtp.*</code>、<code>CommonRtmp.*</code>）、<code>src/Rtmp/</code></div>
+
+<p class="lead">
+音频插件比视频简单得多：没有 GOP、没有参数集插入，核心问题只有两个——<b>编码参数从哪来</b>（ADTS 头、ASC、OpusHead、WAVEFORMATEX、SDP、RTMP flags），以及<b>帧边界怎么切</b>（一个 PES 多帧、超 MTU 分片、按时长重新切包）。
+AAC 是唯一有完整专用 Track/RTP/RTMP 实现的音频编码，其余大多借用 <code>CommonRtpEncoder/Decoder</code> 和 <code>CommonRtmpEncoder/Decoder</code>。
+</p>
+
+<h2>一览</h2>
+<table>
+<tr><th>编码</th><th>Track</th><th>extradata</th><th>RTP</th><th>RTMP</th></tr>
+<tr><td>AAC</td><td><code>AACTrack</code>，<code>ready()</code> = 有 ASC</td><td>AudioSpecificConfig</td><td><code>AACRtp</code>（RFC 3640 mpeg4-generic）</td><td><code>AACRtp</code>：SoundFormat 10，<code>[AF 00]</code>+ASC / <code>[AF 01]</code>+raw</td></tr>
+<tr><td>G711A / G711U</td><td><code>G711Track</code>（<code>AudioTrackImp</code>）</td><td>WAVEFORMATEX（18 字节）</td><td>PT 8/0 用 <code>G711RtpEncoder</code>（按 20ms 重切包），动态 PT 用 Common；解码 Common</td><td>Common，仅 8000/1/16，其他规格返回 nullptr</td></tr>
+<tr><td>L16</td><td><code>L16Track</code></td><td>无</td><td>Common；只支持动态 PT</td><td>不支持（返回 nullptr）</td></tr>
+<tr><td>Opus</td><td><code>OpusTrack</code>，固定 48000/2</td><td>OpusHead</td><td>Common</td><td><code>OpusRtmp</code>：Enhanced（<code>Opus</code> FourCC）或 SoundFormat 13</td></tr>
+<tr><td>MP3</td><td><code>MP3Track</code></td><td>无</td><td><code>MP3Rtp</code>（RFC 2250，4 字节头）</td><td>Common（SoundFormat 2）</td></tr>
+<tr><td>MP2A</td><td><code>MP2ATrack</code>，首帧解析采样率</td><td>无</td><td><code>MP2ARtp</code>（RFC 2250，按 MPEG 音频帧切包）</td><td>Common，但 FLV 无 MP2 编号，实际不可用</td></tr>
+</table>
+
+<h2>AAC：三种形态与相互转换</h2>
+
+<figure class="svg-fig">
+  <img src="assets/svg/03-aac-forms.svg" alt="AAC 的三种形态：ADTS 帧（TS/PS/HLS/裸文件）、RTMP/MP4 的 ASC + raw 帧、RTP RFC3640 的 AU-header + raw 帧；AACTrack 内部统一成带 7 字节 ADTS 头的帧并保存 ASC，makeAacConfig/dumpAacConfig/parseAacConfig 负责转换">
+  <figcaption>图 1 · AAC 的三种形态：AACTrack 内部统一为"ADTS 帧 + ASC"，各打包器负责剥头和补头</figcaption>
+</figure>
+
+<h3>AACTrack</h3>
+<ol class="steps">
+<li><p><b>输入有没有 ADTS 头，看 prefixSize。</b><code>getFrameFromPtr</code> 用 <code>aacPrefixSize</code>（<a class="src" data-path="ext-codec/AAC.cpp" data-line="511"></a>）探测 <code>FF Fx</code> 同步字，有就 prefix=7。<code>AACTrack::inputFrame</code>（<a class="src" data-path="ext-codec/AAC.cpp" data-line="370"></a>）里 prefix 为 0 的裸帧要求已有 ASC，用 <code>addADTSHeader</code>（<a class="src" data-path="ext-codec/AAC.cpp" data-line="348"></a>）补头；所以 <b>AACTrack 往下游分发的帧都带 ADTS 头</b>，下游打包器统一 <code>data() + prefixSize()</code> 拿裸数据。</p></li>
+<li><p><b>一个 Frame 多个 ADTS。</b>TS 的一个 PES 常装好几帧 AAC。按 <code>aac_frame_length</code>（<a class="src" data-path="ext-codec/AAC.cpp" data-line="150"></a>）逐帧切成引用父帧内存的子帧，时间戳每帧加 <code>1024*1000/采样率</code> 毫秒（整数除法，48k 时 21.33 记为 21）。整个 Frame 恰好一帧时直接透传。</p></li>
+<li><p><b>ASC 从哪来。</b>三条路：SDP 的 <code>config=</code>（插件 <code>getTrackBySdp</code>，<a class="src" data-path="ext-codec/AAC.cpp" data-line="468"></a>，没有 config 直接返回 nullptr 忽略该轨）；RTMP / MP4 的 <code>setExtraData</code>；都没有时 <code>inputFrame_l</code> 用首帧的 ADTS 头经 <code>makeAacConfig</code>（<a class="src" data-path="ext-codec/AAC.cpp" data-line="167"></a>）反推。<code>ready()</code> 就是 <code>!_cfg.empty()</code>。</p></li>
+</ol>
+
+<h3>RTP：RFC 3640（mpeg4-generic）</h3>
+<ul>
+<li><b>打包</b>（<a class="src" data-path="ext-codec/AACRtp.cpp" data-line="21"></a>）：去 ADTS 头，payload = <code>AU-headers-length(16bit)=16</code> + <code>AU-header(AU-size 13bit | index 3bit)</code> + 数据。一包一个 AU；超过 <code>MaxSize−4</code> 就分片，每片带同一个 AU-header（AU-size 写整帧长度），末片置 mark。</li>
+<li><b>解包</b>（<a class="src" data-path="ext-codec/AACRtp.cpp" data-line="74"></a>）：按 AU-header 个数逐个切；包内多个 AU 的时间间隔用 <code>(本包 ts − 上包 ts) / AU 数</code> 估算；跨包的 AU 累积到 AU-size 才输出。固定假定 <code>sizelength=13; indexlength=3</code>，不解析 fmtp。<code>flushData</code> 兼容"RTP 里还带 ADTS 头"的设备（EasyPusher）。</li>
+<li><b>SDP</b>：<code>AACSdp</code>（<a class="src" data-path="ext-codec/AAC.cpp" data-line="275"></a>）输出 <code>mpeg4-generic/采样率/声道</code> 和 <code>config=ASC 十六进制</code>。</li>
+</ul>
+
+<h3>RTMP</h3>
+<p>解包（<a class="src" data-path="ext-codec/AACRtmp.cpp" data-line="25"></a>）：sequence header 跳过 2 字节交 <code>setExtraData</code>；数据包跳过 2 字节，包成 prefix=0 的 <code>FrameFromPtr</code>，由 Track 补 ADTS 头。打包：<code>makeConfigPacket</code>（<a class="src" data-path="ext-codec/AACRtmp.cpp" data-line="56"></a>）用 <code>getAudioRtmpFlags</code> 算出 flags 字节（AAC/Opus 固定写 44k/16bit/stereo，真实参数在 ASC 里）并缓存，后续数据包复用。</p>
+
+<h2>借用通用实现的编码</h2>
+
+<h3>CommonRtpEncoder / CommonRtpDecoder</h3>
+<p>编码（<a class="src" data-path="src/Extension/CommonRtp.cpp" data-line="76"></a>）：超 MaxSize 按字节切，同一帧共享时间戳，末包 mark。解码（<a class="src" data-path="src/Extension/CommonRtp.cpp" data-line="26"></a>）：时间戳变化或缓存超上限时把上一帧输出；同一时间戳内 seq 断了就丢整帧，直到 mark。没有插件、或插件只是转发给它的编码（G711 解码、L16、Opus、PS/TS 透传）都走这里。</p>
+
+<h3>CommonRtmpEncoder / CommonRtmpDecoder</h3>
+<p>1 字节 FLV 音频头（<code>getAudioRtmpFlags</code>：SoundFormat 来自 <code>Factory::getAmfByCodecId</code>，加采样率/位宽/声道位）+ 原始帧（<a class="src" data-path="src/Extension/CommonRtmp.cpp" data-line="25"></a>）。解码直接去掉 1 字节头。<code>getAmfByCodecId</code> 没有映射的编码（MP2A）flags 会是 0，即 Linear PCM。</p>
+
+<h3>G711</h3>
+<ul>
+<li><b>Track</b>：<code>G711Track</code> 构造时采样位宽固定 16（解码后 PCM 的位宽）。<code>getExtraData</code>（<a class="src" data-path="ext-codec/G711.cpp" data-line="26"></a>）生成 WAVEFORMATEX 给 MP4 用，<code>setExtraData</code> 还能在 A-law / μ-law 间切换 codec id。</li>
+<li><b>RTP 打包</b>：插件按 PT 选择（<a class="src" data-path="ext-codec/G711.cpp" data-line="94"></a>）。静态 PT 8/0 用 <code>G711RtpEncoder</code>（<a class="src" data-path="ext-codec/G711Rtp.cpp" data-line="35"></a>）：把输入拼进缓冲，按 <code>_pkt_dur_ms</code>（默认 20ms，即 160 字节）重新切包，时间戳对齐到时长网格。WebRTC、GB28181、SIP 终端普遍要求 20ms 一包，而设备送来的帧长度各不相同。</li>
+<li><b>包时长</b>：<code>setOpt(RTP_ENCODER_PKT_DUR_MS)</code>（<a class="src" data-path="ext-codec/G711Rtp.cpp" data-line="11"></a>）接受 20~180ms，向上取整到 20 的倍数；调用方是 RTP 级联发送 <code>RawEncoderImp</code>（<a class="src" data-path="src/Rtp/RawEncoder.cpp" data-line="41"></a>）。</li>
+<li><b>RTMP</b>：FLV SoundFormat 7/8，只接受 8000/1/16（<a class="src" data-path="ext-codec/G711.cpp" data-line="125"></a>），其他规格 RTMP / FLV 里就没有这路音频。</li>
+</ul>
+
+<h3>L16</h3>
+<p>RFC 3551 的 16bit 大端线性 PCM（<a class="src" data-path="ext-codec/L16.h" data-line="31"></a>）。zl 不做字节序转换，原样透传；采样率声道全部来自 SDP rtpmap。<code>Rtsp.h</code> 里静态 PT 10/11 映射成 <code>CodecInvalid</code>，所以只能用动态 PT。FLV 只有平台字节序 / 小端 PCM，所以 RTMP 编解码器都返回 nullptr。</p>
+
+<h3>Opus</h3>
+<ul>
+<li><b>Track</b>：<code>OpusTrack</code> 固定 48000/2（RFC 7587 规定 RTP 时钟 48k，rtpmap 固定 <code>opus/48000/2</code>）。<code>setExtraData</code>（<a class="src" data-path="ext-codec/Opus.cpp" data-line="26"></a>）解析 OpusHead，但把 <code>input_sample_rate</code>（只是原始输入采样率的提示）写进了 <code>_sample_rate</code>，见 07。</li>
+<li><b>RTP</b>：Opus 包本身就是自定界的，直接用 Common。</li>
+<li><b>RTMP 解包</b>（<a class="src" data-path="ext-codec/OpusRtmp.cpp" data-line="29"></a>）按首字节高 4 位分三路：ExHeader(9) 跳过 FourCC，SequenceStart 是 OpusHead；AAC(10) 兼容"套 AAC 壳"推 Opus 的客户端；其他（13）去掉 1 字节头。</li>
+<li><b>RTMP 打包</b>（<a class="src" data-path="ext-codec/OpusRtmp.cpp" data-line="77"></a>）：<code>[rtmp] enhanced=1</code> 时用 <code>[ExHeader|CodedFrames] + 'Opus'</code>，否则用国内扩展 SoundFormat 13；只有 enhanced 才发 OpusHead 配置包（<a class="src" data-path="ext-codec/OpusRtmp.cpp" data-line="106"></a>）。</li>
+</ul>
+
+<h3>MP3 与 MP2A（RFC 2250 MPEG Audio）</h3>
+<p>两者都用 4 字节 <code>MBZ(16) + Frag_offset(16)</code> 头。</p>
+<ul>
+<li><b>MP3</b>：<code>MP3RtpEncoder</code>（<a class="src" data-path="ext-codec/MP3Rtp.cpp" data-line="34"></a>）整帧按 MaxSize−4 切，Frag_offset 写偏移；解码器（<a class="src" data-path="ext-codec/MP3Rtp.cpp" data-line="64"></a>）忽略 Frag_offset，每包直接出帧，而且没有给帧赋时间戳（见 07）。<code>MP3Track::getSdp</code> 用 <code>DefaultSdp</code>，RTP 时钟取采样率，<code>Rtsp.h</code> 把静态 PT 14 映射成 MP3/44100，与 RFC 3551 的 90000 不同。</li>
+<li><b>MP2A</b>：<code>MP2ATrack::inputFrame</code>（<a class="src" data-path="ext-codec/MP2A.cpp" data-line="146"></a>）用首帧的 MPEG 音频帧头修正采样率和声道（SDP 里拿到的是 RTP 时钟 90000）。<code>getSdp</code> 按 RFC 输出 <code>MPA/90000</code>。编码器（<a class="src" data-path="ext-codec/MP2ARtp.cpp" data-line="37"></a>）先按同步字把一个 PES 里的多帧拆开，每帧单独打包、时间戳按采样数递推，避免 RTP payload 不以同步字开头。解码器（<a class="src" data-path="ext-codec/MP2ARtp.cpp" data-line="131"></a>）用 Frag_offset + seq + mark 组成状态机。</li>
+</ul>
+
+<div class="callout"><div class="title">音频帧的 dts/pts</div>
+<p>音频没有 B 帧，绝大多数音频帧 <code>pts == dts</code>。RTP 侧用 <code>rtp-&gt;getStampMS()</code>（经过 RTCP SR 同步后的毫秒时间）或 <code>getStamp()</code> 换算；RTMP 侧直接用 tag 时间戳。打包时 <code>makeRtp</code> 内部按 <code>RtpInfo</code> 的采样率把毫秒换回 RTP 时钟，所以 <code>getSdp</code> 里声明的时钟频率必须和 <code>setRtpInfo</code> 传入的一致——RtspMuxer 正是从 <code>sdp-&gt;getSampleRate()</code> 取这个值的。</p>
+</div>
+
+</main>
+</body>
+</html>

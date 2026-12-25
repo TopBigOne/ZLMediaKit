@@ -28,6 +28,13 @@ namespace mediakit {
  
  * [AUTO-TRANSLATED:84b4831b]
  */
+/*
+ * 角色：RTSP 拉流 / RTSP 推流服务端 / WebRTC 推流 收到的 H264 RTP 包 -> inputRtp -> 重组出带 4 字节起始码的
+ * 单个 NALU 帧 -> RtpCodec::inputFrame -> H264Track。
+ * 支持 RFC 6184（取代 RFC 3984）中的 Single NALU(1~23)、STAP-A(24)、FU-A(28)；STAP-B/MTAP/FU-B 等交错模式不支持。
+ * 时间戳：使用 RtpPacket 的毫秒时间戳（ntp_stamp）作为 pts，RTP 里没有 dts，由 DtsGenerator 根据 pts 序列推算（处理 B 帧重排）。
+ * 丢包处理：检测到 seq 不连续就进入 "_gop_dropped" 状态，丢弃后续非配置帧直到下一个关键帧，避免花屏。
+ */
 class H264RtpDecoder : public RtpCodec{
 public:
     using Ptr = std::shared_ptr<H264RtpDecoder>;
@@ -56,10 +63,15 @@ private:
     void outputFrame(const RtpPacket::Ptr &rtp, const H264Frame::Ptr &frame);
 
 private:
+    // 上一个 rtp 包是否属于“GOP 起点”（含 SPS/PPS/IDR），用于只在 GOP 起点的第一个包返回 true
     bool _is_gop = false;
+    // 因丢包/非法包进入丢帧状态，直到收到下一个关键帧才恢复
     bool _gop_dropped = false;
+    // 当前 FU-A 分片序列是否已失效；初始为 true，必须收到带 S 位的首个分片才开始组帧
     bool _fu_dropped = true;
+    // 上一个 rtp 包的 seq，0 视为“尚未收到”
     uint16_t _last_seq = 0;
+    // 正在组装/待输出的帧，输出后立即换新（避免下游持有的帧被改写）
     H264Frame::Ptr _frame;
     DtsGenerator _dts_generator;
 };
@@ -69,6 +81,16 @@ private:
  * 264 rtp packaging class
  
  * [AUTO-TRANSLATED:baed5b50]
+ */
+/*
+ * 角色：H264Track 分发出来的帧 -> inputFrame -> 按 MTU 拆成 RTP 包 -> RtpCodec::inputRtp -> RtspMediaSource 的 RTP 环形缓存
+ * （供 RTSP 播放、WebRTC 播放等使用）。
+ * 打包策略（RFC 6184）：
+ *   - NALU 能放进一个包：配置 rtp.h264_stap_a=1 时用只含一个 NALU 的 STAP-A（兼容 WebRTC），否则用 Single NALU；
+ *   - 放不下：FU-A 分片。
+ * marker 位：一个访问单元（同一时间戳的所有 NALU）的最后一个 RTP 包置 1。由于事先不知道某个 NALU 是否是 AU 的最后一个，
+ *   普通模式下会缓存一帧（_last_frame），等下一帧到来比较 pts 再决定；低延迟模式则每个 NALU 都置 marker。
+ * SPS/PPS 不直接打包，而是缓存起来在每个关键帧前插入，保证 RTP 的 GOP 缓存总以 SPS 开头。
  */
 class H264RtpEncoder : public RtpCodec {
 public:
@@ -105,6 +127,7 @@ private:
 private:
     Frame::Ptr _sps;
     Frame::Ptr _pps;
+    // 延迟一帧输出，用于判断 marker 位（见类注释）
     Frame::Ptr _last_frame;
 };
 

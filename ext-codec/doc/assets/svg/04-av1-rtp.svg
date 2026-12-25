@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .rail { stroke: #8c959f; stroke-width: 1.2; fill: none; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="420" fill="#ffffff"/>
+
+  <rect class="lane" x="10" y="10" width="940" height="106" rx="8"/>
+  <text class="h" x="20" y="30">① 一个 TU（zl 内部 AV1 帧：Low Overhead 格式，每个 OBU 都带 obu_size）</text>
+  <rect class="box" x="20" y="44" width="60" height="30" rx="4"/>
+  <text class="sm" x="34" y="63">TD</text>
+  <rect class="ring" x="84" y="44" width="110" height="30" rx="4"/>
+  <text class="sm" x="96" y="63">SeqHdr</text>
+  <rect class="key" x="198" y="44" width="320" height="30" rx="4"/>
+  <text class="sm" x="210" y="63">Frame OBU（很大）</text>
+  <path class="lnb" d="M524,59 L566,59"/>
+  <text class="s" x="526" y="88">parseObus</text>
+  <rect class="ring" x="572" y="44" width="90" height="30" rx="4"/>
+  <text class="sm" x="582" y="63">SeqHdr</text>
+  <rect class="key" x="666" y="44" width="274" height="30" rx="4"/>
+  <text class="sm" x="676" y="63">Frame（已去掉 obu_size）</text>
+  <text class="s" x="20" y="104">剔除 Temporal Delimiter / Tile List / Padding；OBU 头清 S 位并去掉 leb128 长度——RTP 里长度由聚合格式表达。尚未见过 Sequence Header 时整帧不发。</text>
+
+  <rect class="lane" x="10" y="126" width="940" height="150" rx="8"/>
+  <text class="h" x="20" y="146">② AV1RtpEncoder：每包 = 1 字节聚合头 + 至多 3 个 element，装不下就分片（同包 OBU 须同一层）</text>
+  <rect class="key" x="20" y="158" width="150" height="30" rx="4"/>
+  <text class="sm" x="30" y="177">Z0 Y1 W2 N1</text>
+  <rect class="box" x="174" y="158" width="60" height="30" rx="4"/>
+  <text class="sm" x="182" y="177">leb128</text>
+  <rect class="ring" x="238" y="158" width="90" height="30" rx="4"/>
+  <text class="sm" x="248" y="177">SeqHdr</text>
+  <rect class="box" x="332" y="158" width="160" height="30" rx="4"/>
+  <text class="sm" x="342" y="177">Frame 片 1</text>
+  <text class="s" x="504" y="177">首包：含 Sequence Header → N=1、key_pos=true；最后一个 element 不写长度</text>
+  <rect class="key" x="20" y="196" width="150" height="30" rx="4"/>
+  <text class="sm" x="30" y="215">Z1 Y1 W1</text>
+  <rect class="box" x="174" y="196" width="318" height="30" rx="4"/>
+  <text class="sm" x="184" y="215">Frame 片 2</text>
+  <text class="s" x="504" y="215">中间包：首 element 续上一包（Z=1），末 element 没到 OBU 结尾（Y=1）</text>
+  <rect class="key" x="20" y="234" width="150" height="30" rx="4"/>
+  <text class="sm" x="30" y="253">Z1 Y0 W1</text>
+  <rect class="box" x="174" y="234" width="200" height="30" rx="4"/>
+  <text class="sm" x="184" y="253">Frame 片 3</text>
+  <text class="s" x="504" y="253">末包：marker=1；三个包的 RTP 时间戳都是帧 pts</text>
+
+  <rect class="lane" x="10" y="286" width="940" height="124" rx="8"/>
+  <text class="h" x="20" y="306">③ AV1RtpDecoder：重组 OBU、补回 obu_size、按 TU 输出</text>
+  <rect class="box" x="20" y="318" width="300" height="82" rx="6"/>
+  <text class="tm" x="30" y="338">processPayload</text>
+  <text class="s" x="30" y="356">W=0：每个 element 都带长度；W=k：前 k−1 个带</text>
+  <text class="s" x="30" y="374">Z=1 续接 _fragment_buffer</text>
+  <text class="s" x="30" y="392">Y=1 先留着，等下一包</text>
+  <rect class="ring" x="330" y="318" width="300" height="82" rx="6"/>
+  <text class="tm" x="340" y="338">emitObu</text>
+  <text class="s" x="340" y="356">OBU 头置 S 位，在头后插入 leb128 长度</text>
+  <text class="s" x="340" y="374">收到过 Sequence Header 才允许输出 TU</text>
+  <text class="s" x="340" y="392">（_received_keyframe）</text>
+  <rect class="key" x="640" y="318" width="300" height="82" rx="6"/>
+  <text class="tm" x="650" y="338">TU 边界与丢包</text>
+  <text class="s" x="650" y="356">marker=1，或 RTP 时间戳变化 → 输出上一 TU</text>
+  <text class="s" x="650" y="374">seq 空洞 / 孤立续片 / 非法 → 丢当前 TU</text>
+  <text class="s" x="650" y="392">SSRC 变化或 N=1 → 状态全部重置</text>
+  <path class="ln" d="M320,359 L328,359"/>
+  <path class="ln" d="M630,359 L638,359"/>
+</svg>

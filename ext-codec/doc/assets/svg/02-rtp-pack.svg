@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .rail { stroke: #8c959f; stroke-width: 1.2; fill: none; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="400" fill="#ffffff"/>
+
+  <rect class="lane" x="10" y="10" width="300" height="380" rx="8"/>
+  <text class="h" x="20" y="30">① inputFrame：参数集与 marker</text>
+  <rect class="key" x="20" y="44" width="280" height="52" rx="6"/>
+  <text class="tm" x="30" y="64">H264RtpEncoder::inputFrame</text>
+  <text class="s" x="30" y="84">每次进来一个 NALU（带起始码）</text>
+  <rect class="box" x="20" y="118" width="280" height="70" rx="6"/>
+  <text class="tm" x="30" y="138">SPS / PPS（H265 再加 VPS）</text>
+  <text class="s" x="30" y="156">getCacheAbleFrame 存进 _sps / _pps</text>
+  <text class="s" x="30" y="174">本次不发包，直接 return true</text>
+  <rect class="box" x="20" y="210" width="280" height="106" rx="6"/>
+  <text class="tm" x="30" y="230">[rtp] lowLatency</text>
+  <text class="s" x="30" y="250">= 1：立即 inputFrame_l(frame, 1)，</text>
+  <text class="s" x="30" y="268">每个 NALU 都置 marker</text>
+  <text class="s" x="30" y="288">= 0：先存 _last_frame，下一个 NALU</text>
+  <text class="s" x="30" y="306">到来时 pts 变了，才给上一个置 marker</text>
+  <path class="ln" d="M160,96 L160,116"/>
+  <path class="ln" d="M160,188 L160,208"/>
+  <path class="lnb" d="M300,263 C318,263 312,70 328,70"/>
+
+  <rect class="lane" x="320" y="10" width="300" height="380" rx="8"/>
+  <text class="h" x="330" y="30">② inputFrame_l：关键帧前插参数集</text>
+  <rect class="ring" x="330" y="44" width="280" height="52" rx="6"/>
+  <text class="tm" x="340" y="64">frame→keyFrame() ?</text>
+  <text class="s" x="340" y="84">是 → 先 insertConfigFrame(pts)</text>
+  <rect class="box" x="330" y="118" width="280" height="88" rx="6"/>
+  <text class="tm" x="340" y="138">insertConfigFrame</text>
+  <text class="sm" x="340" y="156">packRtp(SPS, mark=0, gop=1)</text>
+  <text class="sm" x="340" y="174">packRtp(PPS, mark=0, gop=0)</text>
+  <text class="s" x="340" y="194">H265 依次 VPS(gop=1)、SPS、PPS</text>
+  <rect class="box" x="330" y="228" width="280" height="70" rx="6"/>
+  <text class="tm" x="340" y="248">packRtp(去掉起始码的 NALU)</text>
+  <text class="s" x="340" y="266">gop_pos 恒为 false：GOP 起点</text>
+  <text class="s" x="340" y="284">已经由参数集的第一个包标记</text>
+  <path class="ln" d="M470,96 L470,116"/>
+  <path class="ln" d="M470,206 L470,226"/>
+  <path class="lnb" d="M610,263 C625,263 622,70 638,70"/>
+
+  <rect class="lane" x="630" y="10" width="320" height="380" rx="8"/>
+  <text class="h" x="640" y="30">③ packRtp：按长度选打包方式</text>
+  <rect class="key" x="640" y="44" width="300" height="52" rx="6"/>
+  <text class="tm" x="650" y="64">H264：len + 3 ≤ MaxSize ?</text>
+  <text class="s" x="650" y="84">MaxSize = MTU − 12（RTP 固定头）</text>
+  <rect class="box" x="640" y="110" width="300" height="88" rx="6"/>
+  <text class="tm" x="650" y="130">是 → packRtpSmallFrame</text>
+  <text class="sm" x="650" y="148">h264_stap_a=1 → STAP-A(24)</text>
+  <text class="sm" x="650" y="166">  [24|NRI][len 2B][NALU]</text>
+  <text class="sm" x="650" y="186">h264_stap_a=0 → 单 NALU 包</text>
+  <rect class="box" x="640" y="212" width="300" height="72" rx="6"/>
+  <text class="tm" x="650" y="232">否 → packRtpFu（FU-A, 28）</text>
+  <text class="sm" x="650" y="250">[FU ind][S|E|type] + 数据</text>
+  <text class="s" x="650" y="270">每片 ≤ MaxSize−2，仅末片可能 mark</text>
+  <rect class="ring" x="640" y="298" width="300" height="82" rx="6"/>
+  <text class="tm" x="650" y="318">H265RtpEncoder::packRtp</text>
+  <text class="s" x="650" y="336">len ≤ MaxSize：单 NALU 包</text>
+  <text class="s" x="650" y="354">否则 FU(49)：PayloadHdr 2B + FU 头 1B</text>
+  <text class="s" x="650" y="372">编码端不生成 AP(48) 聚合包</text>
+  <path class="ln" d="M790,96 L790,108"/>
+  <path class="ln" d="M940,74 L947,74 L947,248 L942,248"/>
+</svg>

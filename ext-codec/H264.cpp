@@ -39,6 +39,8 @@ namespace {
 static constexpr size_t kMaxParameterSetSize = 1024 * 1024;
 
 // 去除 RBSP 防竞争字节 (0x00 0x00 0x03 -> 0x00 0x00)
+// 编码器为避免 NALU 内容里出现与起始码相同的 00 00 0x(x<=3) 序列，会插入 0x03（emulation_prevention_three_byte）；
+// 解析 SPS 等语法前必须先去掉，否则 Exp-Golomb 位流会错位。
 static std::vector<uint8_t> rbsp_from_nalu(const uint8_t *data, size_t size) {
     std::vector<uint8_t> out;
     out.reserve(size);
@@ -54,6 +56,7 @@ static std::vector<uint8_t> rbsp_from_nalu(const uint8_t *data, size_t size) {
     return out;
 }
 
+// 按 MSB 优先逐比特读取的位流读取器，越界一律抛异常，由 getAVCInfo 统一 catch 后返回 false
 struct BitStream {
     const uint8_t *buf;
     size_t size; // bytes
@@ -84,6 +87,7 @@ struct BitStream {
         pos += n;
     }
 
+    // ue(v)：前导 N 个 0 + 1 个 1 + N 位 info，值 = 2^N - 1 + info
     uint32_t read_ue() { // Exp-Golomb unsigned
         int zeros = 0;
         // Exp-Golomb 编码必须包含值为 1 的停止位；此前在停止位前遇到 EOF 会被误判为数值 0，并可能驱动后续循环空转。
@@ -105,6 +109,7 @@ struct BitStream {
         return (1u << zeros) - 1 + read_bits(zeros);
     }
 
+    // se(v)：由 ue 值 k 映射，k 奇数 -> +(k+1)/2，k 偶数 -> -k/2（0,1,-1,2,-2,...）
     int32_t read_se() { // Exp-Golomb signed
         uint32_t v = read_ue();
         return (v & 1) ? (int32_t)((v + 1) >> 1) : -(int32_t)(v >> 1);
@@ -115,6 +120,17 @@ struct BitStream {
 } // anonymous namespace
 
 // ---- H264 SPS 解析 ----
+/*
+ * 按 H.264 7.3.2.1.1 seq_parameter_set_data() 顺序解析 SPS，只取宽高与帧率：
+ *   profile_idc(8) constraint_flags(8) level_idc(8) sps_id(ue)
+ *   [high profile 系列才有: chroma_format_idc, bit_depth, scaling_matrix ...]
+ *   log2_max_frame_num_minus4(ue) pic_order_cnt_type(ue) [...]
+ *   max_num_ref_frames(ue) gaps_flag(1)
+ *   pic_width_in_mbs_minus1(ue) pic_height_in_map_units_minus1(ue) frame_mbs_only_flag(1) ...
+ *   frame_cropping(左右上下裁剪) vui_parameters(含 timing_info -> 帧率)
+ * 宽 = (宽度宏块数)*16 - 左右裁剪*CropUnitX；高 = (高度map unit数)*16*(2-frame_mbs_only) - 上下裁剪*CropUnitY。
+ * 中间任何字段非法或位流不足都返回 false，且只有全部成功才写回输出参数。
+ */
 static bool getAVCInfo(const char *sps_raw, size_t sps_len, int &iVideoWidth, int &iVideoHeight, float &iVideoFps) {
     if (sps_len < 4 || sps_len > kMaxParameterSetSize) return false;
     try {
@@ -139,6 +155,7 @@ static bool getAVCInfo(const char *sps_raw, size_t sps_len, int &iVideoWidth, in
             return false;
         }
 
+        // 非 High 系列 profile 的 SPS 中没有色度格式字段，规范推定为 4:2:0（chroma_format_idc = 1）
         uint32_t chroma_format_idc = 1;
         if (profile_idc == 100 || profile_idc == 110 || profile_idc == 122 ||
             profile_idc == 244 || profile_idc == 44  || profile_idc == 83  ||
@@ -157,6 +174,8 @@ static bool getAVCInfo(const char *sps_raw, size_t sps_len, int &iVideoWidth, in
             }
             bs.skip_bits(1); // qpprime_y_zero_transform_bypass_flag
             if (bs.read_bits(1)) { // seq_scaling_matrix_present_flag
+                // 量化矩阵对宽高无用，但长度可变，必须按 scaling_list() 语法完整“走一遍”才能定位后续字段
+                // 前 6 个是 4x4 列表(16 项)，其余是 8x8 列表(64 项)；4:4:4 时 8x8 列表有 6 个，共 12 个
                 int cnt = (chroma_format_idc != 3) ? 8 : 12;
                 for (int i = 0; i < cnt; i++) {
                     if (bs.read_bits(1)) { // seq_scaling_list_present_flag
@@ -231,6 +250,8 @@ static bool getAVCInfo(const char *sps_raw, size_t sps_len, int &iVideoWidth, in
             crop_bottom = bs.read_ue();
         }
 
+        // frame_mbs_only_flag=0 表示可能是场编码：高度单位是“场宏块对”，所以高度 *2，裁剪的纵向单位也 *2
+        // 裁剪偏移以色度采样为单位（H.264 公式 7-19~7-22）：4:2:0 横纵都 *2，4:2:2 仅横向 *2，4:4:4/单色为 1
         uint32_t crop_unit_x = 1;
         uint32_t crop_unit_y = 2 - frame_mbs_only_flag;
         if (chroma_format_idc == 1) {
@@ -275,6 +296,8 @@ static bool getAVCInfo(const char *sps_raw, size_t sps_len, int &iVideoWidth, in
                 uint32_t num_units_in_tick = bs.read_bits(32);
                 uint32_t time_scale        = bs.read_bits(32);
                 bs.skip_bits(1); // fixed_frame_rate_flag
+                // H.264 中 tick 以“场”为单位，一帧 = 2 个 tick，所以 fps = time_scale / (2 * num_units_in_tick)
+                // 这只是 SPS 声明值，很多编码器不写 VUI 或写错，此时 fps 为 0，上层会再按实际时间戳统计
                 if (num_units_in_tick > 0) {
                     parsed_fps = (float)time_scale / (2.0f * (float)num_units_in_tick);
                 }
@@ -300,6 +323,7 @@ bool getAVCInfo(const string &strSps, int &iVideoWidth, int &iVideoHeight, float
     return getAVCInfo(strSps.data(), strSps.size(), iVideoWidth, iVideoHeight, iVideoFps);
 }
 
+// 朴素子串查找，供 splitH264 搜索起始码使用；注意循环条件是 i < len - sublen，不会匹配恰好位于缓冲区末尾的子串
 static const char *memfind(const char *buf, ssize_t len, const char *subbuf, ssize_t sublen) {
     for (auto i = 0; i < len - sublen; ++i) {
         if (memcmp(buf + i, subbuf, sublen) == 0) {
@@ -309,6 +333,14 @@ static const char *memfind(const char *buf, ssize_t len, const char *subbuf, ssi
     return NULL;
 }
 
+/*
+ * Annex-B 切分：
+ *   [00 00 00 01][NALU_1][00 00 01][NALU_2][00 00 00 01][NALU_3]
+ *   ^ptr          ^start  ^next_start
+ * 统一搜索 3 字节的 "00 00 01"，再回看前一个字节是否为 00 来区分 4 字节起始码。
+ * 回调给出的每段都包含自身起始码，方便直接包装成 Frame（prefix 告诉 Frame 起始码多长）。
+ * 由于 NALU 内容经过防竞争处理，内部不会出现 00 00 01，因此按起始码切分是安全的。
+ */
 void splitH264(
     const char *ptr, size_t len, size_t prefix, const std::function<void(const char *, size_t, size_t)> &cb) {
     auto start = ptr + prefix;
@@ -319,6 +351,7 @@ void splitH264(
         if (next_start) {
             // 找到下一帧  [AUTO-TRANSLATED:7161f54a]
             // Find the next frame
+            // 注：若上一个 NALU 末尾恰好带 trailing_zero_8bits(0x00)，这里也会被当作 4 字节起始码的一部分，不影响解码
             if (*(next_start - 1) == 0x00) {
                 // 这个是00 00 00 01开头  [AUTO-TRANSLATED:b0d79e9e]
                 // This starts with 00 00 00 01
@@ -374,6 +407,7 @@ size_t prefixSize(const char *ptr, size_t len) {
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
+// 传入的 sps/pps 可能带起始码，这里去掉后缓存裸 NALU，并立即解析宽高帧率
 H264Track::H264Track(const string &sps, const string &pps, int sps_prefix_len, int pps_prefix_len) {
     _sps = sps.substr(sps_prefix_len);
     _pps = pps.substr(pps_prefix_len);
@@ -400,6 +434,13 @@ bool H264Track::ready() const {
     return !_sps.empty() && !_pps.empty();
 }
 
+/*
+ * Track 的帧入口（上游：各协议解码器 / 推流器 / 用户 inputFrame）。
+ * 快路径：已 ready 且是图像切片，认为是单个 NALU，直接处理，避免对大帧做全量起始码搜索。
+ * 慢路径：其他情况（SPS/PPS/SEI 或尚未 ready），不少编码器会把 SPS+PPS+SEI+IDR 粘成一个 Frame 送进来，
+ *        必须切开逐个处理，否则只能识别出第一个 NALU 的类型。
+ * 切出来的子帧是 FrameInternal：引用父帧内存，不拷贝，并继承父帧的 dts/pts。
+ */
 bool H264Track::inputFrame(const Frame::Ptr &frame) {
     using H264FrameInternal = FrameInternal<H264FrameNoCacheAble>;
     int type = H264_TYPE(frame->data()[frame->prefixSize()]);
@@ -419,6 +460,20 @@ bool H264Track::inputFrame(const Frame::Ptr &frame) {
     return ret;
 }
 
+/*
+ * 生成 AVCDecoderConfigurationRecord（ISO/IEC 14496-15 5.2.4.1），即 RTMP/FLV 的 AVC sequence header 和 MP4 avcC box 的内容：
+ *   uint8  configurationVersion = 1
+ *   uint8  AVCProfileIndication       (= SPS[1] profile_idc)
+ *   uint8  profile_compatibility      (= SPS[2] constraint flags)
+ *   uint8  AVCLevelIndication         (= SPS[3] level_idc)
+ *   uint8  111111b reserved + 2bit lengthSizeMinusOne  (0xFF -> NALU 长度字段为 4 字节)
+ *   uint8  111b reserved + 5bit numOfSequenceParameterSets  (0xE1 -> 1 个 SPS)
+ *   { uint16 spsLength; spsNALU }...
+ *   uint8  numOfPictureParameterSets
+ *   { uint16 ppsLength; ppsNALU }...
+ *   [High profile 还可能带 chroma_format 等扩展字段，下面的手写版本不生成]
+ * 开启 MP4 时用 media-server 的 mpeg4-avc 实现，否则手工拼装。
+ */
 toolkit::Buffer::Ptr H264Track::getExtraData() const {
     CHECK(ready());
 
@@ -480,6 +535,7 @@ toolkit::Buffer::Ptr H264Track::getExtraData() const {
     extra_data.append((char *)&size, 2);
     extra_data.append(_sps);
     // pps
+    // 注意：此字节实际是 numOfPictureParameterSets = 1，不是 version（原注释有误，仅说明不改）
     extra_data.push_back(1); // version
     size = (uint16_t)_pps.size();
     size = htons(size);
@@ -489,11 +545,17 @@ toolkit::Buffer::Ptr H264Track::getExtraData() const {
 #endif
 }
 
+/*
+ * 解析 AVCDecoderConfigurationRecord（RTMP AVC sequence header / MP4 avcC），布局见 getExtraData 注释。
+ * 调用方：H264RtmpDecoder 收到 config 包时、MP4 demuxer 读到 avcC 时。
+ */
 void H264Track::setExtraData(const uint8_t *data, size_t bytes) {
 #ifdef ENABLE_MP4
     struct mpeg4_avc_t avc;
     memset(&avc, 0, sizeof(avc));
     if (mpeg4_avc_decoder_configuration_record_load(data, bytes, &avc) > 0) {
+        // 把记录里的 SPS/PPS 转成 Annex-B（每个参数集前加 4 字节起始码，替换原来的 2 字节长度），
+        // 再复用 splitH264 + inputFrame_l 走与帧流相同的 SPS/PPS 更新逻辑
         std::vector<uint8_t> config(bytes * 2);
         int size = mpeg4_avc_to_nalu(&avc, config.data(), bytes * 2);
         if (size > 4) {
@@ -504,6 +566,7 @@ void H264Track::setExtraData(const uint8_t *data, size_t bytes) {
         }
     }
 #else
+    // 手工解析：跳过前 6 字节固定头（version/profile/compat/level/lengthSize/numSPS），只取第一个 SPS 和第一个 PPS
     CHECK(bytes >= 8); // 6 + 2
     size_t offset = 6;
 
@@ -513,6 +576,8 @@ void H264Track::setExtraData(const uint8_t *data, size_t bytes) {
     CHECK(bytes >= offset + 2); // + pps_size
     _sps.assign((char *)sps_ptr, sps_size);
 
+    // 按 avcC 布局，SPS 之后应先有 1 字节 numOfPictureParameterSets 再是 2 字节 ppsLength；
+    // 这里直接从 offset 读 ppsLength，没有跳过该计数字节（疑似问题，见报告；按要求不改代码）
     uint16_t pps_size = data[offset] << 8 | data[offset + 1];
     auto pps_ptr = data + offset + 2;
     offset += (2 + pps_size);
@@ -526,6 +591,7 @@ bool H264Track::update() {
     return getAVCInfo(_sps, _width, _height, _fps);
 }
 
+// 返回带起始码的 SPS、PPS 两个配置帧，供需要主动下发配置帧的场景使用（如 WebRtcPlayer、PlayerProxy）
 std::vector<Frame::Ptr> H264Track::getConfigFrames() const {
     if (!ready()) {
         return {};
@@ -538,6 +604,12 @@ Track::Ptr H264Track::clone() const {
     return std::make_shared<H264Track>(*this);
 }
 
+/*
+ * 处理单个 NALU，然后通过 VideoTrack::inputFrame 分发给下游（FrameDispatcher -> 各复用器）。
+ *   - AUD：直接丢弃，各封装格式会自行处理 AU 边界；
+ *   - SPS/PPS：更新缓存并照常转发，同时标记“刚收到配置帧”；
+ *   - 其他：关键帧前若源流没带 SPS/PPS，就由 Track 补插，保证 GOP 缓存从配置帧开始，新播放者能立即解码。
+ */
 bool H264Track::inputFrame_l(const Frame::Ptr &frame) {
     int type = H264_TYPE(frame->data()[frame->prefixSize()]);
     if (type == H264Frame::NAL_AUD) {
@@ -562,6 +634,8 @@ bool H264Track::inputFrame_l(const Frame::Ptr &frame) {
         default:
             // 避免识别不出关键帧  [AUTO-TRANSLATED:8eb84679]
             // Avoid not being able to recognize keyframes
+            // 有些流（如部分安防设备、intra-refresh 编码）关键帧不是 IDR，而是 SPS+PPS 后跟非 IDR 的 I 切片；
+            // 只要紧跟在 SPS+PPS 之后，就用 FrameCacheAble(frame, true) 强制把它标记为关键帧，否则 GOP 缓存永远等不到关键帧
             if (latestIsConfigFrame() && !frame->dropAble()) {
                 if (!frame->keyFrame()) {
                     const_cast<Frame::Ptr &>(frame) = std::make_shared<FrameCacheAble>(frame, true);
@@ -572,6 +646,7 @@ bool H264Track::inputFrame_l(const Frame::Ptr &frame) {
             if (frame->keyFrame() && !latestIsConfigFrame()) {
                 insertConfigFrame(frame);
             }
+            // 只有“实质帧”才清除标记：SPS PPS SEI IDR 这种中间夹 SEI 的顺序仍视为源流自带了配置帧
             if(!frame->dropAble()){
                 _latest_is_pps = false;
                 _latest_is_sps = false;
@@ -603,6 +678,14 @@ bool H264Track::latestIsConfigFrame(){
     return _latest_is_sps && _latest_is_pps;
 }
 
+/*
+ * 生成 RTSP/WebRTC 用的 H264 媒体描述（RFC 6184 第 8 节），示例：
+ *   m=video 0 RTP/AVP 96
+ *   a=rtpmap:96 H264/90000                      // 视频 RTP 时钟固定 90kHz
+ *   a=fmtp:96 packetization-mode=1; profile-level-id=42C01F; sprop-parameter-sets=<base64 SPS>,<base64 PPS>
+ * packetization-mode 由配置 rtp.h264_stap_a 决定：1 表示非交错模式（允许 STAP-A/FU-A），0 表示单 NALU 模式。
+ * 注意即使 mode=0，H264RtpEncoder 对超过 MTU 的 NALU 仍会使用 FU-A。
+ */
 class H264Sdp : public Sdp {
 public:
     H264Sdp(const string &strSPS, const string &strPPS, int payload_type, int bitrate) : Sdp(90000, payload_type) {
@@ -625,6 +708,7 @@ public:
         GET_CONFIG(bool, h264_stap_a, Rtp::kH264StapA);
         _printer << "a=fmtp:" << payload_type << " packetization-mode=" << h264_stap_a << "; profile-level-id=";
 
+        // profile-level-id 是 SPS 第 1~3 字节（跳过 NALU header）的 16 进制表示，共 6 个字符
         uint32_t profile_level_id = 0;
         if (strSPS.length() >= 4) { // sanity check
             profile_level_id = (uint8_t(strSPS[1]) << 16) |
@@ -650,6 +734,7 @@ Sdp::Ptr H264Track::getSdp(uint8_t payload_type) const {
     return std::make_shared<H264Sdp>(_sps, _pps, payload_type, getBitRate() >> 10);
 }
 
+// ---- CodecPlugin 回调实现：Factory 根据 codec id / SDP / RTMP 元数据查找插件后调用这些函数构造 Track 与编解码器 ----
 namespace {
 
 CodecId getCodec() {
@@ -692,12 +777,14 @@ RtmpCodec::Ptr getRtmpDecoderByTrack(const Track::Ptr &track) {
     return std::make_shared<H264RtmpDecoder>(track);
 }
 
+// 把用户给的 Annex-B 裸数据零拷贝包装成 Frame（起始码长度自动探测），供 C API / 推流接口使用
 Frame::Ptr getFrameFromPtr(const char *data, size_t bytes, uint64_t dts, uint64_t pts) {
     return std::make_shared<H264FrameNoCacheAble>((char *)data, bytes, dts, pts, prefixSize(data, bytes));
 }
 
 } // namespace
 
+// H264 插件实例，字段顺序必须与 src/Extension/Factory.h 中 CodecPlugin 的成员顺序一致
 CodecPlugin h264_plugin = { getCodec,
                             getTrackByCodecId,
                             getTrackBySdp,

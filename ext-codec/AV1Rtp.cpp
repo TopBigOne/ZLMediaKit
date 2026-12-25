@@ -25,11 +25,14 @@ static constexpr int kObuTypeTileList = 8;
 static constexpr int kObuTypePadding = 15;
 
 // RTP聚合头中的位定义
+// 注：kObuSizePresentBit 实际是 OBU header 里的 obu_has_size_field(bit1)，不属于聚合头
 static constexpr uint8_t kObuSizePresentBit = 0b00000010;
 static constexpr int kAggregationHeaderSize = 1;
+// W 字段只有 2bit，最多能表示 3 个 element；超过则需 W=0 且每个 element 都带长度
 static constexpr int kMaxNumObusToOmitSize = 3;
 
 // LEB128编码/解码辅助函数
+// leb128：小端 7bit 一组，最高位为 1 表示后面还有字节，AV1 用它表示 obu_size 和 element 长度
 static size_t writeLeb128(uint64_t value, uint8_t* buffer) {
     size_t size = 0;
     do {
@@ -52,6 +55,7 @@ static size_t leb128Size(uint64_t value) {
     return size;
 }
 
+// 读取 leb128 并推进 data/remaining；AV1 规定最多 8 字节(shift<56)，超长或数据不足返回 false
 static bool readLeb128(const uint8_t*& data, size_t& remaining, uint64_t& value) {
     value = 0;
     size_t shift = 0;
@@ -84,12 +88,15 @@ static int obuType(uint8_t obu_header) {
     return (obu_header & 0b01111000) >> 3;
 }
 
+// 一个 RTP 包内的一个 element：引用第 obu_index 个 OBU 中 [offset, offset+size) 这一段
 struct RtpElement {
     size_t obu_index;
     size_t offset;
     size_t size;
 };
 
+// 计算已选 element 全部带上 leb128 长度时占用的字节数。
+// 用途：再加入一个新 element 时，之前的 element 都不再是"最后一个"，必须补长度字段。
 static size_t packetPrefixSize(const std::vector<RtpElement> &elements) {
     size_t size = 0;
     for (auto &element : elements) {
@@ -105,6 +112,12 @@ static size_t packetPrefixSize(const std::vector<RtpElement> &elements) {
 AV1RtpEncoder::AV1RtpEncoder() {
 }
 
+/**
+ * 解析 TU 中的 OBU 序列。
+ * - 有 obu_size 的按长度切分；没有 obu_size 的 OBU 只能是最后一个，长度取剩余全部数据；
+ * - 任何越界都视为码流损坏，返回空列表让整帧放弃；
+ * - 按 RTP 规范剔除 Temporal Delimiter(TU 边界由 RTP 时间戳表达)、Tile List、Padding。
+ */
 std::vector<AV1RtpEncoder::ObuInfo> AV1RtpEncoder::parseObus(const uint8_t* data, size_t size) {
     std::vector<ObuInfo> result;
     const uint8_t* ptr = data;
@@ -178,6 +191,7 @@ uint8_t AV1RtpEncoder::makeAggregationHeader(bool first_obu_is_fragment,
     }
 
     // W field: number of OBU elements (when <= 3)
+    // 超过 3 个时 W 保持 0，表示每个 element 都带长度字段
     if (num_obu_elements <= kMaxNumObusToOmitSize) {
         header |= (num_obu_elements << 4);
     }
@@ -206,6 +220,14 @@ void AV1RtpEncoder::outputRtp(const uint8_t* data, size_t len, bool mark,
     RtpCodec::inputRtp(std::move(rtp), key_pos);
 }
 
+/**
+ * 打包一个 TU：
+ *  1. 解析 OBU，若尚未遇到 Sequence Header 则丢帧(接收端无法从中间开始解码)；
+ *  2. 每个 OBU 去掉 obu_size 字段(清 S 位)，形成待发 element；
+ *  3. 贪心装包：每包最多 3 个 element(使 W 可用、最后一个省长度)，装不下就分片，
+ *     并保证同一包内的 OBU 属于同一 temporal/spatial 层(规范要求同包同层，方便 SFU 按层转发)；
+ *  4. 首包若含 Sequence Header 置 N=1，末包置 marker；所有包使用帧 pts 作为 RTP 时间戳。
+ */
 bool AV1RtpEncoder::inputFrame(const Frame::Ptr &frame) {
     auto ptr = frame->data() + frame->prefixSize();
     auto size = frame->size() - frame->prefixSize();
@@ -234,12 +256,15 @@ bool AV1RtpEncoder::inputFrame(const Frame::Ptr &frame) {
         return false;
     }
     auto max_size = rtp_payload_size - kAggregationHeaderSize;
+    // AV1 无 B 帧重排问题，RTP 时间戳直接取 pts
     auto stamp = frame->pts();
 
     std::vector<std::string> elements;
+    // 每个 OBU 的层标识：extension 高 5 位(temporal_id 3bit + spatial_id 2bit)，无 extension 记 -1(不限层)
     std::vector<int> layer_ids;
     for (auto &obu : obus) {
         std::string buf;
+        // RTP 中 OBU 不带 obu_size，长度由 element 的 leb128 或包尾隐含
         buf.push_back(obu.header & ~kObuSizePresentBit);
         if (obu.has_extension) {
             buf.push_back(obu.extension_header);
@@ -257,8 +282,10 @@ bool AV1RtpEncoder::inputFrame(const Frame::Ptr &frame) {
         std::vector<RtpElement> packet_elements;
         int packet_layer = -1;
 
+        // 内层循环：往当前包里尽量多塞 element，最多 3 个
         while (obu_index < elements.size() && packet_elements.size() < kMaxNumObusToOmitSize) {
             auto layer_id = layer_ids[obu_index];
+            // 层不同的 OBU 不能放进同一个包
             if (!packet_elements.empty() && packet_layer >= 0 && layer_id >= 0 && packet_layer != layer_id) {
                 break;
             }
@@ -271,6 +298,7 @@ bool AV1RtpEncoder::inputFrame(const Frame::Ptr &frame) {
 
             auto &obu = elements[obu_index];
             auto remaining = obu.size() - obu_offset;
+            // 新 element 作为包内最后一个，不需要长度字段，可占用剩余全部空间
             auto fragment_size = (std::min)(max_size - prefix_size, remaining);
             if (!fragment_size) {
                 break;
@@ -281,6 +309,7 @@ bool AV1RtpEncoder::inputFrame(const Frame::Ptr &frame) {
                 packet_layer = layer_id;
             }
 
+            // 装不下整个 OBU：本包以分片结束(Y=1)，下一包从 obu_offset 继续(Z=1)
             if (fragment_size < remaining) {
                 obu_offset += fragment_size;
                 break;
@@ -303,6 +332,7 @@ bool AV1RtpEncoder::inputFrame(const Frame::Ptr &frame) {
             return false;
         }
 
+        // 拼 payload：除最后一个 element 外都写 leb128 长度(与 W=element 个数相对应)
         std::string payload;
         payload.reserve(max_size);
         for (size_t i = 0; i < packet_elements.size(); ++i) {
@@ -317,9 +347,12 @@ bool AV1RtpEncoder::inputFrame(const Frame::Ptr &frame) {
 
         auto &first = packet_elements.front();
         auto &last = packet_elements.back();
+        // Z：首 element 不是从 OBU 开头开始；Y：末 element 没到 OBU 结尾
         bool first_is_fragment = first.offset != 0;
         bool last_is_fragment = last.offset + last.size < elements[last.obu_index].size();
+        // 所有 OBU 都已发完 → 本包是 TU 最后一个包，置 marker
         bool mark = obu_index == elements.size() && obu_offset == 0;
+        // N 位与 key_pos 只标在关键帧 TU 的第一个包上
         outputRtp((uint8_t *)payload.data(), payload.size(), mark, stamp,
                   makeAggregationHeader(first_is_fragment, last_is_fragment,
                                         (int)packet_elements.size(), first_packet && has_seq),
@@ -351,6 +384,16 @@ AV1RtpDecoder::AggregationHeader AV1RtpDecoder::parseAggregationHeader(uint8_t h
     return agg;
 }
 
+/**
+ * 解码一个 RTP 包，状态机要点：
+ *  1. SSRC 变化(推流端重启/切流)：全部状态重置；
+ *  2. RTP 时间戳变化：说明上一个 TU 已结束(marker 可能丢失或对端没设)，
+ *     完整则输出、残缺则丢弃；
+ *  3. N=1：新的 coded video sequence 开始，重置状态并标记当前 TU 为序列起点；
+ *  4. 序号空洞 / 孤立续片 / payload 非法：将当前 TU 标为 _drop_frame；
+ *  5. marker=1：TU 收尾，完整且已收到 Sequence Header 才输出。
+ * 返回值：本包结束并输出了一个 TU 时为 true。
+ */
 bool AV1RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
     auto payload_size = rtp->getPayloadSize();
     if (payload_size < kAggregationHeaderSize) {
@@ -394,8 +437,10 @@ bool AV1RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
             _frame->_buffer.clear();
             obtainFrame();
         } else if (!_frame->_buffer.empty() && _received_keyframe) {
+            // 上一个 TU 完整但缺 marker：用上一包的时间戳补输出
             flushFrame(_last_dts);
         } else if (!_frame->_buffer.empty()) {
+            // 尚未拿到 Sequence Header，帧不可解码，直接丢弃
             obtainFrame();
         }
         _unit_completed = false;
@@ -454,6 +499,7 @@ bool AV1RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
         }
     }
 
+    // marker=1 表示 TU 最后一个包；规范中 marker 只是 SHOULD，缺失时由上面的时间戳变化分支兜底
     bool marker = rtp->getHeader()->mark;
     if (marker) {
         // marker 到达说明当前时间单元已收尾，之后的丢包都属于下一个时间单元
@@ -482,6 +528,8 @@ bool AV1RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
             obtainFrame();
             return false;
         }
+        // 注意：基类约定返回值是"是否关键帧第一个 RTP 包"(RtspMediaSourceImp 用作 GOP 定位)，
+        // 这里却在每个 TU 的末包返回 true，与 VP8/VP9 解码器语义不一致
         flushFrame(stamp);
         return true;
     }
@@ -492,6 +540,13 @@ bool AV1RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
     return false;
 }
 
+/**
+ * 遍历 payload 中的 element：
+ *  - W=0：每个 element 都有 leb128 长度；W=k：前 k-1 个有长度，第 k 个占满剩余；
+ *  - 首 element 且 Z=1：续接到 _fragment_buffer；否则开始一个新 OBU；
+ *  - 末 element 且 Y=1：OBU 未完，留在 _fragment_buffer 等下一包；否则立即 emitObu。
+ * 返回 false 表示 payload 与聚合头矛盾，调用方会丢弃当前 TU。
+ */
 bool AV1RtpDecoder::processPayload(const AggregationHeader& agg_header,
                                    const uint8_t* data,
                                    size_t remaining) {
@@ -500,6 +555,7 @@ bool AV1RtpDecoder::processPayload(const AggregationHeader& agg_header,
 
     while (remaining > 0) {
         uint64_t element_size = 0;
+        // 当前 element 是否带长度前缀
         bool has_size = (expected_elements == 0) || (static_cast<int>(element_index) < expected_elements - 1);
         if (has_size) {
             if (!readLeb128(data, remaining, element_size)) {
@@ -523,6 +579,7 @@ bool AV1RtpDecoder::processPayload(const AggregationHeader& agg_header,
         }
 
         bool is_first = element_index == 0;
+        // 以数据耗尽判断最后一个 element(W=0 时没有其他办法知道个数)
         bool is_last = (remaining == 0);
 
         if (is_first && agg_header.first_obu_is_fragment) {
@@ -562,6 +619,13 @@ bool AV1RtpDecoder::processPayload(const AggregationHeader& agg_header,
     return true;
 }
 
+/**
+ * 把一个完整 OBU 写入当前帧。zl 内部 AV1 帧要求每个 OBU 都带 obu_size(Low Overhead 格式)，
+ * 这样 MP4/RTMP/av1C 解析等下游才能逐个切分 OBU：
+ *  - 发送端不规范、OBU 已带 obu_size：校验长度一致后原样拷贝；
+ *  - 标准情况(无 obu_size)：置 S 位并在 header(+extension) 后插入 leb128(payload 长度)。
+ * 遇到 Sequence Header 时标记已收到"关键帧"，此后的 TU 才允许输出。
+ */
 bool AV1RtpDecoder::emitObu(const uint8_t* data, size_t size) {
     if (size == 0) {
         return true;
@@ -646,6 +710,7 @@ void AV1RtpDecoder::flushFrame(uint64_t stamp) {
     if (_frame->_buffer.empty()) {
         return;
     }
+    // AV1 RTP 中一个 TU 对应一个显示时刻，无需 DtsGenerator，pts=dts
     _frame->_dts = stamp;
     _frame->_pts = stamp;
     RtpCodec::inputFrame(_frame);

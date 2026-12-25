@@ -1,0 +1,144 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>使用与扩展 · zl ext-codec 导读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+
+<h1>使用 ext-codec，以及新增一种编码</h1>
+<div class="page-meta">对应代码：当前工作区（ext-codec 已加注释）· 涉及目录：<code>src/Extension/</code>、<code>src/Common/</code>（<code>Device.*</code>、<code>MultiMediaSourceMuxer.*</code>）、<code>src/Rtsp/</code>、<code>src/Rtmp/</code>、<code>api/</code>、<code>tests/</code>、<code>ext-codec/</code></div>
+
+<p class="lead">
+业务代码几乎从不直接 <code>new H264Track</code>：拿到 <code>CodecId</code> 之后一律通过 <code>Factory</code> 建 Track、建帧、建打包器。
+本页给出四种常见用法——往 zl 里推一路流（C++ <code>DevChannel</code> / 通用 <code>MultiMediaSourceMuxer</code>）、C API、单独使用 RTP/RTMP 编解码器——最后是新增一种编码要改的地方。代码片段都对应当前工作区里的真实接口。
+</p>
+
+<h2>1. 往 zl 推一路流：DevChannel</h2>
+<p><code>DevChannel</code>（<a class="src" data-path="src/Common/Device.h" data-line="48"></a>）是 <code>MultiMediaSourceMuxer</code> 的薄包装：<code>initVideo / initAudio</code> 只是 <code>addTrack(Factory::getTrackByCodecId(…))</code>，<code>inputH264 / inputH265 / inputAudio</code> 只是 <code>inputFrame(Factory::getFrameFromPtr(…))</code>。下面的写法和 <code>server/VideoStack.cpp</code>（<a class="src" data-path="server/VideoStack.cpp" data-line="388"></a>）一致：</p>
+
+<pre><code>auto dev = std::make_shared&lt;DevChannel&gt;(MediaTuple{DEFAULT_VHOST, "live", "cam1", ""});
+
+VideoInfo vinfo;
+vinfo.codecId = CodecH265;          // 只有 codecId 被用来建 Track，宽高帧率由 Track 从 SPS 解析
+vinfo.iWidth = 1920;
+vinfo.iHeight = 1080;
+vinfo.iFrameRate = 25;
+dev-&gt;initVideo(vinfo);
+
+AudioInfo ainfo;
+ainfo.codecId = CodecAAC;
+ainfo.iSampleRate = 44100;
+ainfo.iChannel = 2;
+ainfo.iSampleBit = 16;
+dev-&gt;initAudio(ainfo);
+dev-&gt;addTrackCompleted();           // 告诉 Muxer 不会再有新 Track，不必等待超时
+
+// 编码器回调里：
+dev-&gt;inputH265(nalus, nalus_len, dts_ms, pts_ms);       // 可以是多个 NALU 粘在一起
+dev-&gt;inputAAC(raw_aac, raw_len, dts_ms, adts_header);   // adts_header 可为 nullptr</code></pre>
+
+<ul>
+<li><b>Track 什么时候 ready。</b><code>initVideo</code> 传入的宽高帧率并不进 Track（<a class="src" data-path="src/Common/Device.cpp" data-line="132"></a>），H264/H265 Track 要等收到 SPS/PPS(/VPS) 才 ready，各协议 Muxer 也要等 Track ready 才会创建。编码器必须在关键帧前输出参数集（大多数编码器默认如此）。</li>
+<li><b>帧可以是粘连的。</b><code>getFrameFromPtr</code> 构造的是零拷贝的 <code>H265FrameNoCacheAble</code>，Track 的慢路径会按起始码切开（见 <a href="02-h264-h265.html">02</a>）。<code>DevChannel::inputFrame</code> 用 <code>getCacheAbleFrame</code> 拷贝一次再切到 poller 线程执行（<a class="src" data-path="src/Common/Device.cpp" data-line="142"></a>），所以调用方的内存回调返回后即可复用。</li>
+<li><b>dts 传 0</b> 时 <code>DevChannel</code> 用内部计时器生成（<a class="src" data-path="src/Common/Device.cpp" data-line="76"></a>），pts 传 0 则等于 dts。</li>
+<li><b>其他编码</b>：Opus / G711 / L16 等用 <code>initAudio</code> + <code>inputAudio</code>；任意编码都可以绕过这些便捷函数，直接 <code>addTrack(Factory::getTrackByCodecId(codec, …))</code> + <code>inputFrame(Factory::getFrameFromPtr(codec, …))</code>——这正是 <code>MultiMediaSourceMuxer</code> 的通用接口（帧回调在 <a class="src" data-path="src/Common/MultiMediaSourceMuxer.cpp" data-line="867"></a>）。</li>
+</ul>
+
+<h2>2. C API：mk_media</h2>
+<p><code>mk_media</code> 内部持有一个 <code>DevChannel</code>（<a class="src" data-path="api/source/mk_media.cpp" data-line="27"></a>），所以语义与上一节相同。编码常量 <code>MKCodecXxx</code> 由 <code>CODEC_MAP</code> 自动生成（<a class="src" data-path="api/source/mk_frame.cpp" data-line="19"></a>）。</p>
+
+<pre><code>mk_media media = mk_media_create("__defaultVhost__", "live", "cam1", 0, 0, 0);
+mk_media_init_video(media, MKCodecH264, 1280, 720, 25.0f, 2 * 1024 * 1024);
+mk_media_init_audio(media, MKCodecAAC, 44100, 2, 16);
+mk_media_init_complete(media);
+
+// 方式一：便捷函数
+mk_media_input_h264(media, data, len, dts, pts);
+
+// 方式二：任意编码，先建帧再输入（cb 为空时内部拷贝数据）
+mk_frame frame = mk_frame_create(MKCodecOpus, dts, pts, data, size, NULL, NULL);
+mk_media_input_frame(media, frame);
+mk_frame_unref(frame);
+
+mk_media_release(media);</code></pre>
+<p><code>mk_frame_create</code> 最终调用 <code>Factory::getFrameFromPtr</code>（<a class="src" data-path="api/source/mk_frame.cpp" data-line="53"></a>）。注意 <code>mk_frame.h</code> 里的 <code>extern const int MKCodecXxx</code> 声明是手写的，目前只到 <code>MKCodecJPEG</code>（<a class="src" data-path="api/include/mk_frame.h" data-line="46"></a>），MP2V / MP2A / MP3 等虽然在库里有定义，头文件里没有声明，C 代码要自己写 <code>extern</code> 或直接用数值。</p>
+
+<h2>3. 单独使用 RTP 编解码器</h2>
+<p>不经过 MediaSource，也可以直接拿 Factory 的编解码器做 RTP ↔ 帧转换，<code>tests/test_vp9_rtp.cpp</code> 就是这么测的（<a class="src" data-path="tests/test_vp9_rtp.cpp" data-line="35"></a>）。</p>
+
+<div class="code-title">RTP → 帧（参照 RtspDemuxer 的接法）</div>
+<pre><code>auto track   = Factory::getTrackByCodecId(CodecH264);
+auto decoder = Factory::getRtpDecoderByCodecId(CodecH264);
+decoder-&gt;addDelegate(track);                       // 解包器输出 → Track 规整
+track-&gt;addDelegate([](const Frame::Ptr &amp;frame) {   // Track 输出 → 你的回调
+    // frame-&gt;data() 是 Annex-B 单个 NALU，keyFrame()/configFrame() 可用
+    return true;
+});
+
+// 收到一个 RTP 包（RtpPacket::Ptr）时：
+decoder-&gt;inputRtp(rtp, false);</code></pre>
+<p>直接用 <code>decoder-&gt;addDelegate(lambda)</code> 也可以，但这样拿到的是没经过 Track 的帧：H264 关键帧前不保证有 SPS/PPS，AAC 没有 ADTS 头。<code>RtpPacket</code> 可以用 <code>RtpInfo(ssrc, mtu, sample_rate, pt, interleaved, track_index).makeRtp(…)</code> 构造（<a class="src" data-path="src/Rtsp/RtpCodec.h" data-line="67"></a>），测试代码就是这么做的；RTP 时间戳到毫秒的换算由 <code>RtpPacket</code> 上的采样率字段决定。</p>
+
+<div class="code-title">帧 → RTP（参照 RawEncoderImp 的接法）</div>
+<pre><code>auto encoder = Factory::getRtpEncoderByCodecId(CodecH264, 96);
+encoder-&gt;setRtpInfo(ssrc, 1400, 90000, 96);        // mtu、时钟频率、PT
+auto ring = std::make_shared&lt;RtpRing::RingType&gt;();
+ring-&gt;setDelegate(std::make_shared&lt;RingDelegateHelper&gt;([](RtpPacket::Ptr rtp, bool is_key) {
+    // rtp-&gt;data() 前 4 字节是 RTSP interleaved 头，RTP 包从 data() + RtpPacket::kRtpTcpHeaderSize 开始
+}));
+encoder-&gt;setRtpRing(std::move(ring));
+
+auto track = Factory::getTrackByCodecId(CodecH264);
+track-&gt;addDelegate(encoder);                       // 让 Track 先拆 NALU、补 SPS/PPS
+track-&gt;inputFrame(Factory::getFrameFromPtr(CodecH264, data, len, dts, pts));</code></pre>
+<p>这正是 <code>RawEncoderImp::addTrack</code> / <code>createRtpEncoder</code>（<a class="src" data-path="src/Rtp/RawEncoder.cpp" data-line="71"></a>）的做法，<code>RingDelegateHelper</code> 定义在 <a class="src" data-path="src/Rtsp/RtspMuxer.h" data-line="21"></a>。H264/H265 编码器会缓存一个 NALU 用于判断 marker，流结束时可以调 <code>flush()</code>。</p>
+
+<h2>4. 单独使用 RTMP 编解码器</h2>
+<p>RTMP 编解码器构造时就绑定 Track：解码器把帧直接写进 Track（<code>RtmpCodec::inputFrame</code> 默认转发给 <code>_track</code>），编码器从 Track 取 extradata 生成配置包。</p>
+<pre><code>auto track   = Factory::getTrackByCodecId(CodecH265);
+auto encoder = Factory::getRtmpEncoderByTrack(track);   // 不支持的编码返回 nullptr
+auto ring = std::make_shared&lt;RtmpRing::RingType&gt;();
+ring-&gt;setDelegate(...);                                  // 收 RtmpPacket::Ptr
+encoder-&gt;setRtmpRing(ring);
+track-&gt;addDelegate(encoder);
+
+// Track ready 之后（已收到参数集）再生成 sequence header：
+encoder-&gt;makeConfigPacket();</code></pre>
+<p>顺序很重要：<code>RtmpMuxer</code> 也是等全部 Track ready、<code>addTrackCompleted</code> 时才调 <code>makeConfigPacket</code>（<a class="src" data-path="src/Rtmp/RtmpMuxer.cpp" data-line="67"></a>）；H264/H265 编码器在 extradata 为空时会 <code>CHECK</code> 抛异常。<code>tests/test_av1_rtmp.cpp</code> 直接构造 <code>VpxRtmpEncoder</code> / <code>VpxRtmpDecoder</code> 测试 AV1/VP8/VP9 两种 RTMP 封装的往返（<a class="src" data-path="tests/test_av1_rtmp.cpp" data-line="196"></a>）。</p>
+
+<h2>5. 新增一种编码</h2>
+
+<figure class="svg-fig">
+  <img src="assets/svg/06-new-codec.svg" alt="新增编码 Foo 的接入点：必须改 Frame.h 的 CODEC_MAP、新增 Foo.h/Foo.cpp 与 FooRtp、在 Factory.cpp 加 REGISTER_CODEC；按需改 RTMP 映射、Rtsp.h 静态 PT 表、media-server 的 TS/PS/MP4 支持以及 C API 头文件">
+  <figcaption>图 1 · 新增编码的接入点：上半部分不改就不能用，下半部分决定在哪些协议里可用</figcaption>
+</figure>
+
+<table>
+<tr><th>#</th><th>位置</th><th>做什么</th></tr>
+<tr><td>①</td><td><code>src/Extension/Frame.h</code> 的 <code>CODEC_MAP</code>（<a class="src" data-path="src/Extension/Frame.h" data-line="35"></a>）</td><td>加一行 <code>XX(CodecFoo, TrackVideo, 24, "FOO", PSI_STREAM_xxx, MOV_OBJECT_xxx)</code>：枚举值、轨道类型、数值（C API 里的 <code>MKCodecFoo</code>）、SDP 编码名、TS/PS 流类型、MP4 object id 一处定义</td></tr>
+<tr><td>②</td><td><code>ext-codec/Foo.h</code>、<code>Foo.cpp</code></td><td><code>FooFrameHelper</code>（keyFrame / configFrame / dropAble / decodeAble），<code>FooTrack</code>（ready / getSdp / getExtraData / setExtraData / clone，视频可直接继承 <code>VideoTrackImp</code>），文件末尾匿名命名空间里的 8 个回调和 <code>CodecPlugin foo_plugin</code>。照着 <code>VP8.cpp</code>（<a class="src" data-path="ext-codec/VP8.cpp" data-line="78"></a>）写最省事</td></tr>
+<tr><td>③</td><td><code>ext-codec/FooRtp.h</code>、<code>FooRtp.cpp</code></td><td>继承 <code>RtpCodec</code>：编码器重写 <code>inputFrame</code>，用 <code>getRtpInfo().makeRtp()</code> 造包、<code>RtpCodec::inputRtp(rtp, key_pos)</code> 输出；解码器重写 <code>inputRtp</code>，组好帧后 <code>RtpCodec::inputFrame(frame)</code>。没有专门 RTP 规范的格式直接返回 <code>CommonRtpEncoder/Decoder</code></td></tr>
+<tr><td>④</td><td><code>src/Extension/Factory.cpp</code></td><td>加一行 <code>REGISTER_CODEC(foo_plugin);</code>。<code>ext-codec/CMakeLists.txt</code> 用 <code>file(GLOB …)</code> 收集源文件（<a class="src" data-path="ext-codec/CMakeLists.txt" data-line="27"></a>），新文件重新运行 cmake 即可编进去</td></tr>
+<tr><td>⑤</td><td>RTMP / FLV</td><td>写 <code>FooRtmp</code> 或复用 <code>CommonRtmp</code> / <code>VpxRtmp</code>；同时改 <code>Factory.cpp</code> 的 <code>getAmfByCodecId</code>、<code>getVideoCodecIdByAmf</code>，以及 <code>Rtmp.h</code> 的 <code>RTMP_CODEC_MAP</code>（<a class="src" data-path="src/Rtmp/Rtmp.h" data-line="393"></a>，FourCC / 传统 codec id）</td></tr>
+<tr><td>⑥</td><td><code>src/Rtsp/Rtsp.h</code> 的 <code>RTP_PT_MAP</code>（<a class="src" data-path="src/Rtsp/Rtsp.h" data-line="34"></a>）</td><td>只有使用静态 payload type（&lt; 96）的编码才需要</td></tr>
+<tr><td>⑦</td><td><code>3rdpart/media-server</code></td><td>TS / PS / MP4 封装要认识 ① 里填的 <code>PSI_STREAM_xxx</code> / <code>MOV_OBJECT_xxx</code></td></tr>
+<tr><td>⑧</td><td><code>api/include/mk_frame.h</code></td><td>补 <code>API_EXPORT extern const int MKCodecFoo;</code></td></tr>
+</table>
+
+<div class="callout warn"><div class="title">写插件时容易踩的坑</div>
+<ul>
+<li>帧对象要按约定用 <code>FrameImp</code>（自持内存，可缓存）或 <code>FrameFromPtr</code>（零拷贝，<code>cacheAble()</code> 为 false）；需要跨调用保存帧时用 <code>Frame::getCacheAbleFrame</code>，H264RtpEncoder 缓存 SPS/PPS 就是这样做的。</li>
+<li>RTP 解码器的 <code>inputRtp</code> 返回值会被 <code>RtspMediaSourceImp</code> 当作 GOP 起点标记，只应在"关键帧（或其前置配置帧）的第一个包"返回 true。</li>
+<li><code>getSdp</code> 里声明的时钟频率要和 RTP 时间戳一致：RtspMuxer 用 <code>sdp-&gt;getSampleRate()</code> 设置打包器的时钟。</li>
+<li>解析外部输入（RTP payload、RTMP 包、extradata）时先做长度检查——<a href="07-known-issues.html">07</a> 里有好几条越界读正是缺了这一步。</li>
+</ul>
+</div>
+
+</main>
+</body>
+</html>

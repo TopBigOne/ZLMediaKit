@@ -20,6 +20,10 @@ namespace mediakit {
  * Opus帧音频通道
  * Opus frame audio channel
  */
+// Opus（RFC 6716）在 RTP 中（RFC 7587）规定：rtpmap 必须写 opus/48000/2，RTP 时钟恒为 48kHz，
+// 与编码器实际输入采样率、声道数无关（解码端可自行选择输出规格）。因此 track 默认固定 48000/2。
+// 每个 Opus 包自描述（TOC 字节），一个 RTP 包恰好一个 Opus 包，无需分片。
+// extradata 为 OpusHead（Ogg/MP4/enhanced-RTMP 使用）。
 class OpusTrack : public AudioTrackImp {
 public:
     using Ptr = std::shared_ptr<OpusTrack>;

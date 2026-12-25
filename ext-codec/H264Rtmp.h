@@ -24,6 +24,15 @@ namespace mediakit {
  
  * [AUTO-TRANSLATED:4908a1f3]
  */
+/*
+ * 角色：RTMP 推流/拉流、FLV 读取得到的视频 RtmpPacket -> inputRtmp -> H264Frame -> RtmpCodec::inputFrame -> H264Track。
+ * FLV/RTMP 视频 tag body（AVC）布局：
+ *   byte0: FrameType(高 4 位, 1=关键帧 2=非关键帧) | CodecID(低 4 位, 7=AVC)
+ *   byte1: AVCPacketType  0=sequence header(AVCDecoderConfigurationRecord) 1=NALU 2=end of sequence
+ *   byte2~4: CompositionTime(cts)，有符号 24 位大端，pts = dts + cts
+ *   byte5~ : type=0 时为 AVCDecoderConfigurationRecord；type=1 时为若干 [4 字节大端长度 + NALU]（AVCC 格式）
+ * RTMP 消息时间戳即 dts（毫秒）。
+ */
 class H264RtmpDecoder : public RtmpCodec {
 public:
     using Ptr = std::shared_ptr<H264RtmpDecoder>;
@@ -50,6 +59,11 @@ private:
  * 264 Rtmp packaging class
  
  * [AUTO-TRANSLATED:e5bc7c66]
+ */
+/*
+ * 角色：H264Track 分发的 Annex-B 单 NALU 帧 -> inputFrame -> FrameMerger 把同一 AU 的多个 NALU 合成一个
+ * AVCC 格式（4 字节长度前缀）的 RTMP 视频包 -> RtmpCodec::inputRtmp -> RtmpMediaSource（供 RTMP/FLV 播放、录制）。
+ * 另由 makeConfigPacket 生成 AVC sequence header（RtmpMuxer 在 Track ready 后调用）。
  */
 class H264RtmpEncoder : public RtmpCodec {
 public:
@@ -97,7 +111,9 @@ public:
     void makeConfigPacket() override;
 
 private:
+    // 正在填充的输出包：前 5 字节为 tag 头占位，FrameMerger 直接把合并后的 NALU 追加到其 buffer 中，省一次拷贝
     RtmpPacket::Ptr _rtmp_packet;
+    // mp4_nal_size：合帧时每个 NALU 去掉起始码、改为 4 字节大端长度前缀（AVCC），与 sequence header 中 lengthSizeMinusOne=3 对应
     FrameMerger _merger { FrameMerger::mp4_nal_size };
 };
 

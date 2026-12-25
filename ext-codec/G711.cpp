@@ -19,6 +19,10 @@ using namespace toolkit;
 
 namespace mediakit {
 
+/*
+ * 生成 18 字节 WAVEFORMATEX：wFormatTag 区分 A-law(6)/μ-law(7)，压缩后每采样 8bit。
+ * nAvgBytesPerSec/nBlockAlign 按 8000Hz 单声道写死，若 setExtraData 改成了其他规格会与之不一致。
+ */
 Buffer::Ptr G711Track::getExtraData() const {
     struct wave_format_t wav {};
     wav.wFormatTag = getCodecId() == CodecG711A ? WAVE_FORMAT_ALAW : WAVE_FORMAT_MULAW;
@@ -26,12 +30,14 @@ Buffer::Ptr G711Track::getExtraData() const {
     wav.nSamplesPerSec = getAudioSampleRate();
     wav.nAvgBytesPerSec = 8000;
     wav.nBlockAlign = 1;
-    wav.wBitsPerSample = 8;
+    wav.wBitsPerSample = 8;   // 存储位宽 8bit（track 的 sample_bit=16 指解码后的 PCM）
     auto buff = BufferRaw::create(18 + wav.cbSize);
     wave_format_save(&wav, (uint8_t*)buff->data(), buff->size());
     return buff;
 }
 
+// 解析 WAVEFORMATEX，可改写采样率/声道，甚至在 A-law/μ-law 之间切换 codec id
+// （下面 “Opus header” 的英文注释是从 Opus.cpp 复制过来的，实际解析的是 WAVEFORMATEX）
 void G711Track::setExtraData(const uint8_t *data, size_t size) {
     struct wave_format_t wav;
     if (wave_format_load(data, size, &wav) > 0) {
@@ -66,6 +72,7 @@ Track::Ptr getTrackByCodecIdU(int sample_rate, int channels, int sample_bit) {
     return getTrackByCodecId_l(CodecG711U, sample_rate, channels, sample_bit);
 }
 
+// 注意：SDP 中的采样率/声道虽被传入，但 G711Track 构造函数会忽略，统一按 8000/1 处理
 Track::Ptr getTrackBySdp_l(CodecId codec, const SdpTrack::Ptr &track) {
     return std::make_shared<G711Track>(codec, track->_samplerate, track->_channel, 16);
 }
@@ -78,6 +85,12 @@ Track::Ptr getTrackBySdpU(const SdpTrack::Ptr &track) {
     return getTrackBySdp_l(CodecG711U, track);
 }
 
+/*
+ * 静态 PT 8(PCMA)/0(PCMU)：RFC 3551 规定 8000Hz 单声道、常用 20ms 一包，
+ * 用 G711RtpEncoder 重新按固定时长切包（WebRTC/GB28181/SIP 终端普遍要求 20ms 打包）。
+ * 动态 PT：规格可能不是 8000/1，用 CommonRtpEncoder 原样按帧打包。
+ * 解码统一用 CommonRtpDecoder：同一 RTP 时间戳的负载拼成一帧，时间戳按采样率时钟换算成 ms。
+ */
 RtpCodec::Ptr getRtpEncoderByCodecId_l(CodecId codec, uint8_t pt) {
     if (pt == Rtsp::PT_PCMA || pt == Rtsp::PT_PCMU) {
         return std::make_shared<G711RtpEncoder>(8000, 1);
@@ -105,6 +118,8 @@ RtpCodec::Ptr getRtpDecoderByCodecIdU() {
     return getRtpDecoderByCodecId_l(CodecG711U);
 }
 
+// FLV 的 G711 SoundFormat 为 7(A-law)/8(μ-law)，FLV flags 只能表示 5.5k/11k/22k/44k，
+// 业界约定 G711 固定 8000/1，故其它规格直接拒绝生成 RTMP 编码器
 RtmpCodec::Ptr getRtmpEncoderByTrack(const Track::Ptr &track) {
     auto audio_track = dynamic_pointer_cast<AudioTrack>(track);
     if (audio_track->getAudioSampleRate() != 8000 || audio_track->getAudioChannel() != 1 || audio_track->getAudioSampleBit() != 16) {
@@ -138,6 +153,7 @@ Frame::Ptr getFrameFromPtrU(const char *data, size_t bytes, uint64_t dts, uint64
 
 } // namespace
 
+// A-law 与 μ-law 共用同一套实现，只是 codec id 不同，分别导出两个插件
 CodecPlugin g711a_plugin = { getCodecA,
                              getTrackByCodecIdA,
                              getTrackBySdpA,

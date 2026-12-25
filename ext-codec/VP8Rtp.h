@@ -18,9 +18,17 @@
 
 namespace mediakit {
 
+/*
+ * VP8 RTP 封装/解封装 (RFC 7741)
+ * RTP payload = VP8 payload descriptor(1~6 字节) + VP8 帧数据片段，
+ * 同一帧的所有包共用 RTP 时间戳，最后一个包 marker=1；帧起点由 descriptor 的 S=1 且 PID=0 标识。
+ */
+
 /**
  * vp8 rtp解码类
  * 将 vp8 over rtsp-rtp 解复用出 VP8Frame
+ * 策略：S=1&&PID=0 开始新帧，marker=1 输出；帧内序号不连续则丢该帧；
+ * 一旦发现丢包则整个 GOP 丢弃，直到下一个关键帧(VP8 帧间强依赖，丢参考帧会花屏)。
  */
 class VP8RtpDecoder : public RtpCodec {
 public:
@@ -41,8 +49,11 @@ private:
     void obtainFrame();
 
 private:
+    // 检测到丢包后置位，直到收到关键帧才恢复输出
     bool _gop_dropped = false;
+    // 当前帧无效(未收到帧首包或中途丢包)，初始为 true 以等待第一个帧首包
     bool _frame_drop = true;
+    // 上一个包的序号，0 被当作"尚未收到"
     uint16_t _last_seq = 0;
     VP8Frame::Ptr _frame;
     DtsGenerator _dts_generator;
@@ -50,6 +61,7 @@ private:
 
 /**
  * vp8 rtp打包类
+ * 按 MTU 均分切片，每包带最简 descriptor(仅首字节)，首包 S=1，末包 marker=1，不分 partition(PID 恒为 0)
  */
 class VP8RtpEncoder : public RtpCodec {
 public:

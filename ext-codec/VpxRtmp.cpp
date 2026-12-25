@@ -17,6 +17,11 @@ using namespace toolkit;
 
 namespace mediakit {
 
+/**
+ * 解析一个 RTMP 视频包。
+ * 首包(或尚未识别出编码时)先探测格式；enhanced 流此后每个包都重新解析头部，
+ * 以获取逐包变化的 PacketType/FrameType，并校验 FourCC 与 Track 编码一致。
+ */
 void VpxRtmpDecoder::inputRtmp(const RtmpPacket::Ptr &pkt) {
     if (_info.codec == CodecInvalid) {
         // First, determine if it is an enhanced rtmp
@@ -30,10 +35,12 @@ void VpxRtmpDecoder::inputRtmp(const RtmpPacket::Ptr &pkt) {
             throw std::invalid_argument("Invalid enhanced-rtmp packet!");
         }
 
+        // 跳过 1 字节标志 + 4 字节 FourCC
         auto data = (uint8_t *)pkt->data() + RtmpPacketInfo::kEnhancedRtmpHeaderSize;
         auto size = pkt->size() - RtmpPacketInfo::kEnhancedRtmpHeaderSize;
         switch (_info.video.pkt_type) {
             case RtmpPacketType::PacketTypeSequenceStart: {
+                // 序列头：VP8/VP9 为 vpcC，AV1 为 av1C
                 getTrack()->setExtraData(data, size);
                 break;
             }
@@ -44,6 +51,7 @@ void VpxRtmpDecoder::inputRtmp(const RtmpPacket::Ptr &pkt) {
                 // Only AVC/HEVC/VVC CodedFrames have an SI24 composition offset.
                 // Older ZLM CodedFrames with an SI24 prefix are intentionally
                 // unsupported: the wire format cannot identify that legacy layout.
+                // 无 CTS，pts=dts=RTMP 时间戳
                 outputFrame((char*)data, size, pkt->time_stamp, pkt->time_stamp);
                 break;
             }
@@ -52,10 +60,14 @@ void VpxRtmpDecoder::inputRtmp(const RtmpPacket::Ptr &pkt) {
                 break;
         }
     } else {
+        // 经典格式：flags(1) + PacketType(1) + CTS(3) 共 5 字节头
         CHECK_RET(pkt->size() > 5);
         uint8_t *cts_ptr = (uint8_t *)(pkt->buffer.data() + 2);
+        // SI24 符号扩展为 int32：加 0xff800000 再异或，等价于把 bit23 作为符号位扩展到高 8 位
         int32_t cts = (load_be24(cts_ptr) + 0xff800000) ^ 0xff800000;
         // 国内扩展(12) Vpx rtmp
+        // 注意：RtmpPacket::isConfigFrame() 经典格式下只识别 H264/H265，对 AV1(13)/VP8(14)/VP9(15) 恒为 false，
+        // 因此这里的配置包分支实际走不到，PacketType=0 的配置包会被当作普通帧输出
         if (pkt->isConfigFrame()) {
             getTrack()->setExtraData((uint8_t *)pkt->data() + 5, pkt->size() - 5);
         } else {
@@ -64,6 +76,7 @@ void VpxRtmpDecoder::inputRtmp(const RtmpPacket::Ptr &pkt) {
     }
 }
 
+// 通过 Factory 按 Track 编码类型构造零拷贝帧(VP8/VP9/AV1 各自的 FrameNoCacheAble)
 void VpxRtmpDecoder::outputFrame(const char *data, size_t size, uint32_t dts, uint32_t pts) {
     RtmpCodec::inputFrame(Factory::getFrameFromPtr(getTrack()->getCodecId(), data, size, dts, pts));
 }
@@ -74,6 +87,11 @@ VpxRtmpEncoder::VpxRtmpEncoder(const Track::Ptr &track) : RtmpCodec(track) {
     _enhanced = enhanced;
 }
 
+/**
+ * 帧 → RTMP 包。两种格式头部都是 5 字节：
+ *  - enhanced：IsExHeader=1 | FrameType | PacketType=CodedFrames，+ FourCC；时间戳用 pts(没有 CTS 字段可表达 pts-dts)
+ *  - 经典：flags(FrameType<<4 | 私有 CodecID) + PacketType=1(帧) + CTS(pts-dts)；时间戳用 dts
+ */
 bool VpxRtmpEncoder::inputFrame(const Frame::Ptr &frame) {
     auto packet = RtmpPacket::create();
     auto payload = frame->data() + frame->prefixSize();
@@ -83,9 +101,11 @@ bool VpxRtmpEncoder::inputFrame(const Frame::Ptr &frame) {
     packet->buffer.resize(header_size + payload_size);
     auto buff = packet->data();
     if (_enhanced) {
+        // RtmpVideoHeaderEnhanced 是 pack(1) 的位域结构，正好 5 字节
         auto header = (RtmpVideoHeaderEnhanced *)buff;
         header->enhanced = 1;
         header->frame_type = frame->keyFrame() ? (int)RtmpFrameType::key_frame : (int)RtmpFrameType::inter_frame;
+        // FourCC 按大端写入，如 'v''p''0''9'
         header->fourcc = htonl(getCodecFourCC(frame->getCodecId()));
         // Enhanced AV1/VP8/VP9 have no composition offset, so always use CodedFrames.
         header->pkt_type = (uint8_t)RtmpPacketType::PacketTypeCodedFrames;
@@ -113,6 +133,10 @@ bool VpxRtmpEncoder::inputFrame(const Frame::Ptr &frame) {
     return true;
 }
 
+/**
+ * 生成序列头包：enhanced 用 PacketTypeSequenceStart，经典格式用 AVC 风格 config header(PacketType=0)；
+ * 负载为 Track 的 extra data(vpcC / av1C)。Track 尚未拿到配置(如 AV1 未收到 Sequence Header)时不发送。
+ */
 void VpxRtmpEncoder::makeConfigPacket() {
     auto extra_data = getTrack()->getExtraData();
     if (!extra_data || !extra_data->size())

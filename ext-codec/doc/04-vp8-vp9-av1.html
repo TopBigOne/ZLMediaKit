@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>VP8 / VP9 / AV1 · zl ext-codec 导读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+
+<h1>VP8 / VP9 / AV1</h1>
+<div class="page-meta">对应代码：当前工作区（ext-codec 已加注释）· 涉及目录：<code>ext-codec/</code>（<code>VP8*</code>、<code>VP9*</code>、<code>AV1*</code>、<code>VpxRtmp.*</code>）、<code>src/Rtmp/</code>（<code>Rtmp.cpp</code>）</div>
+
+<p class="lead">
+这三个编码主要服务于 WebRTC 和 Enhanced RTMP。它们和 H264/H265 最大的区别是：<b>没有独立的参数集帧</b>（configFrame 恒为 false），一帧就是一个完整的压缩图像，RTP 层用 payload descriptor（VP8/VP9）或聚合头（AV1）描述分片。
+Track 从关键帧里解析宽高并生成 extradata（vpcC / av1C），三者共用一份 RTMP 实现 <code>VpxRtmp</code>。
+</p>
+
+<h2>Frame 与 Track</h2>
+<table>
+<tr><th></th><th>VP8</th><th>VP9</th><th>AV1</th></tr>
+<tr><td><code>keyFrame()</code></td><td>frame tag P 位为 0 且 byte3~5 为 <code>9D 01 2A</code>（<a class="src" data-path="ext-codec/VP8.h" data-line="40"></a>）</td><td><code>(b0 &amp; 0xCC) == 0x80</code> 且同步码 <code>49 83 42</code>（<a class="src" data-path="ext-codec/VP9.h" data-line="44"></a>）</td><td>第一个 OBU 是 Sequence Header（<a class="src" data-path="ext-codec/AV1.h" data-line="62"></a>）</td></tr>
+<tr><td>宽高</td><td>关键帧 byte6~9（<a class="src" data-path="ext-codec/VP8.cpp" data-line="16"></a>）</td><td>关键帧头（<a class="src" data-path="ext-codec/VP9.cpp" data-line="16"></a>）</td><td>每帧尝试解析 Sequence Header（<a class="src" data-path="ext-codec/AV1.cpp" data-line="32"></a>）</td></tr>
+<tr><td>extradata</td><td colspan="2">vpcC：8 字节固定字段 + codecInitializationData，由 media-server 的 <code>webm_vpx_codec_configuration_record_*</code> 生成</td><td>av1C：4 字节头 + configOBUs（<a class="src" data-path="ext-codec/AV1.cpp" data-line="52"></a>），没收到 Sequence Header 时返回 nullptr</td></tr>
+<tr><td><code>ready()</code></td><td colspan="3"><code>VideoTrackImp</code> 默认：宽高都大于 0，也就是收到第一个关键帧之后</td></tr>
+</table>
+<p>AV1 内部帧用 <b>Low Overhead Bitstream Format</b>：每个 OBU 都带 <code>obu_size</code>（leb128），一个 Frame 是一个 Temporal Unit（TU）。RTP 打包时去掉 obu_size，解包时再补回来。</p>
+
+<h2>VP8 RTP（RFC 7741）</h2>
+<p>每个包前面是 1~6 字节的 payload descriptor（<a class="src" data-path="ext-codec/VP8Rtp.cpp" data-line="60"></a>）：首字节 <code>X|R|N|S|R|PID</code>，X=1 时还有 <code>I|L|T|K</code> 扩展字节，后跟可选的 PictureID（7/15 bit）、TL0PICIDX、TID/KEYIDX。<code>S=1 且 PID=0</code> 是一帧的第一个包。</p>
+<ul>
+<li><b>打包</b>（<a class="src" data-path="ext-codec/VP8Rtp.cpp" data-line="350"></a>）：descriptor 只生成一次（1 字节，不带 PictureID），首包 S=1，之后清掉 S 位复用；每包数据 ≤ MaxSize − descriptor，末包 marker=1；<code>key_pos</code> 只标在关键帧首包。</li>
+<li><b>解包</b>（<a class="src" data-path="ext-codec/VP8Rtp.cpp" data-line="272"></a>）：<code>Read</code> 解析 descriptor 得到数据偏移；首包清空缓存开新帧，中间包 seq 必须连续，marker=1 出帧。返回值是"关键帧首包"（首包数据第一个字节 bit0 为 0），与 H264 一样作为 RTSP GOP 标记。<code>outputFrame</code> 的 dts 生成和丢 GOP 逻辑与 H264 相同。</li>
+</ul>
+
+<h2>VP9 RTP（RFC 9628）</h2>
+<p>descriptor 首字节是 <code>I|P|L|F|B|E|V|Z</code>（<a class="src" data-path="ext-codec/VP9Rtp.cpp" data-line="36"></a>）：B/E 是层帧的首/末包，P=0 通常意味着可独立解码，L 带时域/空间层号，V 带 Scalability Structure（各空间层分辨率、GOF）。</p>
+<ul>
+<li><b>打包</b>（<a class="src" data-path="ext-codec/VP9Rtp.cpp" data-line="337"></a>）：3 字节 descriptor——首字节 B（首包）、P（非关键帧）、I，加 15 bit 自增 PictureID；末包置 E 和 marker。不生成 SS，不支持 SVC 输出。</li>
+<li><b>解包</b>（<a class="src" data-path="ext-codec/VP9Rtp.cpp" data-line="254"></a>）：B=1 开新帧，<b>以 E 位而不是 marker 作为帧结束</b>。非分层流两者等价；空间分层流里同一时间戳的每个空间层会各自输出一帧（见 07）。</li>
+</ul>
+
+<h2>AV1 RTP（AOM AV1 RTP 规范）</h2>
+
+<figure class="svg-fig">
+  <img src="assets/svg/04-av1-rtp.svg" alt="AV1 RTP 打包与解包：parseObus 剔除 TD/TileList/Padding 并去掉 obu_size；编码器每包一个聚合头加至多 3 个 element，用 Z/Y/W/N 描述分片和序列起点；解码器 processPayload 重组 OBU，emitObu 补回 obu_size，按 marker 或时间戳变化输出 TU">
+  <figcaption>图 1 · AV1 RTP：OBU 去长度后装进"聚合头 + element"，接收端再补回 obu_size 拼成 TU</figcaption>
+</figure>
+
+<h3>聚合头</h3>
+<p>每个 RTP payload 以 1 字节聚合头开始：<code>Z|Y|W(2)|N|rsv(3)</code>（<a class="src" data-path="ext-codec/AV1Rtp.cpp" data-line="177"></a>）。Z=首个 element 是上一包 OBU 的续片；Y=最后一个 element 会在下一包继续；W=element 个数（1~3），W=0 表示每个 element 都带 leb128 长度；N=新的 coded video sequence 起点（关键帧）。W&gt;0 时最后一个 element 不写长度，占满包尾。</p>
+
+<h3>打包：AV1RtpEncoder::inputFrame</h3>
+<ol class="steps">
+<li><p><b>parseObus</b>（<a class="src" data-path="ext-codec/AV1Rtp.cpp" data-line="121"></a>）：按 obu_size 切出每个 OBU，任何越界都放弃整帧；剔除 Temporal Delimiter（TU 边界由 RTP 时间戳表达）、Tile List、Padding。</p></li>
+<li><p><b>等 Sequence Header</b>：还没见过 Sequence Header 就不发（<a class="src" data-path="ext-codec/AV1Rtp.cpp" data-line="249"></a>），接收端无法从中间开始解码。</p></li>
+<li><p><b>贪心装包</b>（<a class="src" data-path="ext-codec/AV1Rtp.cpp" data-line="231"></a>）：每个 OBU 清掉 S 位、去掉 obu_size 成为 element；每包最多 3 个 element，装不下就分片并在下一包续上；extension header 里 temporal/spatial id 不同的 OBU 不放进同一包，方便 SFU 按层转发。</p></li>
+<li><p><b>标记</b>：首包含 Sequence Header 时 N=1、<code>key_pos=true</code>；所有 OBU 发完的那个包置 marker；所有包的 RTP 时间戳都是帧 pts（AV1 没有 B 帧重排问题）。</p></li>
+</ol>
+
+<h3>解包：AV1RtpDecoder::inputRtp</h3>
+<ol class="steps">
+<li><p><b>状态重置</b>（<a class="src" data-path="ext-codec/AV1Rtp.cpp" data-line="397"></a>）：SSRC 变化、或聚合头 N=1 时清掉所有状态（<a class="src" data-path="ext-codec/AV1Rtp.cpp" data-line="720"></a>）。</p></li>
+<li><p><b>TU 边界</b>：marker 在规范里只是 SHOULD，所以 RTP 时间戳变化也视为上一个 TU 结束——完整就补输出，残缺（还在拼分片、已标丢弃、或有 seq 空洞且上个 TU 没收尾）就丢掉。</p></li>
+<li><p><b>丢包</b>：seq 空洞时无法判断丢的包属于上一个 TU 的尾部还是当前 TU 的头部，保守地丢弃当前 TU；但 N=1 的包是恢复点，不丢。没有首片的续片（Z=1 但没在拼）也丢当前 TU。</p></li>
+<li><p><b>重组</b>：<code>processPayload</code>（<a class="src" data-path="ext-codec/AV1Rtp.cpp" data-line="550"></a>）按 W 决定哪些 element 带长度，Z/Y 决定拼接；完整的 OBU 交给 <code>emitObu</code>（<a class="src" data-path="ext-codec/AV1Rtp.cpp" data-line="629"></a>）置 S 位、补回 leb128 长度。收到过 Sequence Header 才允许输出 TU。</p></li>
+<li><p><b>输出</b>：marker=1 且帧完整时 <code>flushFrame</code>（pts=dts=RTP 时间戳）。注意这里在每个 TU 的末包都返回 true，与其他解码器"关键帧首包返回 true"的约定不同（见 07）。</p></li>
+</ol>
+
+<h2>RTMP：VpxRtmp</h2>
+<p>一份实现覆盖三种编码：输出帧时调用 <code>Factory::getFrameFromPtr(getTrack()-&gt;getCodecId(), …)</code> 让对应插件构造帧对象（<a class="src" data-path="ext-codec/VpxRtmp.cpp" data-line="80"></a>）。</p>
+<table>
+<tr><th></th><th>Enhanced RTMP（<code>[rtmp] enhanced=1</code>）</th><th>经典格式（国内扩展）</th></tr>
+<tr><td>头</td><td>5 字节：<code>1|FrameType|PacketType</code> + FourCC <code>vp08</code>/<code>vp09</code>/<code>av01</code></td><td>5 字节：<code>FrameType|CodecID</code>（AV1 13、VP8 14、VP9 15，见 <a class="src" data-path="src/Rtmp/Rtmp.cpp" data-line="58"></a>）+ PacketType + CTS</td></tr>
+<tr><td>数据</td><td>PacketTypeCodedFrames，<b>没有 CTS 字段</b>，消息时间戳写 pts</td><td>PacketType=1 + 24 位 CTS，消息时间戳写 dts</td></tr>
+<tr><td>配置包</td><td>PacketTypeSequenceStart + vpcC / av1C</td><td>PacketType=0 + vpcC / av1C</td></tr>
+</table>
+<ul>
+<li><b>解包</b>（<a class="src" data-path="ext-codec/VpxRtmp.cpp" data-line="25"></a>）：首包用 <code>parseVideoRtmpPacket</code> 探测是否 Enhanced，Enhanced 下每包重解析并校验 FourCC 与 Track 编码一致。经典格式分支依赖 <code>RtmpPacket::isConfigFrame()</code>，而它只认 H264/H265，所以经典格式的配置包会被当作普通帧（见 07）。</li>
+<li><b>打包</b>（<a class="src" data-path="ext-codec/VpxRtmp.cpp" data-line="95"></a>）：一帧一个 RTMP 包，头部和数据一次分配一次拷贝。<code>makeConfigPacket</code>（<a class="src" data-path="ext-codec/VpxRtmp.cpp" data-line="140"></a>）在 Track 还没 extradata 时直接跳过。</li>
+</ul>
+
+<div class="callout"><div class="title">测试代码</div>
+<p><code>tests/test_vp9_rtp.cpp</code> 演示了如何单独使用 <code>VP9RtpDecoder</code>（<a class="src" data-path="tests/test_vp9_rtp.cpp" data-line="36"></a>），<code>tests/test_av1_rtmp.cpp</code> 覆盖了 AV1 的 Enhanced RTMP 往返。独立使用编解码器的写法见 <a href="06-usage.html">06</a>。</p>
+</div>
+
+</main>
+</body>
+</html>

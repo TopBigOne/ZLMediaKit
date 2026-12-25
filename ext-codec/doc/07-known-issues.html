@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>疑似问题 · zl ext-codec 导读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+
+<h1>疑似问题清单</h1>
+<div class="page-meta">对应代码：当前工作区（ext-codec 已加注释）· 涉及目录：<code>ext-codec/</code>，以及 <code>src/Extension/</code>、<code>src/Rtmp/</code>、<code>src/Rtsp/</code> 中的相关调用方</div>
+
+<p class="lead">
+这些是给 ext-codec 加注释、读代码时发现的<b>疑似问题，均未修复</b>。每条都按当前文件重新核对过行号和触发条件：核实不成立的说法已删掉，只部分成立的标为"部分成立"并写明实际范围。
+"影响面"是阅读代码后的判断，没有经过抓包或单元测试复现，修复前请再验证。
+</p>
+
+<div class="callout warn"><div class="title">优先看这几条</div>
+<p>影响最大的是：MP3 RTP 解包输出的帧时间戳恒为 0（音频 #1）、OpusRtmp 解包对远端输入不做长度检查（音频 #7）、JPEG RTP 打包预解析越界读（JPEG #8）、AV1 RTP 解包返回值破坏 RTSP GOP 缓存（AV1 #3）、经典格式 RTMP 推 VP8/VP9/AV1 时配置包丢失（AV1 #2）。</p>
+</div>
+
+<h2>H264</h2>
+<table>
+<tr><th>#</th><th>位置</th><th>现象</th><th>影响面</th></tr>
+<tr><td>1</td><td><a class="src" data-path="ext-codec/H264.cpp" data-line="581"></a></td><td>不开 <code>ENABLE_MP4</code> 时手工解析 avcC，SPS 之后没有跳过 1 字节 <code>numOfPictureParameterSets</code>，直接把它和后一字节当作 PPS 长度；而手工版 <code>getExtraData</code>（<a class="src" data-path="ext-codec/H264.cpp" data-line="539"></a>）是写了这个字节的，两边不对称。</td><td>仅 <code>ENABLE_MP4=OFF</code>：RTMP 推 H264 / 读 MP4 时 PPS 解析错误或 <code>CHECK</code> 失败。</td></tr>
+<tr><td>2</td><td><a class="src" data-path="ext-codec/H264Rtp.cpp" data-line="312"></a></td><td>NALU 长度落在 <code>(MaxSize−3, MaxSize−1]</code> 时 <code>packRtp</code> 走 FU 分支，<code>packRtpFu</code> 又退回小包模式；开 <code>h264_stap_a</code> 时 STAP-A 包长 <code>len+3</code>（<a class="src" data-path="ext-codec/H264Rtp.cpp" data-line="373"></a>）最多超出 MaxSize 2 字节。</td><td>RTP 包比配置的 MTU 大 1~2 字节，严格 MTU 的链路可能分片或丢包。</td></tr>
+<tr><td>3</td><td><a class="src" data-path="ext-codec/H264Rtmp.cpp" data-line="46"></a></td><td>AVCC NALU 长度固定按 4 字节读，没用 sequence header 里的 <code>lengthSizeMinusOne</code>；<code>frame_len == 0</code> 时输出只有起始码的空帧（<a class="src" data-path="ext-codec/H264Rtmp.cpp" data-line="51"></a>）。</td><td>极少数用 1/2 字节长度的推流端无法播放；空帧进入 Track 后见 #7。</td></tr>
+<tr><td>4</td><td><a class="src" data-path="ext-codec/H264.cpp" data-line="160"></a></td><td>判断"SPS 是否带 chroma_format_idc 等字段"的 profile 列表缺 134、135、138、139（以及 144）。</td><td>这些 profile（MFC、多视点深度等）的 SPS 后续字段错位，宽高解析失败或错误；常见直播流不受影响。</td></tr>
+<tr><td>5</td><td><a class="src" data-path="ext-codec/H264.cpp" data-line="328"></a></td><td><code>memfind</code> 循环条件少比较最后一个位置。</td><td>起始码恰好在缓冲区末尾时找不到；末尾 3 字节的起始码后面没有数据，实际无害。</td></tr>
+<tr><td>6</td><td><a class="src" data-path="ext-codec/H264.cpp" data-line="355"></a></td><td><code>splitH264</code> 在 <code>prefix == 0</code> 且数据一开头就是 <code>00 00 01</code> 时，<code>*(next_start - 1)</code> 读到缓冲区前一个字节。</td><td>越界读 1 字节；需要调用方传入错误的 prefix，正常路径不会触发。</td></tr>
+<tr><td>7</td><td><a class="src" data-path="ext-codec/H264.cpp" data-line="446"></a>、<a class="src" data-path="ext-codec/H264.cpp" data-line="614"></a></td><td>读 <code>data()[prefixSize()]</code> 前不检查帧是否只有起始码。</td><td>空帧（如 #3 产生的）会读越界 1 字节。</td></tr>
+</table>
+
+<h2>H265</h2>
+<table>
+<tr><th>#</th><th>位置</th><th>现象</th><th>影响面</th></tr>
+<tr><td>1</td><td><a class="src" data-path="ext-codec/H265Rtp.cpp" data-line="329"></a></td><td>FU 的 PayloadHdr 第一字节写死 <code>49 &lt;&lt; 1</code>，F 位和 <code>nuh_layer_id</code> 最高位被清零，应为 <code>(ptr[0] &amp; 0x81) | (49 &lt;&lt; 1)</code>。</td><td>只影响 <code>nuh_layer_id ≥ 32</code> 的多层 HEVC；普通单层流 layer_id=0，无影响。</td></tr>
+<tr><td>2</td><td><a class="src" data-path="ext-codec/H265Rtp.cpp" data-line="98"></a></td><td>AP 拆包时 <code>nalu_size</code> 为 0/1 仍交给 <code>singleFrame</code>，之后 <code>keyFrame/decodeAble</code> 读 <code>nal_ptr[1..2]</code>（<a class="src" data-path="ext-codec/H265.h" data-line="128"></a>）越界；单 NALU 包 payload 小于 3 字节同理。</td><td>畸形 RTP 输入可触发越界读（远端可控）。</td></tr>
+<tr><td>3</td><td><a class="src" data-path="ext-codec/H265.cpp" data-line="809"></a></td><td><code>BitReader</code> 越界抛 <code>std::runtime_error</code>（<a class="src" data-path="ext-codec/H265.cpp" data-line="675"></a>），<code>H265Sdp</code> 构造里没有捕获。</td><td>SPS 过短 / 畸形时 <code>getSdp</code> 抛异常，RTSP/WebRTC 输出创建失败。</td></tr>
+<tr><td>4</td><td><a class="src" data-path="ext-codec/H265.cpp" data-line="668"></a></td><td><code>BitReader</code>、<code>HevcProfileInfo</code>、<code>removeEmulationPrevention</code>、<code>parse_hevc_profile_tier_level</code> 都不在匿名命名空间、也不是 static，具有外部链接。</td><td>与其他编译单元同名符号冲突时有 ODR 风险；目前没有冲突。</td></tr>
+<tr><td>5</td><td><a class="src" data-path="ext-codec/H265Rtp.h" data-line="64"></a></td><td><code>_using_donl_field</code> 恒为 false，没从 SDP 解析 <code>sprop-max-don-diff</code>。</td><td>对端开启 DONL（max-don-diff &gt; 0）时 AP/FU 解析整体错位。</td></tr>
+<tr><td>6</td><td><a class="src" data-path="ext-codec/H265Rtp.cpp" data-line="204"></a></td><td>seq 连续性检查在 <code>decodeRtp</code> 之后，丢包后的第一个包先被解码输出，才进入丢 GOP 状态。H264 同样如此（<a class="src" data-path="ext-codec/H264Rtp.cpp" data-line="63"></a>）。</td><td>丢包后可能多输出一个参考不全的帧，短暂花屏；FU 分片内部另有连续性检查，影响有限。</td></tr>
+<tr><td>7</td><td><a class="src" data-path="ext-codec/H265.cpp" data-line="481"></a></td><td>与 H264 #7 相同，未检查空帧。</td><td>空帧越界读 1 字节。</td></tr>
+<tr><td>8</td><td><a class="src" data-path="ext-codec/H265Rtmp.cpp" data-line="193"></a></td><td>不开 <code>ENABLE_MP4</code> 时 <code>getExtraData</code> 返回 nullptr（<a class="src" data-path="ext-codec/H265.cpp" data-line="575"></a>），这里 <code>CHECK</code> 抛异常。H264 的 <code>makeConfigPacket</code> 同样 <code>CHECK</code>（<a class="src" data-path="ext-codec/H264Rtmp.cpp" data-line="125"></a>），在参数集异常时触发。</td><td><code>ENABLE_MP4=OFF</code> 时 H265 无法输出 RTMP/FLV，且是抛异常而不是静默跳过。</td></tr>
+</table>
+
+<h2>音频</h2>
+<table>
+<tr><th>#</th><th>位置</th><th>现象</th><th>影响面</th></tr>
+<tr><td>1</td><td><a class="src" data-path="ext-codec/MP3Rtp.cpp" data-line="77"></a></td><td><b>部分成立。</b>RTP 时间戳只存进 <code>_last_dts</code>，从未赋给 <code>_frame-&gt;_dts</code>，输出帧 dts/pts 恒为 0（成立，严重）。"忽略 Frag_offset 导致大帧被拆碎"理论上成立，但 MP3 帧通常小于 MTU，很少触发。</td><td>RTSP / GB28181 收 MP3（含静态 PT 14）后，下游所有封装时间戳为 0，录制和转协议基本不可用。</td></tr>
+<tr><td>2</td><td><a class="src" data-path="ext-codec/AACRtp.cpp" data-line="139"></a></td><td>出帧 dts 以上一个包的时间戳 <code>_last_dts</code> 为基准，而不是本包；没有基于 seq 的丢包检测。</td><td>AAC 时间戳整体滞后约一个包（20~40ms），音画同步轻微偏移；分片丢失时残缺数据会拼进下一帧。</td></tr>
+<tr><td>3</td><td><a class="src" data-path="ext-codec/AAC.cpp" data-line="406"></a></td><td><b>部分成立。</b>拆分一个 PES 中的多个 ADTS 帧时，每帧时长用整数毫秒（48k 下 21.33 记为 21）。误差只在同一个 PES 内累积，下一个 PES 用自己的时间戳重新开始，不会长期漂移；除零只在采样率为 0 时发生，ADTS 头能解析出来时采样率不会是 0。</td><td>同一 PES 内后几帧时间戳偏小 1~2ms，基本无感。</td></tr>
+<tr><td>4</td><td><a class="src" data-path="ext-codec/AAC.cpp" data-line="482"></a></td><td><b>部分成立。</b>SDP 的 <code>config=</code> 只取前 4 个十六进制字符（2 字节 ASC），带 SBR/PS 显式扩展的长 config 被截断（成立）。原清单里"非 ENABLE_MP4 时不检查 parseAacConfig 返回值"一项不成立，已删除。</td><td>HE-AAC 显式信令的流退化为 AAC-LC 参数，可能按一半采样率播放。</td></tr>
+<tr><td>5</td><td><a class="src" data-path="ext-codec/G711.h" data-line="29"></a></td><td>构造函数忽略传入的采样率和声道，固定 8000/1；<code>getExtraData</code> 的 <code>nAvgBytesPerSec</code> 也写死 8000（<a class="src" data-path="ext-codec/G711.cpp" data-line="31"></a>）。</td><td>16k / 双声道 G711 被当作 8k 单声道；只有之后 <code>setExtraData</code> 能改回来（MP4 来源）。</td></tr>
+<tr><td>6</td><td><a class="src" data-path="ext-codec/Opus.cpp" data-line="30"></a></td><td>把 OpusHead 的 <code>input_sample_rate</code>（只是原始输入采样率的提示）写成 Track 采样率。</td><td>OpusHead 里不是 48000 时，生成的 SDP 是 <code>opus/16000/…</code> 之类，不符合 RFC 7587，WebRTC 端可能拒绝；RTP 时钟也随之错误。</td></tr>
+<tr><td>7</td><td><a class="src" data-path="ext-codec/OpusRtmp.cpp" data-line="31"></a></td><td>整个函数没有长度检查：空包读 <code>data[0]</code> 越界；ExHeader 包不足 5 字节时 <code>size</code> 变负（<a class="src" data-path="ext-codec/OpusRtmp.cpp" data-line="39"></a>），再作为 <code>size_t</code> 传给 <code>setExtraData/outputFrame</code>；AAC 壳分支同样直接读 <code>*data</code>（<a class="src" data-path="ext-codec/OpusRtmp.cpp" data-line="49"></a>）。</td><td>远端推流可构造短包触发越界读 / 超大长度，属于安全问题。</td></tr>
+<tr><td>8</td><td><a class="src" data-path="ext-codec/MP2A.cpp" data-line="213"></a></td><td>MP2A 用 <code>CommonRtmpEncoder</code>，但 <code>Factory::getAmfByCodecId</code>（<a class="src" data-path="src/Extension/Factory.cpp" data-line="244"></a>）没有 <code>CodecMP2A</code>，<code>getAudioRtmpFlags</code> 返回 0（<a class="src" data-path="src/Rtmp/Rtmp.cpp" data-line="103"></a>），而 <code>CommonRtmpEncoder</code> 在 flags 为 0 时每帧都重新计算（<a class="src" data-path="src/Extension/CommonRtmp.cpp" data-line="26"></a>）。</td><td>RTMP/FLV 里的 MP2A 被标成 Linear PCM，播放端无法解码；每帧打一条 Warn 日志。</td></tr>
+<tr><td>9</td><td><a class="src" data-path="ext-codec/MP3.cpp" data-line="28"></a></td><td><code>Rtsp.h</code> 把静态 PT 14 映射成 MP3/44100（<a class="src" data-path="src/Rtsp/Rtsp.h" data-line="47"></a>），<code>DefaultSdp</code> 的 RTP 时钟取采样率；RFC 3551 规定 PT 14 时钟为 90000。</td><td>zl 之间互通没问题；对接按标准实现的第三方时，时间戳尺度不一致。</td></tr>
+<tr><td>10</td><td><a class="src" data-path="ext-codec/G711Rtp.cpp" data-line="51"></a></td><td>重新切包后 RTP 时间戳向上对齐到包时长网格，起点由输入 pts 减残留时长推算（<a class="src" data-path="ext-codec/G711Rtp.cpp" data-line="45"></a>）。</td><td>输入 pts 抖动较大时相邻包可能对齐到同一值或跳过一格，轻微。</td></tr>
+</table>
+
+<h2>VP8 / VP9 / AV1</h2>
+<table>
+<tr><th>#</th><th>位置</th><th>现象</th><th>影响面</th></tr>
+<tr><td>1</td><td><a class="src" data-path="ext-codec/VP8Rtp.cpp" data-line="355"></a></td><td>逻辑取反：<code>VP8Frame::dropAble()</code> 恒为 false，于是每个包都带 N=1（非参考帧）。</td><td>按 N 位丢包的 SFU / 接收端可能丢掉参考帧导致花屏；zl 自己解包不看 N 位。</td></tr>
+<tr><td>2</td><td><a class="src" data-path="ext-codec/VpxRtmp.cpp" data-line="71"></a></td><td>经典（国内扩展）格式下 <code>RtmpPacket::isConfigFrame()</code>（<a class="src" data-path="src/Rtmp/Rtmp.cpp" data-line="197"></a>）只认 H264/H265，AV1(13)/VP8(14)/VP9(15) 的配置包被当成普通帧输出，<code>setExtraData</code> 永远不会被调用；<code>RtmpMediaSourceImp</code> 也不会缓存这个配置包。</td><td>经典格式推 VP8/VP9/AV1 时，配置包被当作一帧数据送进解码器；后加入的 RTMP 播放者拿不到配置包。Enhanced RTMP 不受影响。</td></tr>
+<tr><td>3</td><td><a class="src" data-path="ext-codec/AV1Rtp.cpp" data-line="534"></a></td><td>基类约定 <code>inputRtp</code> 返回"是否关键帧第一个包"，AV1 解码器却在每个 TU 的末包返回 true。调用方 <code>RtspMediaSourceImp</code> 把它作为 key_pos 写进 RTP 环形缓存（<a class="src" data-path="src/Rtsp/RtspMediaSourceImp.cpp" data-line="66"></a>）。</td><td>RTSP 推 AV1 并直接转发 RTP 时，GOP 缓存在每帧末包处被重置，新播放者从非关键帧开始，首屏花屏或黑屏。</td></tr>
+<tr><td>4</td><td><a class="src" data-path="ext-codec/AV1.h" data-line="62"></a></td><td>关键帧只看第一个 OBU 是否 Sequence Header，以 Temporal Delimiter 开头的 TU 被判为非关键帧；读 <code>*ptr</code> 前不检查长度。RTP 路径会剔除 TD（<a class="src" data-path="ext-codec/AV1Rtp.cpp" data-line="167"></a>），所以主要影响 RTMP / MP4 / TS 等来源。</td><td>带 TD 的 AV1 源永远找不到关键帧，GOP 缓存与 HLS 切片失效；空帧越界读 1 字节。</td></tr>
+<tr><td>5</td><td><a class="src" data-path="ext-codec/VP8.cpp" data-line="22"></a></td><td><b>部分成立。</b><code>dataPtr</code> 是 <code>char*</code>，字节 ≥ 0x80 时符号扩展会算错宽高；但紧接着 <code>webm_vpx_codec_configuration_record_from_vp8</code> 会用无符号方式重写 <code>_width/_height</code>，只要关键帧起始码有效（<code>keyFrame()</code> 已校验）就会被覆盖。</td><td>实际几乎无影响，属于代码隐患。</td></tr>
+<tr><td>6</td><td><a class="src" data-path="ext-codec/VP9Rtp.cpp" data-line="299"></a></td><td>用 E 位而不是 marker 判断帧结束。</td><td>非分层流两者等价；空间分层（SVC）流里同一时间戳的每个空间层各输出一帧，下游会收到同 pts 的多帧。</td></tr>
+<tr><td>7</td><td><a class="src" data-path="ext-codec/VP9.h" data-line="44"></a></td><td>关键帧判断的位布局只适用于 profile 0~2，profile 3 的帧头多一个 reserved 位，位置整体后移。</td><td>VP9 profile 3（4:4:4 高位深）永远识别不到关键帧；很少见。</td></tr>
+<tr><td>8</td><td><a class="src" data-path="ext-codec/VP8Rtp.cpp" data-line="264"></a>、<a class="src" data-path="ext-codec/VP9Rtp.cpp" data-line="246"></a></td><td><code>_last_seq == 0</code> 被当作"尚未收包"，seq 回绕到 0 后的下一个包跳过一次丢包检测。H264/H265/MP2V 解码器写法相同。</td><td>每 65536 个包可能漏检一次，轻微。</td></tr>
+</table>
+
+<h2>JPEG / MPEG-2 Video</h2>
+<table>
+<tr><th>#</th><th>位置</th><th>现象</th><th>影响面</th></tr>
+<tr><td>1</td><td><a class="src" data-path="ext-codec/MP2VRtp.cpp" data-line="210"></a></td><td><code>parsePictureInfo</code> 读 FFV/FFC/FBV/BFC 的位置整体偏后一个字节（应从 <code>data[i+7]</code> 开始）。</td><td>RTP 头里的 motion vector 字段错误；对 MPEG-2 来说这些字段本就固定，接收端通常不依赖它们，影响小。</td></tr>
+<tr><td>2</td><td><a class="src" data-path="ext-codec/MP2VRtp.cpp" data-line="111"></a></td><td><b>部分成立。</b>seq 跳变时清空 buffer（<a class="src" data-path="ext-codec/MP2VRtp.cpp" data-line="123"></a>），同一帧后续分片看到 buffer 为空又进入"新帧开始"分支、复位 <code>_drop_flag</code>，残缺帧尾被拼接输出；但 <code>inputRtp</code> 同时进入丢 GOP 状态，<code>outputFrame</code> 在下一个 I 帧前不输出，大多数情况下残帧会被丢弃。</td><td>丢包恰好发生在 I 帧中间时，残缺 I 帧可能被当作恢复点输出。</td></tr>
+<tr><td>3</td><td><a class="src" data-path="ext-codec/MP2VRtp.cpp" data-line="104"></a></td><td>时间戳变化即输出上一帧，不检查上一帧的 marker 包是否收到。</td><td>末包丢失时输出缺尾的帧（若此前没有 seq 跳变被检测到）。</td></tr>
+<tr><td>4</td><td><a class="src" data-path="ext-codec/MP2VRtp.cpp" data-line="287"></a></td><td><b>部分成立。</b>编码器按固定长度切片，不在 slice 边界切分，RFC 2250 建议的"包以 slice 开头"做不到。原清单中"T=0 不发 MPEG-2 扩展头不合规"一项无法确认为错误（扩展头是可选的），已删除。</td><td>严格按 slice 重同步的接收端丢包后恢复变慢。</td></tr>
+<tr><td>5</td><td><a class="src" data-path="ext-codec/JPEG.h" data-line="71"></a></td><td>原注释写"422 → 1、420 → 0"，与 RFC 2435 及解码端 <code>jpeg_create_header</code> 的实际语义（<a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="396"></a>，0 = 4:2:2，1 = 4:2:0）相反；插件 <code>getFrameFromPtr</code> 写死 0（<a class="src" data-path="ext-codec/JPEG.cpp" data-line="87"></a>），而编码器对非 JPEGFrame 默认 1（<a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="964"></a>）。</td><td>通过 <code>getFrameFromPtr</code> 推入的 4:2:0 JPEG 打包成 type 0，接收端按 4:2:2 重建头，图像错乱。</td></tr>
+<tr><td>6</td><td><a class="src" data-path="ext-codec/JPEG.cpp" data-line="22"></a></td><td><b>部分成立。</b>两帧 dts 相同时除以 0 得 inf，Track 以 inf fps ready（成立）。"dts 回退得到负 fps"不成立：dts 是 uint64，差值下溢成极大正数，fps 接近 0⁺ 仍然 &gt; 0。</td><td>fps 异常值进入 SDP / 元数据；不影响出流。</td></tr>
+<tr><td>7</td><td><a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="153"></a></td><td>只检查剩余 ≥ 2 字节却写 3 字节，指针也只前进 2。</td><td>当前没有调用方，死代码。</td></tr>
+<tr><td>8</td><td><a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="716"></a></td><td>预解析循环条件是 <code>i &lt; size</code>，循环体却读 <code>buf[i+1]</code>、<code>buf[i+4]</code>、<code>buf[i+14..17]</code>（<a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="748"></a>）、SOS 段长度（<a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="826"></a>）；DRI 分支（<a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="836"></a>）没有边界检查。</td><td>截断或畸形 JPEG 输入时越界读；推流端可控（RTSP/GB28181 推 JPEG 再转 RTSP 输出）。</td></tr>
+<tr><td>9</td><td><a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="883"></a></td><td>Q 固定写 255（表示量化表随包发送），但输入 JPEG 没有 DQT 段时不会附带量化表。</td><td>接收端（包括 zl 自己，<a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="582"></a>）拒收整帧。</td></tr>
+<tr><td>10</td><td><a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="961"></a></td><td>假设 SOI 后紧跟 16 字节标准 APP0，固定跳过 20 字节。</td><td>无 APP0、带 EXIF(APP1) 或 APP0 带缩略图的 JPEG 会跳错位置；帧短于 20 字节时 <code>len</code> 下溢。</td></tr>
+<tr><td>11</td><td><a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="755"></a></td><td>宽高以 8 像素为单位存进 <code>uint8_t</code>，超过 2040 像素静默截断。</td><td>RFC 2435 本身的限制，但没有告警；4K MJPEG 输出尺寸错误。</td></tr>
+</table>
+
+<h2>核实结果汇总</h2>
+<ul>
+<li><b>确认</b>：33 条；<b>部分成立</b>（已在表中标注实际范围）：音频 #1、#3、#4，AV1 #5，JPEG/MP2V #2、#4、#6。</li>
+<li><b>删除</b>：音频 #4 的后半句"AAC.cpp 非 ENABLE_MP4 时不检查 parseAacConfig 返回值"（该路径实际不可达）；JPEG/MP2V #4 的"T=0、不发 MPEG-2 扩展头不合规"（扩展头为可选，无法确认是错误）；JPEG/MP2V #6 的"dts 回退得到负 fps"（uint64 下溢后为正数）。</li>
+</ul>
+
+</main>
+</body>
+</html>

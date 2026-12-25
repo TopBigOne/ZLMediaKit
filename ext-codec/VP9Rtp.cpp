@@ -24,6 +24,15 @@ struct VP9ResolutionLayer {
     int height;
 };
 
+/*
+ * VP9 payload descriptor 解析结果。首字节各位含义：
+ *   I: 带 PictureID；M=1 时为 15bit，否则 7bit
+ *   P: 帧间预测(本层帧参考了之前的帧)，P=0 通常意味着关键帧/可独立解码
+ *   L: 带层索引(T 时域层/U 层切换点/S 空间层/D 层间依赖)
+ *   F: flexible 模式(参考关系由 P_DIFF 显式给出)；非 flexible 模式下 L 后跟 TL0PICIDX
+ *   B: 层帧的第一个包；E: 层帧的最后一个包
+ *   V: 携带 Scalability Structure(SS)：空间层数、各层分辨率、GOF 参考结构
+ */
 struct RTPPayloadVP9 {
     bool hasPictureID = false;
     bool interPicturePrediction = false;
@@ -47,7 +56,9 @@ struct RTPPayloadVP9 {
     int numberOfFramesInGof = -1;
     std::vector<VP9ResolutionLayer> resolutions;
 
+    // 返回 descriptor 长度(即 VP9 数据偏移)，失败返回 -1
     int parse(const unsigned char *data, int dataLength);
+    // 层帧首包且无帧间预测 → 关键帧首包(用于 RTSP GOP 定位)
     bool keyFrame() const { return beginningOfLayerFrame && !interPicturePrediction; }
     std::string dump() const {
         char line[64] = {0};
@@ -101,6 +112,8 @@ struct RTPPayloadVP9 {
 // V:   | SS            |
 //      | ..            |
 //      +-+-+-+-+-+-+-+-+
+// 解析顺序：首字节 → I(PictureID) → L(层索引[+TL0PICIDX]) → F&&P(最多 3 个 P_DIFF) → V(SS)。
+// readByte/skipBytes 统一做边界检查，任何字段不足都返回 -1。
 #define kIBit 0x80
 #define kPBit 0x40
 #define kLBit 0x20
@@ -183,6 +196,7 @@ int RTPPayloadVP9::parse(const unsigned char *data, int dataLength) {
   if (this->hasScalabilityStructure) {
     byte = readByte();
     if (byte < 0) return -1;
+    // N_S = 空间层数 - 1，所以下面分辨率循环是 i <= spatialLayers
     this->spatialLayers = (byte & 0xE0) >> 5;  // N_S bits
     this->hasResolution = (byte & 0x10);  // Y bit
     this->hasGof = (byte & 0x08);  // G bit
@@ -201,6 +215,7 @@ int RTPPayloadVP9::parse(const unsigned char *data, int dataLength) {
       this->numberOfFramesInGof = byte;  // N_G bits
       for (int frame_index = 0; frame_index < this->numberOfFramesInGof; frame_index++) {
         // TODO(javierc): Read these values if needed
+        // 每帧 1 字节 T(3)|U(1)|R(2)|-(2)，后跟 R 个 P_DIFF 字节；这里只跳过不使用
         byte = readByte();
         if (byte < 0) return -1;
         int reference_indices = (byte & 0x0C) >> 2;  // R bits
@@ -224,6 +239,7 @@ void VP9RtpDecoder::obtainFrame() {
     _frame = FrameImp::create<VP9Frame>();
 }
 
+// 与 VP8 相同：先解码(内部用旧 _last_seq 判断帧内连续)，再做 GOP 级丢包检测；返回是否关键帧首包
 bool VP9RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
     auto seq = rtp->getSeq();
     bool is_gop = decodeRtp(rtp);
@@ -257,6 +273,7 @@ bool VP9RtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
         return false;
     }
     // InfoL << rtp->dumpString() << "\n" << info.dump();
+    // B=1：层帧开始，丢弃之前未完成的残帧
     bool start = info.beginningOfLayerFrame;
     if (start) {
         _frame->_pts = stamp;
@@ -277,6 +294,8 @@ bool VP9RtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
     }
     // Append data
     _frame->_buffer.append((char *)payload + offset, payload_size - offset);
+    // 以 E 位而非 marker 作为帧结束：非分层流两者等价；
+    // 若是空间分层(SVC)流，同一时间戳的每个空间层会各自输出成一帧
     if (info.endingOfLayerFrame) { // rtp->getHeader()->mark
         // 确保下一个包必须是beginningOfLayerFrame
         _frame_drop = true;
@@ -311,6 +330,10 @@ void VP9RtpDecoder::outputFrame(const RtpPacket::Ptr &rtp) {
 
 ////////////////////////////////////////////////////////////////////////
 
+/**
+ * 打包一帧：descriptor = 首字节(B=1 首包, 非关键帧置 P) + I 位 15bit PictureID；
+ * 每包 payload 上限 = MTU - 3，末包置 E 并打 marker；后续包清 B 位；时间戳用 pts。
+ */
 bool VP9RtpEncoder::inputFrame(const Frame::Ptr &frame) {
     uint8_t header[20] = { 0 };
     int nheader = 1;

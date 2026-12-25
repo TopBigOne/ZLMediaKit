@@ -1,4 +1,15 @@
-﻿#include "JPEGRtp.h"
+﻿/*
+ * RFC 2435 JPEG over RTP 的编解码实现（移植自 FFmpeg，因此保留了 av_log/AVERROR 等命名，
+ * 这里用宏把它们映射到 zl 的日志与返回码）。头格式说明见 JPEGRtp.h 文件头。
+ *
+ * 文件结构：
+ *   1. JPEG marker 枚举 + 一个带越界保护的字节写入器（PutByteContext，仿 FFmpeg bytestream2）
+ *   2. 标准量化表 / 标准 Huffman 表（JPEG 标准附录 K）
+ *   3. jpeg_create_header ：接收端按 RFC 2435 附录 A 重建 JFIF 头
+ *   4. jpeg_parse_packet  ：解析一个 RTP 负载并重组帧
+ *   5. rtpSendJpeg        ：发送端预解析 JPEG 头并分片打包
+ */
+#include "JPEGRtp.h"
 #include "JPEG.h"
 
 using namespace std;
@@ -106,6 +117,7 @@ enum JpegMarker {
     /* 0x02 -> 0xbf reserved */
 };
 
+// 带边界检查的顺序写入器：空间不足时置 eof 并停止写入，避免重建头时写爆栈上的 hdr[1024]
 typedef struct PutByteContext {
     uint8_t *buffer, *buffer_end, *buffer_start;
     int eof;
@@ -173,6 +185,10 @@ static inline void avio_write(string &str, const void *ptr, size_t size) {
 
 //////////////////////////////////////////////////////////////////////////////////////////////////
 
+/*
+ * RFC 2435 附录 A 给出的标准量化表（前 64 个亮度，后 64 个色度，zig-zag 顺序），
+ * 对应 JPEG 标准 K.1 表在质量 50 时的取值；Q=1~99 时按 create_default_qtables 的公式缩放。
+ */
 static const uint8_t default_quantizers[128] = {
         /* luma table */
         16, 11, 12, 14, 12, 10, 16, 14,
@@ -198,6 +214,11 @@ static const uint8_t default_quantizers[128] = {
 
 /* Set up the standard Huffman tables (cf. JPEG standard section K.3) */
 /* IMPORTANT: these are only valid for 8-bit data precision! */
+/*
+ * RFC 2435 规定只能使用这套标准 Huffman 表（RTP 里不传 DHT）：
+ *   bits_xxx[1..16] 为码长 1~16 的码字个数（下标 0 不用），val_xxx 为按码长排序的符号值。
+ *   接收端用它们重建 DHT；发送端用它们校验输入 JPEG 是否使用了标准表。
+ */
 const uint8_t avpriv_mjpeg_bits_dc_luminance[17] =
         { /* 0-base */ 0, 0, 1, 5, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0};
 const uint8_t avpriv_mjpeg_val_dc[12] =
@@ -259,6 +280,10 @@ const uint8_t avpriv_mjpeg_val_ac_chrominance[] =
          0xf9, 0xfa
         };
 
+/**
+ * 写一张 DHT 表：Tc/Th(1 字节，高 4 位 0=DC/1=AC，低 4 位表号) + 16 字节码长计数 + n 个符号值。
+ * 返回写入的字节数（17 + n），用于回填 DHT 段长度。
+ */
 static int jpeg_create_huffman_table(PutByteContext *p, int table_class,
                                      int table_id, const uint8_t *bits_table,
                                      const uint8_t *value_table) {
@@ -282,6 +307,15 @@ static void jpeg_put_marker(PutByteContext *pbc, int code) {
     bytestream2_put_byte(pbc, code);
 }
 
+/**
+ * 按 RFC 2435 附录 A 重建 JFIF 头，拼在扫描数据前面就是一张可解码的 baseline JPEG：
+ *   SOI -> APP0(JFIF) -> [DRI] -> DQT -> DHT(4 张标准表) -> SOF0 -> SOS
+ * @param type      0: 4:2:2（Y 采样 2x1），1: 4:2:0（Y 采样 2x2）
+ * @param w,h       以 8 像素为单位的宽高（来自 RTP 主头）
+ * @param qtable    量化表数据，每表 64 字节；nb_qtable 通常为 2（亮度 + 色度）
+ * @param dri       restart interval，非 0 时写 DRI 段
+ * @return 头部总字节数（若 buf 不够大，写入器会截断，返回值为实际写入长度）
+ */
 static int jpeg_create_header(uint8_t *buf, int size, uint32_t type, uint32_t w,
                               uint32_t h, const uint8_t *qtable, int nb_qtable,
                               int dri) {
@@ -299,6 +333,8 @@ static int jpeg_create_header(uint8_t *buf, int size, uint32_t type, uint32_t w,
     jpeg_put_marker(&pbc, SOI);
 
     /* JFIF header */
+    // APP0 段：长度 16 | "JFIF\0" | 版本 | 密度单位 0(无单位) | X/Y 密度 1:1 | 无缩略图
+    // SOI(2) + APP0(18) 正好 20 字节，与 JPEGFrame::kJFIFSize 对应
     jpeg_put_marker(&pbc, APP0);
     bytestream2_put_be16(&pbc, 16);
     bytestream2_put_buffer(&pbc, (const uint8_t *) "JFIF", 5);
@@ -309,6 +345,7 @@ static int jpeg_create_header(uint8_t *buf, int size, uint32_t type, uint32_t w,
     bytestream2_put_byte(&pbc, 0);
     bytestream2_put_byte(&pbc, 0);
 
+    // 只有 RTP type 带 0x40（Restart Marker 头）时才有 DRI，告诉解码器每隔多少 MCU 出现一个 RSTn
     if (dri) {
         jpeg_put_marker(&pbc, DRI);
         bytestream2_put_be16(&pbc, 4);
@@ -316,6 +353,7 @@ static int jpeg_create_header(uint8_t *buf, int size, uint32_t type, uint32_t w,
     }
 
     /* DQT */
+    // 一个 DQT 段装下所有表：每张表 1 字节 Pq/Tq（精度 0=8bit，表号 i）+ 64 字节
     jpeg_put_marker(&pbc, DQT);
     bytestream2_put_be16(&pbc, 2 + nb_qtable * (1 + 64));
 
@@ -329,6 +367,7 @@ static int jpeg_create_header(uint8_t *buf, int size, uint32_t type, uint32_t w,
     }
 
     /* DHT */
+    // 先占位 2 字节长度，写完 4 张表（DC 亮/色、AC 亮/色）后再回填
     jpeg_put_marker(&pbc, DHT);
     dht_size_ptr = pbc.buffer;
     bytestream2_put_be16(&pbc, 0);
@@ -345,6 +384,8 @@ static int jpeg_create_header(uint8_t *buf, int size, uint32_t type, uint32_t w,
     AV_WB16(dht_size_ptr, dht_size);
 
     /* SOF0 */
+    // baseline、8bit、3 分量 YCbCr。Y 的水平采样固定 2，垂直采样 type=1 时为 2（4:2:0）、type=0 时为 1（4:2:2）；
+    // Cb/Cr 都是 1x1。Y 用 0 号量化表，Cb/Cr 有两张表时用 1 号表，否则共用 0 号
     jpeg_put_marker(&pbc, SOF0);
     bytestream2_put_be16(&pbc, 17); /* size */
     bytestream2_put_byte(&pbc, 8); /* bits per component */
@@ -362,6 +403,8 @@ static int jpeg_create_header(uint8_t *buf, int size, uint32_t type, uint32_t w,
     bytestream2_put_byte(&pbc, nb_qtable == 2 ? 1 : 0); /* matrix number */
 
     /* SOS */
+    // 3 个分量：Y 用 DC0/AC0（0x00），Cb/Cr 用 DC1/AC1（0x11=17）；Ss=0 Se=63 Ah/Al=0（baseline 一次扫完）
+    // SOS 之后紧跟的就是 RTP 负载里的扫描数据
     jpeg_put_marker(&pbc, SOS);
     bytestream2_put_be16(&pbc, 12);
     bytestream2_put_byte(&pbc, 3);
@@ -385,6 +428,12 @@ static inline int av_clip(int a, int amin, int amax) {
     else { return a; }
 }
 
+/**
+ * RFC 2435 附录 A 的 MakeTables：Q(1~99) 是 IJG 风格的质量因子，
+ *   Q < 50 : S = 5000 / Q      （质量越低缩放越大，量化越粗）
+ *   Q >= 50: S = 200 - 2 * Q   （Q=50 时 S=100 即原表，Q 接近 100 时趋近 1）
+ * 每项 = (标准表值 * S + 50) / 100，并钳到 [1, 255]。输出 128 字节 = 亮度表 + 色度表。
+ */
 static void create_default_qtables(uint8_t *qtables, uint8_t q) {
     int factor = q;
     int i = 0;
@@ -407,6 +456,7 @@ static void create_default_qtables(uint8_t *qtables, uint8_t q) {
     }
 }
 
+// FFmpeg 风格返回码 / 标志位 / 日志宏的本地映射（jpeg_parse_packet 返回 0 表示一帧完整）
 #define AVERROR_INVALIDDATA -1
 #define AVERROR_PATCHWELCOME -2
 #define AVERROR_EAGAIN -3
@@ -427,6 +477,18 @@ static void create_default_qtables(uint8_t *qtables, uint8_t q) {
 #   define AV_RB16(x)    ((((const uint8_t*)(x))[0] << 8) | (((const uint8_t*)(x))[1] ))
 #endif
 
+/**
+ * 解析一个 RTP/JPEG 负载并累积到 jpeg->frame。
+ * 流程：
+ *   1. 解析 8 字节主头（offset/type/Q/宽高），type & 0x40 时再解析 4 字节 Restart Marker 头；
+ *   2. offset == 0（帧首包）：确定量化表 —— Q>=128 取带内表或缓存表，Q 在 1~99 用标准表缩放；
+ *      然后清空旧帧（上一帧若未收到 marker 包就直接丢弃），重建 JFIF 头写入 frame；
+ *   3. 校验：必须先收到首包、时间戳一致、offset 等于已收扫描数据长度（不等即中间丢包）；
+ *   4. 追加扫描数据；marker 包补 FF D9(EOI) 并返回 0 表示一帧完整，否则返回 EAGAIN 继续等。
+ * 出错时多数分支直接返回、等待下一个 offset==0 的包重新同步。
+ * @param timestamp 本包 RTP 时间戳（90kHz）
+ * @param type      输出 RFC 2435 type（已去掉 0x40 位），作为 JPEGFrame 的 pix_type
+ */
 static int jpeg_parse_packet(void *ctx, PayloadContext *jpeg, uint32_t *timestamp, const uint8_t *buf, int len,
                              uint16_t seq, int flags, uint8_t *type) {
     uint8_t q = 0, width = 0, height = 0;
@@ -441,6 +503,7 @@ static int jpeg_parse_packet(void *ctx, PayloadContext *jpeg, uint32_t *timestam
     }
 
     /* Parse the main JPEG header. */
+    // buf[0] 是 Type-specific，type 0/1 下无意义，直接忽略
     off = AV_RB24(buf + 1);  /* fragment byte offset */
     *type = AV_RB8(buf + 4);   /* id of jpeg decoder params */
     q = AV_RB8(buf + 5);   /* quantization factor (or table id) */
@@ -449,6 +512,8 @@ static int jpeg_parse_packet(void *ctx, PayloadContext *jpeg, uint32_t *timestam
     buf += 8;
     len -= 8;
 
+    // type 64~127：主头后有 4 字节 Restart Marker 头，只取前 16 bit 的 restart interval，
+    // F/L/Restart Count 用于按 restart 区间独立解码，这里按整帧重组所以忽略
     if (*type & 0x40) {
         if (len < 4) {
             av_log(ctx, AV_LOG_ERROR, "Too short RTP/JPEG packet.\n");
@@ -459,17 +524,21 @@ static int jpeg_parse_packet(void *ctx, PayloadContext *jpeg, uint32_t *timestam
         len -= 4;
         *type &= ~0x40;
     }
+    // 只支持 RFC 2435 定义的 type 0/1；2~63 保留，128~255 为动态定义，均不支持
     if (*type > 1) {
         av_log(ctx, AV_LOG_ERROR, "RTP/JPEG type %d", (int) *type);
         return AVERROR_PATCHWELCOME;
     }
 
     /* Parse the quantization table header. */
+    // 量化表头只会出现在帧首包（offset == 0），后续分片只有主头（+ restart 头）
     if (off == 0) {
         /* Start of JPEG data packet. */
         uint8_t new_qtables[128];
         uint8_t hdr[1024];
 
+        // Q 128~255：量化表随流传输。Length>0 时表在包内；Length==0 表示沿用之前同一 Q 值收到的表。
+        // Q==255 的表每帧都可能不同，RFC 规定不得缓存，所以只缓存 128~254
         if (q > 127) {
             uint8_t precision;
             if (len < 4) {
@@ -522,6 +591,7 @@ static int jpeg_parse_packet(void *ctx, PayloadContext *jpeg, uint32_t *timestam
                 qtable_len = jpeg->qtables_len[q - 128];
             }
         } else { /* q <= 127 */
+            // Q 1~99：用标准表按质量因子缩放；0 和 100~127 为保留值
             if (q == 0 || q > 99) {
                 av_log(ctx, AV_LOG_ERROR, "Reserved q value %d\n", q);
                 return AVERROR_INVALIDDATA;
@@ -540,6 +610,7 @@ static int jpeg_parse_packet(void *ctx, PayloadContext *jpeg, uint32_t *timestam
         /* Generate a frame and scan headers that can be prepended to the
          * RTP/JPEG data payload to produce a JPEG compressed image in
          * interchange format. */
+        // 表数 = 长度 / 64（8bit 精度下每表 64 字节）
         jpeg->hdr_size = jpeg_create_header(hdr, sizeof(hdr), *type, width,
                                             height, qtables,
                                             qtable_len / 64, dri);
@@ -569,6 +640,8 @@ static int jpeg_parse_packet(void *ctx, PayloadContext *jpeg, uint32_t *timestam
         return AVERROR_INVALIDDATA;
     }
 
+    // fragment offset 必须正好等于已累积的扫描数据长度，否则说明中间有包丢失或乱序。
+    // 这里只返回 EAGAIN 不清空 frame，后续分片也都会对不上，直到下一个首包到来时被清掉
     if (off != jpeg->frame.size() - jpeg->hdr_size) {
         av_log(ctx, AV_LOG_ERROR,
                "Missing packets; dropping frame.\n");
@@ -585,6 +658,7 @@ static int jpeg_parse_packet(void *ctx, PayloadContext *jpeg, uint32_t *timestam
     /* Copy data to frame buffer. */
     avio_write(jpeg->frame, buf, len);
 
+    // RTP marker 标记一帧的最后一个分片；RFC 2435 负载不含 EOI，需要补上 FF D9 才是合法 JPEG
     if (flags & RTP_FLAG_MARKER) {
         /* End of JPEG data packet. */
         uint8_t buf[2] = {0xff, EOI};
@@ -613,6 +687,18 @@ static inline void bytestream_put_buffer(uint8_t **b, const uint8_t *src, unsign
     (*b) += size;
 }
 
+/**
+ * 发送一帧 JPEG（移植自 FFmpeg ff_rtp_send_jpeg）。
+ * 1. 预解析 JPEG 头部各 marker 段：
+ *      DQT  -> 记下各量化表指针（最多 4 张），首包放进量化表头；
+ *      SOF0 -> 校验色度为 1x1 采样，取以 8 像素为单位的宽高；
+ *      DHT  -> 逐表比对是否为标准 Huffman 表，RFC 2435 不传 DHT，非标准表接收端无法解码；
+ *      DRI  -> 置 type |= 0x40 并取 restart interval；
+ *      SOS  -> 头部结束，i 跳到扫描数据起点后 break。
+ * 2. 去掉头部与结尾 EOI，只剩扫描数据；
+ * 3. 按 MTU 分片：每片 = 主头(8) [+ restart 头(4)] [+ 首片量化表头(4 + 64*n)] + 数据，
+ *    Q 固定 255（表随首包传、接收端不缓存），offset 递增，最后一片置 marker，时间戳全帧一致。
+ */
 void JPEGRtpEncoder::rtpSendJpeg(const uint8_t *buf, int size, uint64_t pts, uint8_t type)
 {
     const uint8_t *qtables[4] = { NULL };
@@ -638,6 +724,8 @@ void JPEGRtpEncoder::rtpSendJpeg(const uint8_t *buf, int size, uint64_t pts, uin
                        "Only 8-bit precision is supported.\n");
 
             /* a quantization table is 64 bytes long */
+            // DQT 段长度 Lq 含 2 字节自身，每表 1 字节 Pq/Tq + 64 字节，整除 65 即表数；
+            // 表数据从 buf[i+5] 开始（FF DB | Lq(2) | Pq/Tq(1)），表间距 65
             tables = AV_RB16(&buf[i + 2]) / 65;
             if (i + 5 + tables * 65 > size) {
                 av_log(s1, AV_LOG_ERROR, "Too short JPEG header. Aborted!\n");
@@ -655,17 +743,23 @@ void JPEGRtpEncoder::rtpSendJpeg(const uint8_t *buf, int size, uint64_t pts, uin
             // Roughly ignore the number of bytes occupied by DQT/qtable to improve search speed
             i += tables << 6;
         } else if (buf[i + 1] == SOF0) {
+            // buf[i+14]/buf[i+17] 是第 2、3 分量（Cb/Cr）的采样因子，必须为 0x11（1x1），
+            // 因为 RFC 2435 只能表达 Y 为 2x1/2x2、色度 1x1 的情形
             if (buf[i + 14] != 17 || buf[i + 17] != 17) {
                 av_log(s1, AV_LOG_ERROR,
                        "Only 1x1 chroma blocks are supported. Aborted!\n");
                 return;
             }
+            // RTP 主头宽高以 8 像素为单位且只有 1 字节，超过 2040 像素会被截断
             h = (buf[i + 5] * 256 + buf[i + 6]) / 8;
             w = (buf[i + 7] * 256 + buf[i + 8]) / 8;
             // 大致忽略SOF0所占字节数，提高搜寻速度  [AUTO-TRANSLATED:438cbf70]
             // Roughly ignore the number of bytes occupied by SOF0 to improve search speed
             i += 16;
         } else if (buf[i + 1] == DHT) {
+            // default_huffman_tables 位图：bit0~3 依次为 DC 亮度/DC 色度/AC 亮度/AC 色度 与标准表一致，
+            // bit4 表示"见过 DHT 段"。最终必须是 0（无 DHT，隐含标准表）或 31（4 张全是标准表）。
+            // 一张 DC 表 = 1(Tc/Th) + 16 + 12 = 29 字节，AC 表 = 1 + 16 + 162 = 179 字节
             int dht_size = AV_RB16(&buf[i + 2]);
             default_huffman_tables |= 1 << 4;
             i += 3;
@@ -737,6 +831,7 @@ void JPEGRtpEncoder::rtpSendJpeg(const uint8_t *buf, int size, uint64_t pts, uin
             }
             break;
         } else if (buf[i + 1] == DRI) {
+            // 有 restart marker：RTP type 加 64，每包携带 Restart Marker 头
             type |= 0x40;
             restart_interval = AV_RB16(&buf[i + 4]);
         }
@@ -752,6 +847,7 @@ void JPEGRtpEncoder::rtpSendJpeg(const uint8_t *buf, int size, uint64_t pts, uin
                nb_qtables);
 
     /* skip JPEG header */
+    // 此时 i 指向 SOS 段之后，即扫描数据起点；JFIF 头一概不发，由接收端重建
     buf  += i;
     size -= i;
 
@@ -780,6 +876,7 @@ void JPEGRtpEncoder::rtpSendJpeg(const uint8_t *buf, int size, uint64_t pts, uin
         p = rtp_packet->getPayload();
 
         /* set main header */
+        // Type-specific=0 | Fragment Offset | Type | Q=255（量化表在首包带内传输）| Width | Height
         bytestream_put_byte(&p, 0);
         bytestream_put_be24(&p, off);
         bytestream_put_byte(&p, type);
@@ -788,6 +885,7 @@ void JPEGRtpEncoder::rtpSendJpeg(const uint8_t *buf, int size, uint64_t pts, uin
         bytestream_put_byte(&p, h);
 
         /* set dri */
+        // F=1 L=1 Restart Count=0x3FFF：表示本包不保证按 restart 区间对齐，接收端须按整帧重组
         if (type & 0x40) {
             bytestream_put_be16(&p, restart_interval);
             bytestream_put_byte(&p, 0xff);
@@ -796,6 +894,7 @@ void JPEGRtpEncoder::rtpSendJpeg(const uint8_t *buf, int size, uint64_t pts, uin
 
         if (off == 0 && nb_qtables) {
             /* set quantization tables header */
+            // MBZ=0 | Precision=0（全部 8bit）| Length=64*n | 表数据
             bytestream_put_byte(&p, 0);
             bytestream_put_byte(&p, 0);
             bytestream_put_be16(&p, 64 * nb_qtables);
@@ -820,6 +919,7 @@ void JPEGRtpEncoder::rtpSendJpeg(const uint8_t *buf, int size, uint64_t pts, uin
 ////////////////////////////////////////////////////////////
 
 JPEGRtpDecoder::JPEGRtpDecoder() {
+    // frame 是 std::string 不能 memset，只清零 timestamp 之后的 POD 成员（含量化表缓存）
     memset(&_ctx.timestamp, 0, sizeof(_ctx) - offsetof(decltype(_ctx), timestamp));
 }
 
@@ -838,6 +938,8 @@ bool JPEGRtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool) {
     }
 
     uint8_t type;
+    // 返回 0 表示收齐一帧：把重组好的 JFIF 数据 move 进 Buffer 构造帧，
+    // dts = RTP 时间戳 / 90（90kHz -> 毫秒），pts 传 0 即与 dts 相同（JPEG 无 B 帧）
     if (0 == jpeg_parse_packet(nullptr, &_ctx, &stamp, payload, size, seq, marker ? RTP_FLAG_MARKER : 0, &type)) {
         auto buffer = std::make_shared<toolkit::BufferString>(std::move(_ctx.frame));
         auto frame = std::make_shared<JPEGFrameImp>(type, std::move(buffer), stamp / 90, 0);
@@ -845,11 +947,14 @@ bool JPEGRtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool) {
         RtpCodec::inputFrame(std::move(frame));
     }
 
+    // 返回值语义为"是否 GOP 起点"，JPEG 每帧都是关键帧，这里统一返回 false
     return false;
 }
 
 ////////////////////////////////////////////////////////////////////////
 
+// 编码入口：跳过 SOI + APP0(JFIF) 共 20 字节，从 DQT 起交给 rtpSendJpeg 预解析；
+// 帧若来自 JPEGFrame 则取其 pixType 作为 RFC 2435 type，否则默认 1（4:2:0）
 bool JPEGRtpEncoder::inputFrame(const Frame::Ptr &frame) {
     // JFIF头固定20个字节长度  [AUTO-TRANSLATED:bd63b447]
     // JFIF header is fixed at 20 bytes in length

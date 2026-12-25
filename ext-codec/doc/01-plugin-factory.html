@@ -1,0 +1,166 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>插件机制与调用方 · zl ext-codec 导读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+
+<h1>插件机制与调用方</h1>
+<div class="page-meta">对应代码：当前工作区（ext-codec 已加注释）· 涉及目录：<code>src/Extension/</code>（<code>Factory.*</code>）、<code>ext-codec/</code>，调用方在 <code>src/Rtsp/</code>、<code>src/Rtmp/</code>、<code>src/Rtp/</code>、<code>src/Record/</code>、<code>src/Common/</code>、<code>webrtc/</code>、<code>api/source/</code></div>
+
+<p class="lead">
+每种编码对外只暴露一个 <code>CodecPlugin</code>：8 个函数指针，分别回答"怎么建 Track""怎么建 RTP / RTMP 打包器""怎么把一块内存包成帧"。
+<code>Factory</code> 把这些插件登记在一张以 <code>CodecId</code> 为键的表里，协议代码只调 <code>Factory::getXxx(codec)</code>，从不直接 include 某个编码的头文件。
+本页先讲插件结构和注册方式（含静态库链接的坑），再把 zl 里所有调用 Factory 的地方按协议列出来，配一张"一帧从协议入到协议出经过哪些插件函数"的图。
+</p>
+
+<h2>CodecPlugin：8 个函数指针</h2>
+
+<div class="code-title"><a class="src" data-path="src/Extension/Factory.h" data-line="24">Factory.h</a> CodecPlugin</div>
+<pre><code>struct CodecPlugin {
+    CodecId (*getCodec)();
+    Track::Ptr (*getTrackByCodecId)(int sample_rate, int channels, int sample_bit);
+    Track::Ptr (*getTrackBySdp)(const SdpTrack::Ptr &amp;track);
+    RtpCodec::Ptr (*getRtpEncoderByCodecId)(uint8_t pt);
+    RtpCodec::Ptr (*getRtpDecoderByCodecId)();
+    RtmpCodec::Ptr (*getRtmpEncoderByTrack)(const Track::Ptr &amp;track);
+    RtmpCodec::Ptr (*getRtmpDecoderByTrack)(const Track::Ptr &amp;track);
+    Frame::Ptr (*getFrameFromPtr)(const char *data, size_t bytes, uint64_t dts, uint64_t pts);
+};</code></pre>
+
+<table>
+<tr><th>函数指针</th><th>由哪个 Factory 函数转发</th><th>插件里一般做什么</th><th>没有插件时 Factory 的兜底</th></tr>
+<tr><td><code>getCodec</code></td><td><code>Factory::registerPlugin</code>（<a class="src" data-path="src/Extension/Factory.cpp" data-line="83"></a>）</td><td>返回自己的 CodecId，作为插件表的键</td><td>—</td></tr>
+<tr><td><code>getTrackByCodecId</code></td><td><code>getTrackByCodecId</code>（<a class="src" data-path="src/Extension/Factory.cpp" data-line="164"></a>），以及 <code>getVideoTrackByAmf</code> / <code>getAudioTrackByAmf</code> / <code>getTrackByAbstractTrack</code></td><td><code>make_shared&lt;XxxTrack&gt;(…)</code>；视频忽略采样率参数，AAC / Opus 也忽略（参数从 extradata 或固定值来）</td><td>音频 <code>AudioTrackImp</code>，视频 <code>VideoTrackImp</code>，并打 Warn</td></tr>
+<tr><td><code>getTrackBySdp</code></td><td><code>getTrackBySdp</code>（<a class="src" data-path="src/Extension/Factory.cpp" data-line="88"></a>）：先按 rtpmap 编码名查 CodecId，查不到再按静态 PT 查</td><td>从 <code>a=fmtp</code> 里解析参数：H264 的 <code>sprop-parameter-sets</code>、H265 的 <code>sprop-vps/sps/pps</code>、AAC 的 <code>config=</code></td><td>退回 <code>getTrackByCodecId(codec, 采样率, 声道)</code></td></tr>
+<tr><td><code>getRtpEncoderByCodecId</code></td><td><code>getRtpEncoderByCodecId</code>（<a class="src" data-path="src/Extension/Factory.cpp" data-line="111"></a>）</td><td>返回 <code>XxxRtpEncoder</code>；G711 按 PT 选专用或通用实现</td><td><code>CommonRtpEncoder</code></td></tr>
+<tr><td><code>getRtpDecoderByCodecId</code></td><td><code>getRtpDecoderByCodecId</code>（<a class="src" data-path="src/Extension/Factory.cpp" data-line="120"></a>）</td><td>返回 <code>XxxRtpDecoder</code></td><td><code>CommonRtpDecoder(codec, 10KB)</code></td></tr>
+<tr><td><code>getRtmpEncoderByTrack</code></td><td><code>getRtmpEncoderByTrack</code>（<a class="src" data-path="src/Extension/Factory.cpp" data-line="234"></a>）</td><td>返回 <code>XxxRtmpEncoder(track)</code>，不支持时返回 <code>nullptr</code></td><td><code>getAmfByCodecId</code> 有映射才用 <code>CommonRtmpEncoder</code>，否则 <code>nullptr</code></td></tr>
+<tr><td><code>getRtmpDecoderByTrack</code></td><td><code>getRtmpDecoderByTrack</code>（<a class="src" data-path="src/Extension/Factory.cpp" data-line="225"></a>）</td><td>返回 <code>XxxRtmpDecoder(track)</code></td><td><code>CommonRtmpDecoder</code></td></tr>
+<tr><td><code>getFrameFromPtr</code></td><td><code>getFrameFromPtr</code>（<a class="src" data-path="src/Extension/Factory.cpp" data-line="262"></a>）和 <code>getFrameFromBuffer</code></td><td>包成带编码语义的零拷贝帧，顺带探测起始码 / ADTS 头长度作为 <code>prefixSize</code></td><td>普通 <code>FrameFromPtr</code>（不会判断关键帧）</td></tr>
+</table>
+
+<p>插件回调都写在各 <code>Xxx.cpp</code> 末尾的匿名命名空间里，函数名和指针名一致。G711 一份实现要导出 A-law / μ-law 两个插件，所以用 <code>_l</code> 后缀的公共函数加两组薄包装（<a class="src" data-path="ext-codec/G711.cpp" data-line="63"></a>），最后定义 <code>g711a_plugin</code> 和 <code>g711u_plugin</code>（<a class="src" data-path="ext-codec/G711.cpp" data-line="166"></a>）。</p>
+
+<p>注意 RTMP 侧还有一层不经过插件的映射：<code>Factory::getVideoTrackByAmf</code> 先用 <code>getVideoCodecIdByAmf</code>（<a class="src" data-path="src/Extension/Factory.cpp" data-line="132"></a>）把 metadata 里的 <code>videocodecid</code>（数字 7/12/13… 或字符串 <code>avc1</code>/<code>hvc1</code>）转成 CodecId，反方向的 <code>getAmfByCodecId</code>（<a class="src" data-path="src/Extension/Factory.cpp" data-line="244"></a>）按 <code>[rtmp] enhanced</code> 决定写传统编号还是 FourCC。这两张表是写死在 Factory.cpp 里的 <code>switch</code>，新增编码要支持 RTMP 时得手动加（见 <a href="06-usage.html">06</a>）。</p>
+
+<h2>REGISTER_CODEC：注册与静态库链接</h2>
+
+<figure class="svg-fig">
+  <img src="../../src/doc/assets/svg/02-codec-plugin.svg" alt="REGISTER_CODEC 在静态初始化阶段只把插件地址放进 pending 列表；第一次 getCodecPlugin 时一次性 registerPlugin 到插件表；之后 Factory 各函数按 codec id 查表，未命中时退回通用实现">
+  <figcaption>图 1 · 插件的三个阶段（复用 src/doc 的图）：静态初始化只记地址 → 第一次查找时注册 → 之后查表</figcaption>
+</figure>
+
+<div class="code-title"><a class="src" data-path="src/Extension/Factory.cpp" data-line="28">Factory.cpp</a> REGISTER_CODEC 与懒注册</div>
+<pre><code>#define REGISTER_CODEC(plugin) \
+extern CodecPlugin plugin;     \
+static toolkit::onceToken REGISTER_STATIC_VAR(s_token, __LINE__) ([]() { \
+    getPendingCodecPlugins().push_back(&amp;plugin); \
+});
+// ……
+REGISTER_CODEC(h264_plugin);
+// ……
+static const CodecPlugin *getCodecPlugin(CodecId codec) {
+    static const std::unordered_map&lt;int, const CodecPlugin *&gt; &amp;plugins = []() -&gt; const std::unordered_map&lt;int, const CodecPlugin *&gt; &amp; {
+        for (auto plugin : getPendingCodecPlugins()) {
+            Factory::registerPlugin(*plugin);
+        }
+        return getCodecPlugins();
+    }();
+    auto it = plugins.find((int)codec);
+    return it == plugins.end() ? nullptr : it->second;
+}</code></pre>
+
+<ol class="steps">
+<li><p><b>为什么注册写在主库的 Factory.cpp，而不是各插件自己的 .cpp 里。</b>ext-codec 是静态库。链接器只会从 <code>.a</code> 里拉入"被引用到的符号所在的 .o"。如果 <code>h264_plugin</code> 自己在 <code>H264.cpp</code> 里用静态对象注册，没有任何外部代码引用 <code>H264.cpp.o</code> 里的符号，整个 .o 会被丢掉，注册代码根本不会运行（MSVC 下表现为 LNK2019 或插件全部缺失）。现在的做法是在主库里 <code>extern CodecPlugin h264_plugin;</code> 并在静态初始化路径上对它取地址（odr-use），强制链接器把每个插件的 .o 拉进来。</p>
+<p>这也是"新增编码必须改 Factory.cpp"的原因。14 行注册在 <a class="src" data-path="src/Extension/Factory.cpp" data-line="55"></a> 起；第 <a class="src" data-path="src/Extension/Factory.cpp" data-line="63"></a> 行漏了分号，但宏展开以 <code>});</code> 结尾，所以不影响编译。上方注释说宏"在 Factory.h 中"，实际定义在 Factory.cpp（<a class="src" data-path="src/Extension/Factory.cpp" data-line="50"></a>）。</p></li>
+<li><p><b>静态初始化阶段只记地址。</b><code>onceToken</code> 的构造函数在 <code>main</code> 之前执行 lambda，把插件地址压进 <code>getPendingCodecPlugins()</code>。两张表都是函数内 <code>static</code>（<a class="src" data-path="src/Extension/Factory.cpp" data-line="38"></a>），第一次调用时才构造，避开了跨编译单元的静态初始化顺序问题。这个阶段不调用插件的任何函数——插件对象本身也是另一个 .o 里的全局变量，此时可能还没初始化完。</p></li>
+<li><p><b>第一次查找时一次性注册。</b><code>getCodecPlugin</code>（<a class="src" data-path="src/Extension/Factory.cpp" data-line="72"></a>）里的函数内 static 引用由 C++11 保证线程安全地只初始化一次：遍历 pending 列表调 <code>registerPlugin</code>，日志里会看到 14 行 <code>Load codec: H264</code> 之类。<code>registerPlugin</code> 注释写着"非线程安全"，但它只在这个一次性初始化里被调用，所以没问题。之后每次查找只是一次 <code>unordered_map::find</code>。</p></li>
+<li><p><b>同一 CodecId 后注册覆盖先注册。</b><code>registerPlugin</code> 直接 <code>getCodecPlugins()[codec] = &amp;plugin</code>，而 <code>getCodecPlugin</code> 里缓存的是这张表的<em>引用</em>。所以：在第一次查找之前自己调 <code>Factory::registerPlugin</code> 没用——懒注册会把 pending 里的内置插件再写一遍覆盖掉；要替换内置插件，得在 Factory 至少被用过一次之后再注册，或者直接改 <code>REGISTER_CODEC</code> 列表。前者会在运行期修改一张正被其他线程读的 map，所以只能在启动阶段、还没有流进来时做。</p></li>
+</ol>
+
+<h2>一帧经过哪些插件函数</h2>
+
+<figure class="svg-fig">
+  <img src="assets/svg/01-frame-journey.svg" alt="协议入口通过 getTrackBySdp/getRtpDecoderByCodecId、getVideoTrackByAmf/getRtmpDecoderByTrack、getTrackByCodecId/getFrameFromPtr 建立 Track 并产生 Frame；XxxTrack 规整帧流并分发给 MultiMediaSourceMuxer；出口 RtspMuxer 用 getRtpEncoderByCodecId，RtmpMuxer 用 getRtmpEncoderByTrack 与 makeConfigPacket，TS/MP4 只用 Track 的 getExtraData">
+  <figcaption>图 2 · 插件函数在一路流里的位置：入口建 Track + 解包器，Track 居中规整，出口建打包器</figcaption>
+</figure>
+
+<p>要点：</p>
+<ul>
+<li><b>Track 是唯一一定会经过的插件对象。</b>无论从哪种协议进来，帧最后都写进 <code>XxxTrack::inputFrame</code>，由它拆粘连、更新参数、补配置帧；只有 Track <code>ready()</code> 之后，<code>MediaSink</code> 才会把它交给各协议 Muxer（见 <a href="../../src/doc/01-mediasource.html">src/doc 01</a>）。</li>
+<li><b>解包器的输出接到 Track 上</b>：RTP 侧靠 <code>decoder-&gt;addDelegate(track)</code>；RTMP 侧解包器构造时就持有 Track，<code>RtmpCodec::inputFrame</code> 直接转给 <code>_track-&gt;inputFrame</code>（<a class="src" data-path="src/Rtmp/RtmpCodec.h" data-line="63"></a>）。</li>
+<li><b>打包器的输入来自 Muxer</b>，输出写进 Muxer 设置的环形缓冲：RTP 用 <code>setRtpRing</code>，RTMP 用 <code>setRtmpRing</code>。打包参数（SSRC、MTU、时钟频率、PT）通过 <code>RtpCodec::setRtpInfo</code>（<a class="src" data-path="src/Rtsp/RtpCodec.h" data-line="102"></a>）在创建后设置，插件内部用 <code>getRtpInfo().getMaxSize()</code> 和 <code>makeRtp()</code>。</li>
+<li><b>TS / PS / MP4 / HLS 输出不经过插件打包器</b>，media-server 按 <code>CODEC_MAP</code> 里的 PSI / MOV id 封装，只从插件 Track 拿 <code>getExtraData()</code>（avcC / hvcC / ASC / av1C / vpcC / OpusHead / WAVEFORMATEX）。</li>
+</ul>
+
+<h2>各协议的真实调用点</h2>
+
+<h3>RTSP 收流（推流进来或拉流）与 WebRTC 推流</h3>
+<p>WebRTC 推流（<code>WebRtcPusher</code>）把解密后的 RTP 写进 <code>RtspMediaSourceImp</code>，所以和 RTSP 推流共用下面这条路径。</p>
+<table>
+<tr><th>步骤</th><th>代码</th><th>调用的插件函数</th></tr>
+<tr><td>解析 SDP 时为没有采样率的音频轨补采样率</td><td><a class="src" data-path="src/Rtsp/Rtsp.cpp" data-line="315"></a></td><td><code>getTrackBySdp</code>（AAC 能从 <code>config=</code> 解出采样率）</td></tr>
+<tr><td>按 SDP 建音频 Track</td><td><code>RtspDemuxer::makeAudioTrack</code> <a class="src" data-path="src/Rtsp/RtspDemuxer.cpp" data-line="91"></a></td><td><code>getTrackBySdp</code></td></tr>
+<tr><td>建音频 RTP 解包器并接到 Track</td><td><a class="src" data-path="src/Rtsp/RtspDemuxer.cpp" data-line="98"></a>、<a class="src" data-path="src/Rtsp/RtspDemuxer.cpp" data-line="107"></a></td><td><code>getRtpDecoderByCodecId</code></td></tr>
+<tr><td>视频同上</td><td><a class="src" data-path="src/Rtsp/RtspDemuxer.cpp" data-line="117"></a>、<a class="src" data-path="src/Rtsp/RtspDemuxer.cpp" data-line="124"></a></td><td>同上</td></tr>
+<tr><td>每个 RTP 包送进解包器</td><td><code>RtspDemuxer::inputRtp</code> <a class="src" data-path="src/Rtsp/RtspDemuxer.cpp" data-line="60"></a></td><td><code>XxxRtpDecoder::inputRtp</code></td></tr>
+<tr><td>解包器返回值作为 RTSP GOP 标记</td><td><code>RtspMediaSourceImp::onWrite</code> <a class="src" data-path="src/Rtsp/RtspMediaSourceImp.cpp" data-line="66"></a></td><td>返回值语义见 <a href="02-h264-h265.html">02</a></td></tr>
+</table>
+
+<h3>RTSP / WebRTC 播放（出流）</h3>
+<table>
+<tr><th>步骤</th><th>代码</th><th>调用的插件函数</th></tr>
+<tr><td>生成该轨 SDP，再建 RTP 打包器</td><td><code>RtspMuxer::addTrack</code> <a class="src" data-path="src/Rtsp/RtspMuxer.cpp" data-line="81"></a>、<a class="src" data-path="src/Rtsp/RtspMuxer.cpp" data-line="87"></a></td><td><code>XxxTrack::getSdp</code>、<code>getRtpEncoderByCodecId</code></td></tr>
+<tr><td>设置 SSRC / MTU / 时钟 / PT 和输出环形缓冲</td><td><a class="src" data-path="src/Rtsp/RtspMuxer.cpp" data-line="116"></a>、<a class="src" data-path="src/Rtsp/RtspMuxer.cpp" data-line="121"></a></td><td>—</td></tr>
+<tr><td>每帧送进打包器</td><td><code>RtspMuxer::inputFrame</code> <a class="src" data-path="src/Rtsp/RtspMuxer.cpp" data-line="156"></a></td><td><code>XxxRtpEncoder::inputFrame</code></td></tr>
+<tr><td>WebRTC 播放起播时主动补发 SPS/PPS</td><td><code>WebRtcPlayer::sendConfigFrames</code> <a class="src" data-path="webrtc/WebRtcPlayer.cpp" data-line="362"></a>、<a class="src" data-path="webrtc/WebRtcPlayer.cpp" data-line="373"></a></td><td><code>getTrackBySdp</code> → <code>getConfigFrames</code> → <code>getRtpEncoderByCodecId</code></td></tr>
+<tr><td>RTP 级联发送（startSendRtp，ES 模式）</td><td><code>RawEncoderImp::createRtpEncoder</code> <a class="src" data-path="src/Rtp/RawEncoder.cpp" data-line="80"></a></td><td><code>getRtpEncoderByCodecId</code>；G711 还会 <code>setOpt(RTP_ENCODER_PKT_DUR_MS)</code></td></tr>
+</table>
+
+<h3>RTMP / FLV</h3>
+<table>
+<tr><th>步骤</th><th>代码</th><th>调用的插件函数</th></tr>
+<tr><td>metadata 里的 videocodecid 建视频 Track</td><td><code>RtmpDemuxer::makeVideoTrack</code> <a class="src" data-path="src/Rtmp/RtmpDemuxer.cpp" data-line="151"></a></td><td><code>getTrackByCodecId</code>（经 AMF 映射）</td></tr>
+<tr><td>没有 metadata 时从首个视频包头探测编码（含 Enhanced FourCC）</td><td><code>RtmpDemuxer::inputRtmp</code> <a class="src" data-path="src/Rtmp/RtmpDemuxer.cpp" data-line="127"></a></td><td><code>getTrackByCodecId</code></td></tr>
+<tr><td>建 RTMP 解包器</td><td><a class="src" data-path="src/Rtmp/RtmpDemuxer.cpp" data-line="166"></a>、<a class="src" data-path="src/Rtmp/RtmpDemuxer.cpp" data-line="196"></a></td><td><code>getRtmpDecoderByTrack</code></td></tr>
+<tr><td>音频 Track（metadata 或首个音频包的 flags）</td><td><a class="src" data-path="src/Rtmp/RtmpDemuxer.cpp" data-line="190"></a></td><td><code>getTrackByCodecId</code></td></tr>
+<tr><td>每个包送进解包器</td><td><a class="src" data-path="src/Rtmp/RtmpDemuxer.cpp" data-line="130"></a></td><td><code>XxxRtmpDecoder::inputRtmp</code></td></tr>
+<tr><td>出流：建 RTMP 封装器</td><td><code>RtmpMuxer::addTrack</code> <a class="src" data-path="src/Rtmp/RtmpMuxer.cpp" data-line="35"></a></td><td><code>getRtmpEncoderByTrack</code>；返回 nullptr 则该轨不进 RTMP</td></tr>
+<tr><td>全部 Track 加完后生成配置包（AVC/HEVC sequence header、AAC ASC…）</td><td><code>RtmpMuxer::makeConfigPacket</code> <a class="src" data-path="src/Rtmp/RtmpMuxer.cpp" data-line="70"></a>，由 <a class="src" data-path="src/Rtmp/RtmpMediaSourceMuxer.h" data-line="51"></a> 在 <code>addTrackCompleted</code> 时触发</td><td><code>XxxRtmpEncoder::makeConfigPacket</code> → <code>Track::getExtraData</code></td></tr>
+<tr><td>metadata 的 codecid、音频 flags</td><td><a class="src" data-path="src/Rtmp/Rtmp.cpp" data-line="39"></a>、<code>getAudioRtmpFlags</code> <a class="src" data-path="src/Rtmp/Rtmp.cpp" data-line="88"></a></td><td><code>getAmfByCodecId</code>（Factory 内置表，不经插件）</td></tr>
+</table>
+
+<h3>GB28181 / RTP 代理、TS / PS / HLS 拉流、MP4 点播</h3>
+<table>
+<tr><th>场景</th><th>代码</th><th>调用的插件函数</th></tr>
+<tr><td>RTP 里直接是 ES（按 PT 识别：静态 PT、opus_pt、h264_pt、h265_pt）</td><td><code>GB28181Process::inputRtp</code> <a class="src" data-path="src/Rtp/GB28181Process.cpp" data-line="94"></a>、<a class="src" data-path="src/Rtp/GB28181Process.cpp" data-line="132"></a></td><td><code>getTrackByCodecId</code>、<code>getRtpDecoderByCodecId</code></td></tr>
+<tr><td>PS / TS 解复用出新流（GB28181、HLS 拉流、SRT、HTTP-TS 共用 DecoderImp）</td><td><code>DecoderImp::onStream</code> <a class="src" data-path="src/Rtp/Decoder.cpp" data-line="100"></a></td><td><code>getTrackByCodecId</code></td></tr>
+<tr><td>每个 PES 包成帧（可选按 <code>[rtp_proxy] merge_frame</code> 合帧）</td><td><code>DecoderImp::onDecode</code> <a class="src" data-path="src/Rtp/Decoder.cpp" data-line="131"></a>、<a class="src" data-path="src/Rtp/Decoder.cpp" data-line="143"></a></td><td><code>getFrameFromPtr</code></td></tr>
+<tr><td>MP4 读到轨道，extradata 交给 Track</td><td><code>MP4Demuxer::onVideoTrack</code> <a class="src" data-path="src/Record/MP4Demuxer.cpp" data-line="63"></a>、<a class="src" data-path="src/Record/MP4Demuxer.cpp" data-line="70"></a></td><td><code>getTrackByCodecId</code>、<code>setExtraData</code></td></tr>
+<tr><td>MP4 sample 成帧（H264/H265 先把 AVCC 长度前缀改成起始码）</td><td><code>MP4Demuxer::makeFrame</code> <a class="src" data-path="src/Record/MP4Demuxer.cpp" data-line="169"></a></td><td><code>getFrameFromPtr</code></td></tr>
+<tr><td>没有音频时补一路静音 AAC</td><td><code>MediaSink::addMuteAudioTrack</code> <a class="src" data-path="src/Common/MediaSink.cpp" data-line="316"></a></td><td><code>getTrackByCodecId</code></td></tr>
+</table>
+
+<h3>C API 与 DevChannel</h3>
+<table>
+<tr><th>接口</th><th>代码</th><th>调用的插件函数</th></tr>
+<tr><td><code>DevChannel::initVideo / initAudio</code></td><td><a class="src" data-path="src/Common/Device.cpp" data-line="134"></a></td><td><code>getTrackByCodecId</code></td></tr>
+<tr><td><code>DevChannel::inputH264 / inputH265 / inputAudio</code></td><td><a class="src" data-path="src/Common/Device.cpp" data-line="84"></a></td><td><code>getFrameFromPtr</code></td></tr>
+<tr><td><code>mk_frame_create</code></td><td><a class="src" data-path="api/source/mk_frame.cpp" data-line="53"></a></td><td><code>getFrameFromPtr</code></td></tr>
+<tr><td><code>mk_track</code> 的 C 层 Track 被 <code>clone()</code> 时（转成真正的插件 Track）</td><td><a class="src" data-path="api/source/mk_track.cpp" data-line="52"></a></td><td><code>getTrackByCodecId</code>（经 <code>getTrackByAbstractTrack</code>）</td></tr>
+<tr><td><code>mk_h264_splitter</code></td><td><a class="src" data-path="api/source/mk_h264_splitter.cpp" data-line="46"></a></td><td><code>getFrameFromPtr</code></td></tr>
+</table>
+
+<div class="callout warn"><div class="title">插件里也会反过来调 Factory</div>
+<p><code>VpxRtmpDecoder</code> 和 <code>OpusRtmpDecoder</code> 输出帧时调用 <code>Factory::getFrameFromPtr(getTrack()-&gt;getCodecId(), …)</code>（<a class="src" data-path="ext-codec/VpxRtmp.cpp" data-line="81"></a>），这样一份 VpxRtmp 代码就能按 Track 的编码产出 VP8 / VP9 / AV1 各自的帧类型。</p>
+</div>
+
+</main>
+</body>
+</html>

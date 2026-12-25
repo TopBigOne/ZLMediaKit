@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JPEG / MPEG-2 Video · zl ext-codec 导读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/doc.js"></script>
+</head>
+<body>
+<main>
+
+<h1>JPEG（MJPEG）与 MPEG-2 Video</h1>
+<div class="page-meta">对应代码：当前工作区（ext-codec 已加注释）· 涉及目录：<code>ext-codec/</code>（<code>JPEG*</code>、<code>MP2V*</code>）、<code>src/Rtsp/</code>（<code>Rtsp.h</code> 静态 PT 表）</div>
+
+<p class="lead">
+这两种编码主要出现在老式 IPC、编码器和 TS 源里，只支持 RTP（RTSP / GB28181）和 TS/PS 类封装，<b>不支持 RTMP</b>（插件的 RTMP 回调都返回 nullptr）。
+JPEG 的 RTP 格式（RFC 2435）很特别：不传 JFIF 头，接收端要自己重建，ext-codec 里这部分代码移植自 FFmpeg。MPEG-2 Video 的 RTP 格式（RFC 2250）则是 4 字节头 + ES 数据。
+</p>
+
+<h2>JPEG</h2>
+
+<h3>Frame 与 Track</h3>
+<ul>
+<li><b>JPEGFrame</b>（<a class="src" data-path="ext-codec/JPEG.h" data-line="64"></a>）：每张图都是关键帧，没有前缀；多带一个 <code>pix_type</code>，即 RFC 2435 的 type（0 = 4:2:2，1 = 4:2:0），RTP 打包时写进主头。<code>kJFIFSize = 20</code>：SOI(2) + 标准 APP0/JFIF 段(18)，打包时直接跳过。插件的 <code>getFrameFromPtr</code> 构造的是 <code>pix_type=0</code> 的 JPEGFrame。</li>
+<li><b>JPEGTrack</b>（<a class="src" data-path="ext-codec/JPEG.h" data-line="24"></a>）：<code>inputFrame</code>（<a class="src" data-path="ext-codec/JPEG.cpp" data-line="18"></a>）分三个阶段——先在码流里找 SOF0 取宽高（<a class="src" data-path="ext-codec/JPEG.cpp" data-line="35"></a>），再记下一帧的 dts，再下一帧用 dts 差算 fps；fps &gt; 0 才 ready。<b>ready 之前的帧都被吞掉</b>，所以开头会丢 2~3 帧；只认 SOF0，progressive JPEG 永远不会 ready。</li>
+<li><b>SDP</b>：用 <code>DefaultSdp</code>，RTSP 里一般是静态 PT 26，不需要 rtpmap / fmtp。</li>
+</ul>
+
+<h3>RTP 解包：重建 JFIF 头</h3>
+
+<figure class="svg-fig">
+  <img src="assets/svg/05-jpeg-rebuild.svg" alt="RTP/JPEG 解包：RFC 2435 负载只含 8 字节主头、可选 Restart 头、首包的量化表头和扫描数据；jpeg_parse_packet 在 off==0 时按 Q 值确定量化表并用 jpeg_create_header 重建 SOI/APP0/DQT/DHT/SOF0/SOS，后续分片按 offset 追加，marker 包补 EOI 输出 JPEGFrame">
+  <figcaption>图 1 · RTP/JPEG：发送端剥掉所有 JPEG 头只传扫描数据，接收端用主头里的 type/Q/宽高重建出完整 JFIF</figcaption>
+</figure>
+
+<ol class="steps">
+<li><p><b>主头 8 字节</b>：Type-specific、Fragment Offset(24bit)、Type、Q、宽/8、高/8。type 64~127 还有 4 字节 Restart 头；Q ≥ 128 时首包带量化表头。</p></li>
+<li><p><b>首包（off == 0）定量化表</b>：<code>jpeg_parse_packet</code>（<a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="492"></a>）里 Q 1~99 用标准表按质量因子缩放（<a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="437"></a>）；Q 128~254 用带内表并按 Q 缓存，后续帧可以不带；Q 255 必须带内表。然后清掉旧帧（上一帧没等到 marker 包就作废），<code>jpeg_create_header</code>（<a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="319"></a>）按 type / 宽高 / 量化表 / restart interval 生成 SOI、APP0、[DRI]、DQT、4 张标准 Huffman 表、SOF0、SOS。</p></li>
+<li><p><b>后续分片</b>：时间戳必须与首包相同，<code>offset</code> 必须正好等于已收扫描数据长度，否则判定丢包、等下一个首包重新同步。</p></li>
+<li><p><b>出帧</b>：marker 包补 <code>FF D9</code>（EOI）返回 0。<code>JPEGRtpDecoder::inputRtp</code>（<a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="928"></a>）把重组好的数据 move 进 Buffer，构造 <code>JPEGFrame(type, buffer, RTP 时间戳 / 90)</code> 输出。返回值恒为 false（每帧都是关键帧，不需要 GOP 标记）。</p></li>
+</ol>
+
+<h3>RTP 打包</h3>
+<p><code>JPEGRtpEncoder::inputFrame</code>（<a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="958"></a>）跳过固定 20 字节 JFIF 头，帧若是 <code>JPEGFrameType</code> 就取 <code>pixType()</code> 作 type，否则默认 1。<code>rtpSendJpeg</code>（<a class="src" data-path="ext-codec/JPEGRtp.cpp" data-line="702"></a>，移植自 FFmpeg <code>ff_rtp_send_jpeg</code>）预解析各 marker 段：DQT 记下量化表，SOF0 校验色度 1x1 采样并取宽高，DHT 要求是标准 Huffman 表（RFC 2435 不传 DHT），DRI 置 type |= 0x40，遇到 SOS 结束；然后按 MTU 分片，Q 固定 255（量化表随首包发送），末片置 marker。这条路径对输入 JPEG 的格式假设很强，几处越界读和"非标准 JFIF 头长度"问题见 <a href="07-known-issues.html">07</a>。</p>
+
+<h2>MPEG-2 Video</h2>
+
+<h3>Frame 与 Track</h3>
+<ul>
+<li><b>MP2VFrameHelper</b>（<a class="src" data-path="ext-codec/MP2V.h" data-line="38"></a>）：<code>keyFrame()</code> 扫描找到第一个 picture header（<code>00 00 01 00</code>），<code>picture_coding_type == 1</code> 即 I 帧。sequence header 与图像打包在一起，没有配置帧概念。</li>
+<li><b>MP2VTrack</b>：<code>inputFrame</code>（<a class="src" data-path="ext-codec/MP2V.cpp" data-line="66"></a>）只解析第一个 sequence header（<code>00 00 01 B3</code>，<a class="src" data-path="ext-codec/MP2V.cpp" data-line="43"></a>）得到宽高和帧率；与 JPEGTrack 不同，不吞帧。静态 PT 32，<code>DefaultSdp</code>。</li>
+</ul>
+
+<h3>RTP（RFC 2250）</h3>
+<p>4 字节 MPEG Video-specific header：<code>MBZ(5) T TR(10) | AN N S B E P(3) | FBV BFC FFV FFC</code>，T=1 时后面还有 4 字节 MPEG-2 扩展头。</p>
+<ul>
+<li><b>解包</b>（<a class="src" data-path="ext-codec/MP2VRtp.cpp" data-line="75"></a>）：只用 T（决定头长）和 P（帧类型）。帧边界两种判定：时间戳变化（上一帧的 marker 包丢了也能切帧）和 marker 位。<code>outputFrame</code> 用 <code>DtsGenerator</code> 推 dts（有 B 帧），丢 GOP 逻辑与 H264 相同；<code>inputRtp</code> 返回"本包结束了一个 I 帧且之前不在丢 GOP 状态"。</li>
+<li><b>打包</b>（<a class="src" data-path="ext-codec/MP2VRtp.cpp" data-line="268"></a>）：<code>parsePictureInfo</code> 从帧里取 temporal reference、picture type、f_code 填进头部（<a class="src" data-path="ext-codec/MP2VRtp.cpp" data-line="232"></a>，T 固定为 0）；整帧按 <code>MaxSize − 4</code> 固定长度切片，首片 B=1，末片 E=1 并置 marker，关键帧首片 <code>key_pos=true</code>。RFC 2250 建议按 slice 边界切分，这里没有做（见 07）。</li>
+</ul>
+
+<div class="callout"><div class="title">什么时候会用到这两种编码</div>
+<p>JPEG：RTSP 拉取 MJPEG 摄像头（PT 26）、GB28181 里少数设备。MPEG-2 Video：TS/PS 源（<code>DecoderImp</code> 解出 <code>CodecMP2V</code>）转 RTSP 输出，或 RTSP 拉 PT 32 的流。两者都没有 RTMP / FLV / WebRTC 输出路径，转 HLS / TS 时直接按 <code>CODEC_MAP</code> 里的 PSI 类型封装，不经过插件打包器。</p>
+</div>
+
+</main>
+</body>
+</html>

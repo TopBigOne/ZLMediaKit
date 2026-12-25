@@ -19,6 +19,9 @@ namespace mediakit {
 /**
  * MP3音频通道
  */
+// MP3（MPEG-1/2 Layer III）。帧自带同步字与参数，没有 extradata；采样率/声道完全依赖构造参数
+// （来自 SDP、TS/MP4 demuxer 或 RTMP flags），不会像 MP2ATrack 那样从帧头自动修正。
+// 数据流：RTSP 走 MP3RtpEncoder/Decoder（RFC 2250 头），RTMP 走 CommonRtmp（SoundFormat=2）。
 class MP3Track : public AudioTrackImp{
 public:
     using Ptr = std::shared_ptr<MP3Track>;

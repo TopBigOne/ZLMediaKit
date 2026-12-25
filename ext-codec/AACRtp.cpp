@@ -12,11 +12,17 @@
 
 namespace mediakit{
 
+/*
+ * 一个 AAC 帧 -> 一个或多个 RTP 包（每包只放 1 个 AU，不做多帧聚合）。
+ * 帧超过 MTU 时分片：每个分片都带同一个 AU-header（AU-size 写整帧长度），
+ * 接收端据此知道要累积到多少字节才算一帧；最后一片置 mark。
+ * 时间戳直接用帧 dts(ms)，makeRtp 内部按采样率换算为 RTP 时钟。
+ */
 bool AACRtpEncoder::inputFrame(const Frame::Ptr &frame) {
-    auto ptr = (char *)frame->data() + frame->prefixSize();
+    auto ptr = (char *)frame->data() + frame->prefixSize();   // 跳过 ADTS 头，RTP 里只放 raw AAC
     auto size = frame->size() - frame->prefixSize();
     auto remain_size = size;
-    auto max_size = getRtpInfo().getMaxSize() - 4;
+    auto max_size = getRtpInfo().getMaxSize() - 4;            // 预留 2 字节 AU-headers-length + 2 字节 AU-header
     while (remain_size > 0) {
         if (remain_size <= max_size) {
             outputRtp(ptr, remain_size, size, true, frame->dts());
@@ -32,8 +38,10 @@ bool AACRtpEncoder::inputFrame(const Frame::Ptr &frame) {
 void AACRtpEncoder::outputRtp(const char *data, size_t len, size_t total_len, bool mark, uint64_t stamp) {
     auto rtp = getRtpInfo().makeRtp(TrackAudio, nullptr, len + 4, mark, stamp);
     auto payload = rtp->data() + RtpPacket::kRtpTcpHeaderSize + RtpPacket::kRtpHeaderSize;
+    // AU-headers-length = 16 bit（只有 1 个 AU-header）
     payload[0] = 0;
     payload[1] = 16;
+    // AU-header：高 13 bit 为 AU-size(整帧长度)，低 3 bit AU-index = 0；帧长超过 8191 会溢出（AAC 帧实际远小于此）
     payload[2] = ((total_len) >> 5) & 0xFF;
     payload[3] = ((total_len & 0x1F) << 3) & 0xFF;
     memcpy(payload + 4, data, len);
@@ -53,6 +61,16 @@ void AACRtpDecoder::obtainFrame() {
     _frame->_codec_id = CodecAAC;
 }
 
+/*
+ * RTP -> AAC 帧，支持两种常见情况：
+ *  1) 一包多 AU（聚合）：按 AU-header 逐个切出；包内各 AU 的时间间隔用 (本包ts - 上包ts)/AU数 估算，
+ *     估算值不在 [0,100]ms 内（乱序/回绕/首包）时置 0；
+ *  2) 一个 AU 跨多包（分片）：每片的 AU-size 都是整帧长度，_frame 累积到 >= AU-size 才输出。
+ * 假定 fmtp 为 sizelength=13;indexlength=3（每个 AU-header 2 字节），并未真正解析 SDP 参数。
+ * 注意：
+ *  - 输出帧的 dts 以“上一个包”的时间戳 _last_dts 为基准，而不是本包 stamp，整体会滞后约一个包的时长；
+ *  - 没有基于 seq 的丢包检测，分片丢失时可能把残缺数据拼进下一帧。
+ */
 bool AACRtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
     auto payload_size = rtp->getPayloadSize();
     if (payload_size < 2) {
@@ -128,6 +146,8 @@ bool AACRtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
     return false;
 }
 
+// 输出一帧。个别设备会在 mpeg4-generic 负载里仍带 ADTS 头，检测到同步字就标记 prefix=7，
+// 这样 AACTrack 不会重复补头
 void AACRtpDecoder::flushData() {
     auto ptr = reinterpret_cast<const uint8_t *>(_frame->data());
     if (_frame->size() > ADTS_HEADER_LEN && ptr[0] == 0xFF && (ptr[1] & 0xF0) == 0xF0) {

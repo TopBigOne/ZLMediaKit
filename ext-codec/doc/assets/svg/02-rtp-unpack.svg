@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 380" width="960" height="380" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .rail { stroke: #8c959f; stroke-width: 1.2; fill: none; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="380" fill="#ffffff"/>
+
+  <rect class="lane" x="10" y="10" width="290" height="360" rx="8"/>
+  <text class="h" x="20" y="30">① inputRtp：GOP 起点与丢包</text>
+  <rect class="key" x="20" y="44" width="270" height="104" rx="6"/>
+  <text class="tm" x="30" y="64">H264RtpDecoder::inputRtp</text>
+  <text class="sm" x="30" y="84">_is_gop = decodeRtp(rtp)</text>
+  <text class="s" x="30" y="102">返回 _is_gop &amp;&amp; !last_is_gop：</text>
+  <text class="s" x="30" y="120">连续的 SPS/PPS/IDR 包只在第一个</text>
+  <text class="s" x="30" y="138">返回 true，作 RTSP 的 GOP 标记</text>
+  <rect class="box" x="20" y="174" width="270" height="104" rx="6"/>
+  <text class="tm" x="30" y="194">seq ≠ last_seq + 1 ?</text>
+  <text class="s" x="30" y="212">在 decodeRtp 之后检查；首包</text>
+  <text class="s" x="30" y="230">（_last_seq == 0）不检查</text>
+  <text class="s" x="30" y="248">是 → _gop_dropped = true，日志</text>
+  <text class="sm" x="30" y="266">start drop h264 gop</text>
+  <rect class="box" x="20" y="296" width="270" height="62" rx="6"/>
+  <text class="tm" x="30" y="316">H265RtpDecoder 同构</text>
+  <text class="s" x="30" y="334">同样的 inputRtp / outputFrame，</text>
+  <text class="s" x="30" y="350">只是类型字段与包结构不同</text>
+  <path class="ln" d="M155,148 L155,172"/>
+  <path class="lnb" d="M290,84 C305,84 300,70 318,70"/>
+
+  <rect class="lane" x="310" y="10" width="320" height="360" rx="8"/>
+  <text class="h" x="320" y="30">② decodeRtp：按 payload 头的类型分派</text>
+  <rect class="ring" x="320" y="44" width="300" height="52" rx="6"/>
+  <text class="sm" x="330" y="64">H264_TYPE(p[0]) = p[0] &amp; 0x1F</text>
+  <text class="sm" x="330" y="84">H265_TYPE(p[0]) = p[0]&gt;&gt;1 &amp; 0x3F</text>
+  <rect class="box" x="320" y="110" width="300" height="56" rx="6"/>
+  <text class="tm" x="330" y="130">1~23 / 0~47：singleFrame</text>
+  <text class="s" x="330" y="150">补 00 00 00 01，再接整个 payload</text>
+  <rect class="box" x="320" y="180" width="300" height="72" rx="6"/>
+  <text class="tm" x="330" y="200">24 STAP-A / 48 AP</text>
+  <text class="s" x="330" y="218">循环读 2 字节长度 + NALU，每个子</text>
+  <text class="s" x="330" y="236">NALU 共用 RTP 时间戳，走 singleFrame</text>
+  <rect class="box" x="320" y="266" width="300" height="94" rx="6"/>
+  <text class="tm" x="330" y="286">28 FU-A / 49 FU：mergeFu</text>
+  <text class="s" x="330" y="304">S=1：由分片头重建 NALU 头，开新帧</text>
+  <text class="s" x="330" y="322">中间片 seq 不连续 → 整帧作废</text>
+  <text class="s" x="330" y="340">E=1：帧完整 → outputFrame</text>
+  <path class="ln" d="M470,96 L470,108"/>
+  <path class="ln" d="M620,138 C640,138 632,90 648,90"/>
+  <path class="ln" d="M620,216 C640,216 632,100 648,100"/>
+  <path class="ln" d="M620,313 C640,313 632,110 648,110"/>
+
+  <rect class="lane" x="640" y="10" width="310" height="360" rx="8"/>
+  <text class="h" x="650" y="30">③ outputFrame → Track</text>
+  <rect class="box" x="650" y="44" width="290" height="86" rx="6"/>
+  <text class="tm" x="660" y="64">生成 dts</text>
+  <text class="s" x="660" y="82">RTP 时间戳只有 pts；SEI/AUD 等</text>
+  <text class="s" x="660" y="100">dropAble 帧直接 dts = pts，其余由</text>
+  <text class="sm" x="660" y="118">DtsGenerator::getDts 推算</text>
+  <rect class="ring" x="650" y="152" width="290" height="86" rx="6"/>
+  <text class="tm" x="660" y="172">_gop_dropped ?</text>
+  <text class="s" x="660" y="190">遇到关键帧 → 清除，日志 new gop</text>
+  <text class="s" x="660" y="208">丢弃期间只放行配置帧（参数集）</text>
+  <text class="s" x="660" y="226">P 帧缺参考，送下去只会花屏</text>
+  <rect class="key" x="650" y="260" width="290" height="86" rx="6"/>
+  <text class="tm" x="660" y="280">RtpCodec::inputFrame</text>
+  <text class="s" x="660" y="298">即 FrameDispatcher::inputFrame，</text>
+  <text class="s" x="660" y="316">交给 addDelegate 挂上的 XxxTrack</text>
+  <text class="sm" x="660" y="334">_frame = obtainFrame()</text>
+  <path class="ln" d="M795,130 L795,150"/>
+  <path class="ln" d="M795,238 L795,258"/>
+</svg>

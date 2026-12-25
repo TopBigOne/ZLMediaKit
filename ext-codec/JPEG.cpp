@@ -8,17 +8,30 @@ using namespace toolkit;
 
 namespace mediakit {
 
+/**
+ * JPEG 没有 SPS 之类的配置帧，Track 的就绪靠"看帧"推断：
+ *   阶段 1：分辨率未知 -> 扫描本帧 SOF0 段拿宽高；
+ *   阶段 2：记录下一帧 dts 到 _tmp；
+ *   阶段 3：再下一帧用 dts 差（毫秒）算 fps，fps > 0 即 ready。
+ * 就绪前的帧全部丢弃（返回 false），所以开头会丢 2~3 帧。
+ */
 bool JPEGTrack::inputFrame(const Frame::Ptr &frame) {
     if (!ready()) {
         if (_height > 0 && _width > 0) {
             if (_tmp == 0) _tmp = frame->dts();
-            else _fps = 1000.0 / (frame->dts() - _tmp);
+            else _fps = 1000.0 / (frame->dts() - _tmp); // 只用相邻两帧估算，dts 单位为毫秒
         } else getVideoResolution((uint8_t*)frame->data(), frame->size());
         return false;
     }
     return VideoTrack::inputFrame(frame);
 }
 
+/**
+ * 在 JPEG 码流中查找 SOF0（FF C0，baseline DCT）段并取出宽高。
+ * SOF0 段布局：FF C0 | Lf(2) | P 精度(1) | Y 高(2) | X 宽(2) | Nf 分量数(1) | ...
+ * 因此 buf[i+5..6] 为高、buf[i+7..8] 为宽（大端）。
+ * 注意只认 SOF0，progressive(SOF2) 等其它 SOF 类型拿不到分辨率，Track 将永远不 ready。
+ */
 void JPEGTrack::getVideoResolution(const uint8_t *buf, int len) {
     for (int i = 0; i < len - 8; i++) {
         if (buf[i] != 0xff)
@@ -31,10 +44,12 @@ void JPEGTrack::getVideoResolution(const uint8_t *buf, int len) {
     }
 }
 
+// JPEG 在 RTSP 中一般使用静态 payload type 26（RFC 3551），无需 fmtp，DefaultSdp 足够
 Sdp::Ptr JPEGTrack::getSdp(uint8_t pt) const {
     return std::make_shared<DefaultSdp>(pt, *this);
 }
 
+// 以下为 CodecPlugin 的各个工厂函数，供 Factory 按 CodecId 分发
 namespace {
 
 CodecId getCodec() {
@@ -67,6 +82,7 @@ RtmpCodec::Ptr getRtmpDecoderByTrack(const Track::Ptr &track) {
     return nullptr;
 }
 
+// 外部（如 C API / 推流输入）直接给出整张 JPEG 内存时使用；pix_type 固定传 0（RFC 2435 type 0 = 4:2:2）
 Frame::Ptr getFrameFromPtr(const char *data, size_t bytes, uint64_t dts, uint64_t pts) {
     return std::make_shared<JPEGFrame<FrameFromPtr>>(0, CodecJPEG, (char *)data, bytes, dts, pts);
 }

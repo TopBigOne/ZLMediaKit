@@ -42,7 +42,7 @@ bool MP2ARtpEncoder::inputFrame(const Frame::Ptr &frame) {
     }
 
     auto max_payload = getRtpInfo().getMaxSize() - kMP2AHeaderSize;
-    auto base_dts = frame->dts();
+    auto base_dts = frame->dts();   // 输入 Frame 中第一个 MPEG 音频帧的时间戳(ms)，后续帧按采样数递推
 
     // TS demux 可能一次回调多个完整的 MPEG Audio 帧（一个 PES 包），
     // 需要逐帧解析并独立打 RTP 包，否则 FFmpeg 等接收端会因为分片
@@ -73,6 +73,7 @@ bool MP2ARtpEncoder::inputFrame(const Frame::Ptr &frame) {
 
         // 计算当前帧的时间戳偏移（毫秒）
         // 每帧 samples_per_frame 个采样点，采样率 info.sample_rate
+        // 注意是 frame_index * spf * 1000 / sr 一次性计算，不会像逐帧累加那样积累取整误差
         uint64_t stamp = base_dts;
         if (frame_index > 0 && info.sample_rate > 0) {
             stamp += (uint64_t)frame_index * info.samples_per_frame * 1000 / info.sample_rate;
@@ -119,6 +120,14 @@ void MP2ARtpDecoder::flushData() {
     obtainFrame();
 }
 
+/*
+ * 解码状态机（以 Frag_offset 和 mark 驱动）：
+ *   frag_offset == 0           -> 新帧开始：先把上一帧（可能缺 mark 的）冲出去，再以本包时间戳开新帧
+ *   frag_offset != 0 且无缓存  -> 首片丢失，整帧丢弃
+ *   frag_offset != 0 且 seq 断 -> 中间片丢失，清空缓存丢弃整帧
+ *   mark == 1                  -> 帧结束，立即输出
+ * 不校验 frag_offset 是否等于已缓存长度，只依赖 seq 连续性判断完整性。
+ */
 bool MP2ARtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
     auto payload_size = rtp->getPayloadSize();
     if (payload_size <= (ssize_t)kMP2AHeaderSize) {

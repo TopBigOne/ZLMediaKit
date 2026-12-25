@@ -14,6 +14,18 @@
 #include "AAC.h"
 #include "Rtsp/RtpCodec.h"
 
+/*
+ * AAC 的 RTP 封装：RFC 3640 mpeg4-generic，mode=AAC-hbr
+ *
+ * RTP payload 布局：
+ *   | AU-headers-length(16bit，单位 bit) | AU-header[0] | AU-header[1] | ... | AU[0] | AU[1] | ... |
+ *   每个 AU-header 16 bit = AU-size(13bit，字节数) + AU-index/AU-index-delta(3bit，通常为 0)
+ * RTP 包里不带 ADTS 头，AAC 参数通过 SDP 的 config= 传递；RTP 时钟 = 音频采样率。
+ *
+ * 数据流位置：
+ *   AACRtpEncoder：AACTrack(带 ADTS) -> 剥 ADTS -> RTP（RtspMediaSource / WebRTC 等）
+ *   AACRtpDecoder：RTSP 拉流/推流收到的 RTP -> 裸 AAC 帧 -> AACTrack::inputFrame（再补 ADTS）
+ */
 namespace mediakit {
 /**
  * aac rtp转adts类
@@ -44,8 +56,8 @@ private:
     void flushData();
 
 private:
-    uint64_t _last_dts = 0;
-    FrameImp::Ptr _frame;
+    uint64_t _last_dts = 0;   // 上一个 RTP 包的时间戳(ms)，用于估算一包多 AU 时每个 AU 的时间间隔
+    FrameImp::Ptr _frame;     // 正在拼装的 AU（AU 跨多个 RTP 包分片时会累积多次）
 };
 
 

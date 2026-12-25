@@ -14,6 +14,20 @@
 #include "Extension/Frame.h"
 #include "Extension/Track.h"
 
+/*
+ * MPEG-2 Video（ISO/IEC 13818-2，H.262）编码插件
+ *
+ * 码流层级（均以 00 00 01 xx 起始码开头）：
+ *   sequence_header (B3) -> [sequence_extension (B5)] -> [GOP header (B8)]
+ *   -> picture_header (00) -> [picture_coding_extension (B5)] -> slice (01~AF) ... -> [sequence_end (B7)]
+ * 一个 Frame 对应一个 picture（可能前面带着 sequence/GOP header）。
+ *
+ * 数据流中的角色：
+ *   - MP2VFrameHelper：通过 picture header 的 picture_coding_type 判断 I 帧（keyFrame）；
+ *   - MP2VTrack      ：从 sequence header 解析宽高、帧率；
+ *   - MP2VRtpEncoder/Decoder（MP2VRtp.h）：RFC 2250 打包/解包；
+ *   - mp2v_plugin 在 Factory.cpp 中 REGISTER_CODEC 注册；RTMP 不支持。
+ */
 namespace mediakit {
 
 /**
@@ -45,8 +59,15 @@ public:
         return isMP2VKeyFrame(data, size);
     }
 
+    // sequence header 不单独成帧（与 picture 打包在一起），所以没有配置帧概念
     bool configFrame() const override { return false; }
 
+    /**
+     * picture_header 起始码后的布局：
+     *   temporal_reference(10) | picture_coding_type(3) | vbv_delay(16) | ...
+     * 起始码后第 2 个字节 data[i+5] 的 bit5~3（从高位数第 3~5 位）就是 picture_coding_type，故 (>>3)&7。
+     * 只检查找到的第一个 picture header；找不到（如纯 sequence header 片段）返回 false。
+     */
     static bool isMP2VKeyFrame(const uint8_t *data, size_t size) {
         // 查找 picture start code (00 00 01 00)，然后检查 picture_coding_type
         // Look for picture start code (00 00 01 00), then check picture_coding_type
@@ -63,11 +84,12 @@ public:
 };
 
 /// MPEG-2 Video 帧类
-using MP2VFrame = MP2VFrameHelper<FrameImp>;
-using MP2VFrameNoCacheAble = MP2VFrameHelper<FrameFromPtr>;
+using MP2VFrame = MP2VFrameHelper<FrameImp>;                // 自带 buffer，RTP 解码器用来拼帧
+using MP2VFrameNoCacheAble = MP2VFrameHelper<FrameFromPtr>; // 引用外部内存，不可缓存
 
 /**
  * MPEG-2 Video Track
+ * 基于 VideoTrackImp（宽高/帧率成员由父类管理），只额外做一次 sequence header 解析。
  */
 class MP2VTrack : public VideoTrackImp {
 public:
@@ -89,7 +111,7 @@ private:
     void parseSequenceHeader(const uint8_t *data, size_t size);
 
 private:
-    bool _seq_header_parsed = false;
+    bool _seq_header_parsed = false; // 只解析第一个 sequence header，后续分辨率变化不再跟踪
 };
 
 } // namespace mediakit

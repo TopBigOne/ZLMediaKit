@@ -23,6 +23,11 @@ namespace mediakit {
  
  * [AUTO-TRANSLATED:7a4b086f]
  */
+// L16（RFC 3551）：16bit 线性 PCM，网络字节序（大端），多声道按采样交织。
+// zl 不做字节序转换，负载原样透传，因此进入 L16Track 的数据应已是大端 PCM
+// （例如 GB28181/RTSP 设备直接给的 L16；本地小端 PCM 需上游自行转换）。
+// 无 extradata，采样率/声道来自 SDP rtpmap（如 L16/44100/2）或 demuxer。
+// 静态 PT 10/11 在 Rtsp.h 中映射为 CodecInvalid，所以实际只支持动态 PT。
 class L16Track : public AudioTrackImp{
 public:
     using Ptr = std::shared_ptr<L16Track>;

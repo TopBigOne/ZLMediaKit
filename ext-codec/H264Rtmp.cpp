@@ -16,20 +16,30 @@ using namespace toolkit;
 
 namespace mediakit {
 
+// tag body 布局见 H264Rtmp.h 中 H264RtmpDecoder 的类注释
 void H264RtmpDecoder::inputRtmp(const RtmpPacket::Ptr &pkt) {
     if (pkt->isConfigFrame()) {
+        // AVC sequence header：跳过 5 字节 tag 头，余下是 AVCDecoderConfigurationRecord，直接交给 Track 解析 SPS/PPS
         CHECK_RET(pkt->size() > 5);
         getTrack()->setExtraData((uint8_t *)pkt->data() + 5, pkt->size() - 5);
         return;
     }
 
+    // 5 字节 tag 头 + 至少 4 字节 NALU 长度
     CHECK_RET(pkt->size() > 9);
     uint8_t *cts_ptr = (uint8_t *)(pkt->buffer.data() + 2);
+    // 24 位有符号数符号扩展：先加 0xff800000 再异或 0xff800000，
+    // 最高位(bit23)为 0 时结果不变，为 1 时高 8 位被置 1，得到负的 int32（B 帧前的帧可能出现负 cts）
     int32_t cts = (((cts_ptr[0] << 16) | (cts_ptr[1] << 8) | (cts_ptr[2])) + 0xff800000) ^ 0xff800000;
     auto pts = pkt->time_stamp + cts;
     splitFrame((uint8_t *)pkt->data() + 5, pkt->size() - 5, pkt->time_stamp, pts);
 }
 
+/*
+ * 拆分 AVCC 格式：[4B 大端 NALU 长度][NALU][4B 长度][NALU]...，每个 NALU 单独输出，共享同一 dts/pts。
+ * 这里固定按 4 字节长度解析，没有使用 sequence header 中的 lengthSizeMinusOne（见报告）。
+ * 长度越界时直接丢弃该包剩余部分。
+ */
 void H264RtmpDecoder::splitFrame(const uint8_t *data, size_t size, uint32_t dts, uint32_t pts) {
     auto end = data + size;
     while (data + 4 < end) {
@@ -43,6 +53,7 @@ void H264RtmpDecoder::splitFrame(const uint8_t *data, size_t size, uint32_t dts,
     }
 }
 
+// 把 AVCC 的 NALU 转为 zl 内部统一的 Annex-B 格式（加 4 字节起始码），输出到 Track
 void H264RtmpDecoder::outputFrame(const char *data, size_t len, uint32_t dts, uint32_t pts) {
     auto frame = FrameImp::create<H264Frame>();
     frame->_prefix_size = 4;
@@ -55,10 +66,18 @@ void H264RtmpDecoder::outputFrame(const char *data, size_t len, uint32_t dts, ui
 
 ////////////////////////////////////////////////////////////////////////
 
+// 传入 nullptr 让 FrameMerger 立即输出缓存中的最后一个 AU
 void H264RtmpEncoder::flush() {
     inputFrame(nullptr);
 }
 
+/*
+ * FrameMerger 缓存同一 AU 的 NALU，当遇到新 AU（dts 变化 / 新的首 slice / 配置帧）时，把之前缓存的 NALU
+ * 以 [4B 长度 + NALU] 形式追加到 _rtmp_packet->buffer（第 5 字节之后），并回调输出；
+ * 因此输出的总是“上一个 AU”，回调里的 dts/pts 也是上一个 AU 的。
+ * 输出后 _rtmp_packet 置空，下次调用再新建一个，保证已交给下游的包不再被修改。
+ * 注：SPS/PPS 也会作为普通 NALU 进入合帧，被打包进关键帧的 NALU 包里（in-band 参数集）。
+ */
 bool H264RtmpEncoder::inputFrame(const Frame::Ptr &frame) {
     if (!_rtmp_packet) {
         _rtmp_packet = RtmpPacket::create();
@@ -71,6 +90,7 @@ bool H264RtmpEncoder::inputFrame(const Frame::Ptr &frame) {
             // flags
             _rtmp_packet->buffer[0] = (uint8_t)RtmpVideoCodec::h264 | ((uint8_t)(have_key_frame ? RtmpFrameType::key_frame : RtmpFrameType::inter_frame) << 4);
             _rtmp_packet->buffer[1] = (uint8_t)RtmpH264PacketType::h264_nalu;
+            // cts = pts - dts，可能为负（理论上），set_be24 写入低 24 位即为补码表示
             int32_t cts = pts - dts;
             // cts
             set_be24(&_rtmp_packet->buffer[2], cts);
@@ -86,6 +106,11 @@ bool H264RtmpEncoder::inputFrame(const Frame::Ptr &frame) {
         }, &_rtmp_packet->buffer);
 }
 
+/*
+ * 生成 AVC sequence header：tag 头(flags=关键帧|AVC, AVCPacketType=0, cts=0) + AVCDecoderConfigurationRecord。
+ * 播放器必须先收到它才能初始化解码器；RtmpMediaSource 会单独保存该包，新播放者连接时先下发。
+ * getExtraData 在参数集异常时可能返回 nullptr，此时 CHECK 抛异常。
+ */
 void H264RtmpEncoder::makeConfigPacket() {
     auto flags = (uint8_t)RtmpVideoCodec::h264;
     flags |= ((uint8_t)RtmpFrameType::key_frame << 4);

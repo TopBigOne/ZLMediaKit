@@ -22,6 +22,7 @@ MP3RtpEncoder::MP3RtpEncoder(int sample_rate, int channels, int sample_bit) {
 void MP3RtpEncoder::outputRtp(const char *data, size_t len, size_t offset, bool mark, uint64_t stamp) {
     auto rtp = getRtpInfo().makeRtp(TrackAudio, nullptr, len + 4, mark, stamp);
     auto payload = rtp->data() + RtpPacket::kRtpTcpHeaderSize + RtpPacket::kRtpHeaderSize;
+    // MBZ = 0，Frag_offset = 本片在帧内的字节偏移（大端）
     payload[0] = 0;
     payload[1] = 0;
     payload[2] = offset >> 8;
@@ -68,6 +69,8 @@ bool MP3RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
     auto stamp = rtp->getStampMS();
     auto ptr = rtp->getPayload();
 
+    // 忽略 Frag_offset：每包都立即出帧，分片的大帧会被拆成多个残缺帧
+    // 注意：stamp 只记录到 _last_dts，并没有赋给 _frame->_dts，输出帧的时间戳始终为 0
     _frame->_buffer.append((char *)ptr + MPEG12_HEADER_LEN, payload_size - MPEG12_HEADER_LEN);
     flushData();
 

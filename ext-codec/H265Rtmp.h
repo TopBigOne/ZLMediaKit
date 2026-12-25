@@ -24,6 +24,12 @@ namespace mediakit {
  
  * [AUTO-TRANSLATED:2768e4bd]
  */
+// 数据流：RtmpSession/RtmpPlayer 收到 video tag -> inputRtmp() -> 拆出 NALU -> RtmpCodec::inputFrame() -> H265Track。
+// H265 over RTMP 有两种封装，都能解：
+//   1) 国内扩展：传统 FLV 视频头，CodecID=12（非官方标准），后跟 AVCPacketType(1)+CTS(3)，与 H264 相同布局；
+//   2) Enhanced RTMP（veovera/enhanced-rtmp）：首字节最高位 IsExHeader=1，低 4 位为 PacketType，
+//      随后 4 字节 FourCC='hvc1'；CodedFrames 类型才带 3 字节 CTS，CodedFramesX 省略（CTS=0）。
+// 载荷均为 AVCC 格式：[4 字节大端长度 + NALU]...，sequence header 载荷为 HEVCDecoderConfigurationRecord。
 class H265RtmpDecoder : public RtmpCodec {
 public:
     using Ptr = std::shared_ptr<H265RtmpDecoder>;
@@ -45,7 +51,7 @@ protected:
     void splitFrame(const uint8_t *data, size_t size, uint32_t dts, uint32_t pts);
 
 protected:
-    RtmpPacketInfo _info;
+    RtmpPacketInfo _info; // 首包解析出的封装信息（是否 enhanced、codec），之后据此选择解析分支
 };
 
 /**
@@ -54,6 +60,10 @@ protected:
  
  * [AUTO-TRANSLATED:5891c800]
  */
+// 数据流：H265Track -> inputFrame(单个 NALU) -> FrameMerger 把同一帧(同 dts)的多个 NALU 合并为 AVCC 格式
+//        -> 填写 FLV 视频头 -> RtmpCodec::inputRtmp() -> RtmpMediaSource。
+// 配置 rtmp.enhanced 决定输出 Enhanced RTMP('hvc1') 还是国内扩展 CodecID=12；
+// sequence header 由 makeConfigPacket 用 Track::getExtraData()（hvcC）生成。
 class H265RtmpEncoder : public RtmpCodec {
 public:
     using Ptr = std::shared_ptr<H265RtmpEncoder>;
@@ -100,8 +110,8 @@ public:
     void makeConfigPacket() override;
 
 private:
-    RtmpPacket::Ptr _rtmp_packet;
-    FrameMerger _merger { FrameMerger::mp4_nal_size };
+    RtmpPacket::Ptr _rtmp_packet; // 正在组装的包：先预留视频头空间，FrameMerger 直接往其 buffer 追加 NALU
+    FrameMerger _merger { FrameMerger::mp4_nal_size }; // 每个 NALU 前写 4 字节长度（AVCC），按帧合并
 };
 
 } // namespace mediakit

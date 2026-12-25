@@ -6,13 +6,19 @@
 using namespace std;
 using namespace toolkit;
 
+/*
+ * VP8 编码插件实现：VP8Track 的 vpcC 维护 + 导出 vp8_plugin(在 Factory.cpp 中 REGISTER_CODEC 注册)。
+ * RTMP 封装复用 VpxRtmpEncoder/VpxRtmpDecoder(Enhanced RTMP FourCC 'vp08' 或国内扩展 codec id)。
+ */
 namespace mediakit {
 
+// 仅关键帧携带宽高：从帧头 byte6~9 读 14bit 宽高，再交给 media-server 生成 vpcC
 bool VP8Track::inputFrame(const Frame::Ptr &frame) {
     char *dataPtr = frame->data() + frame->prefixSize();
     if (frame->keyFrame()) {
         if (frame->size() - frame->prefixSize() < 10)
             return false;
+        // 注意：dataPtr 是 char*，字节 >=0x80 时会符号扩展；不过下一行库函数会用无符号方式重新写入 _width/_height
         _width = ((dataPtr[7] << 8) + dataPtr[6]) & 0x3FFF;
         _height = ((dataPtr[9] << 8) + dataPtr[8]) & 0x3FFF;
         webm_vpx_codec_configuration_record_from_vp8(&_vpx, &_width, &_height, dataPtr, frame->size() - frame->prefixSize());
@@ -21,6 +27,7 @@ bool VP8Track::inputFrame(const Frame::Ptr &frame) {
     return VideoTrackImp::inputFrame(frame);
 }
 
+// vpcC：8 字节固定字段(profile/level/bitDepth/chroma/色彩信息等) + codecInitializationData
 Buffer::Ptr VP8Track::getExtraData() const {
     auto ret = BufferRaw::create(8 + _vpx.codec_intialization_data_size);
     ret->setSize(webm_vpx_codec_configuration_record_save(&_vpx, (uint8_t *)ret->data(), ret->getCapacity()));
@@ -31,6 +38,7 @@ void VP8Track::setExtraData(const uint8_t *data, size_t size) {
     webm_vpx_codec_configuration_record_load(data, size, &_vpx);
 }
 
+// CodecPlugin 工厂回调
 namespace {
 
 CodecId getCodec() {

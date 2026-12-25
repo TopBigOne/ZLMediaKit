@@ -4,6 +4,18 @@
 #include "Extension/Frame.h"
 #include "Extension/Track.h"
 #include "webm-vpx.h"
+
+/*
+ * VP9 编码插件：帧 / Track 定义
+ *
+ * VP9 帧无起始码，以 uncompressed header 开头(profile 0~2 时位布局)：
+ *   byte0: frame_marker(2bit,=0b10) | profile_low | profile_high | show_existing_frame |
+ *          frame_type(0=关键帧) | show_frame | error_resilient_mode
+ *   关键帧随后是 24bit 同步码 0x49 0x83 0x42，再后是色彩配置与宽高。
+ * 一个 zl 帧可能是 superframe(多个 VP9 帧 + 末尾索引)，判断关键帧时只看第一个子帧。
+ *
+ * 数据流角色：VP9Frame 由 RTP/RTMP 解码器产出；VP9Track 从关键帧中解析宽高并生成 vpcC。
+ */
 namespace mediakit {
 template <typename Parent>
 class VP9FrameHelper : public Parent {
@@ -18,6 +30,11 @@ public:
         this->_codec_id = CodecVP9;
     }
 
+    /**
+     * 关键帧：掩码 0xCC 取 frame_marker(bit7~6)、show_existing_frame(bit3)、frame_type(bit2)，
+     * 要求 marker=0b10、非重复显示帧、frame_type=0(KEY_FRAME)，并校验同步码 49 83 42。
+     * 注意：profile 3 的 header 多一个 reserved 位，位置整体后移，此判断不适用。
+     */
     bool keyFrame() const override {
         auto ptr = (uint8_t *) this->data() + this->prefixSize();
         int size = this->size() - this->prefixSize();
@@ -35,6 +52,9 @@ public:
 using VP9Frame = VP9FrameHelper<FrameImp>;
 using VP9FrameNoCacheAble = VP9FrameHelper<FrameFromPtr>;
 
+/**
+ * VP9视频通道：关键帧时通过 media-server 解析宽高并刷新 vpcC(extra data)
+ */
 class VP9Track : public VideoTrackImp {
 public:
     VP9Track() : VideoTrackImp(CodecVP9) {};

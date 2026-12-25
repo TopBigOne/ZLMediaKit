@@ -57,6 +57,19 @@ static const int s_sample_rate[][4] = {
     { 11025, 12000,  8000, 0 }, // MPEG-2.5
 };
 
+/*
+ * MPEG Audio 帧头（4 字节，32 bit）：
+ *   AAAAAAAA AAABBCCD EEEEFFGH IIJJKLMM
+ *   A: 同步字 11bit 全 1      B: 版本(2)   C: Layer(2)   D: protection(1，0 表示后跟 16bit CRC)
+ *   E: bitrate_index(4)       F: 采样率索引(2)  G: padding(1)  H: private(1)
+ *   I: 声道模式(2，3=单声道)  J: mode extension  K: copyright  L: original  M: emphasis
+ *
+ * 帧长计算（字节）：
+ *   Layer I  : (12 * bitrate / sr + padding) * 4    （slot = 4 字节，每帧 384 采样）
+ *   Layer II : 144 * bitrate / sr + padding          （每帧 1152 采样）
+ *   Layer III: MPEG-1 同 Layer II；MPEG-2/2.5 每帧 576 采样，系数 72
+ * bitrate_index=0（free format）无法推算帧长，=15 非法，均返回 false。
+ */
 bool MpegAudioFrameInfo::parse(const uint8_t *data, size_t size, MpegAudioFrameInfo &info) {
     if (size < 4) {
         return false;
@@ -144,6 +157,7 @@ bool MP2ATrack::inputFrame(const Frame::Ptr &frame) {
     return AudioTrackImp::inputFrame(frame);
 }
 
+// 静态 PT 14 (MPA) 按 RFC 3551 不需要 rtpmap，这里仍然输出 rtpmap 以兼容动态 PT 和宽松解析的接收端
 Sdp::Ptr MP2ATrack::getSdp(uint8_t pt) const {
     // RFC 2250/3551: MPA 的 RTP 时钟频率固定为 90000，而不是音频采样率
     // RFC 2250/3551: MPA RTP clock rate is fixed at 90000, not the audio sample rate
@@ -180,6 +194,7 @@ Track::Ptr getTrackByCodecId(int sample_rate, int channels, int sample_bit) {
     return std::make_shared<MP2ATrack>(sample_rate, channels);
 }
 
+// SDP 里 MPA 的 _samplerate 是 RTP 时钟 90000 而非真实采样率，track 会在首帧到来时自我修正
 Track::Ptr getTrackBySdp(const SdpTrack::Ptr &track) {
     return std::make_shared<MP2ATrack>(track->_samplerate, track->_channel);
 }
@@ -192,6 +207,8 @@ RtpCodec::Ptr getRtpDecoderByCodecId() {
     return std::make_shared<MP2ARtpDecoder>();
 }
 
+// RTMP 走通用封装（1 字节 FLV 音频头 + 原始帧）；FLV 没有 MP2 的 SoundFormat，Factory::getAmfByCodecId 也未映射 CodecMP2A，
+// 因此 getAudioRtmpFlags 会返回 0（即 Linear PCM），实际基本不可用
 RtmpCodec::Ptr getRtmpEncoderByTrack(const Track::Ptr &track) {
     return std::make_shared<CommonRtmpEncoder>(track);
 }

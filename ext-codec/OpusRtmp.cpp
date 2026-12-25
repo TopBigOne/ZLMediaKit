@@ -18,17 +18,27 @@ using namespace toolkit;
 
 namespace mediakit {
 
+/*
+ * 根据首字节高 4bit 分三路：
+ *   ExHeader(9)  -> 跳过 4 字节 FourCC；SequenceStart 为 OpusHead，否则为 Opus 包
+ *   AAC(10)      -> 兼容“套 AAC 壳”的推流：再跳 1 字节 AACPacketType，config 当作 extradata
+ *   其它(如 13)  -> 去掉 1 字节头即为 Opus 包
+ * 注意整个函数没有长度校验：空包会越界读 data[0]，ExHeader 包不足 5 字节时 size 变负数，
+ * 再以 size_t 传给 outputFrame/setExtraData 会被当成超大长度。
+ */
 void OpusRtmpDecoder::inputRtmp(const RtmpPacket::Ptr &pkt) {
     auto data = pkt->data();
     int size = pkt->size();
     auto flags = (uint8_t)data[0];
     auto codec = (RtmpAudioCodec)(flags >> 4);
-    auto type = flags & 0x0F;
+    auto type = flags & 0x0F;   // enhanced 模式下是 AudioPacketType；传统模式下是 rate/size/type 位
     data++; size--;
     if (codec == RtmpAudioCodec::ex_header) {
         // @todo parse enhance audio header and check fourcc
-        data += 4;
+        data += 4;   // FourCC，当前不校验是否真的是 'Opus'
         size -= 4;
+        // AudioPacketType 与视频 PacketType 的 0/1 取值相同，所以借用 RtmpPacketType 枚举；
+        // MultichannelConfig(4)/Multitrack(5) 等其它类型会被误当作音频帧
         if (type == (uint8_t)RtmpPacketType::PacketTypeSequenceStart) {
             getTrack()->setExtraData((uint8_t *)data, size);
         } else {
@@ -47,6 +57,7 @@ void OpusRtmpDecoder::inputRtmp(const RtmpPacket::Ptr &pkt) {
     } 
 }
 
+// 通过 Factory 按 track 的 codec 构造帧（引用 pkt 内存、不拷贝）
 void OpusRtmpDecoder::outputFrame(const char *data, size_t size, uint32_t dts, uint32_t pts) {
     RtmpCodec::inputFrame(Factory::getFrameFromPtr(getTrack()->getCodecId(), data, size, dts, pts));
 }
@@ -57,6 +68,12 @@ OpusRtmpEncoder::OpusRtmpEncoder(const Track::Ptr &track) : RtmpCodec(track) {
     _enhanced = enhanced;
 }
 
+/*
+ * Opus 包 -> RTMP 音频消息：
+ *   enhanced：[ExHeader|CodedFrames] + 'Opus' + payload（FourCC 按大端写入，所以要 htonl）
+ *   传统    ：getAudioRtmpFlags 得到的 1 字节头（Opus 映射为 13，rate/size/type 固定 44k/16bit/stereo）+ payload
+ * 代码里的 CodecAAC 分支是通用模板遗留，OpusRtmpEncoder 只会被 Opus 插件创建，实际不会进入。
+ */
 bool OpusRtmpEncoder::inputFrame(const Frame::Ptr &frame) {
     auto packet = RtmpPacket::create();
     if (_enhanced) {
@@ -82,6 +99,10 @@ bool OpusRtmpEncoder::inputFrame(const Frame::Ptr &frame) {
     return true;
 }
 
+/*
+ * 只有 enhanced 模式才发送 SequenceStart（内容为 OpusHead）；
+ * 传统国内扩展没有 config 包的约定，非 AAC 时直接 return 不发送。
+ */
 void OpusRtmpEncoder::makeConfigPacket() {
     auto extra_data = getTrack()->getExtraData();
     if (!extra_data || !extra_data->size())

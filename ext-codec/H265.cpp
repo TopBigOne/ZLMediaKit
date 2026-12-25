@@ -35,6 +35,8 @@ namespace {
 // Practical VPS/SPS syntax is far smaller than 1 MiB; a generous pre-copy cap prevents hostile parameter sets from forcing an equal-sized allocation.
 static constexpr size_t kMaxParameterSetSize = 1024 * 1024;
 
+// NALU -> RBSP：去掉防竞争字节。编码器为避免载荷里出现 00 00 0x(起始码)，
+// 会在 00 00 后插入 0x03；解析语法元素前必须还原，否则比特位置全部错位。
 static std::vector<uint8_t> h265_rbsp_from_nalu(const uint8_t *data, size_t size) {
     std::vector<uint8_t> out;
     out.reserve(size);
@@ -50,6 +52,8 @@ static std::vector<uint8_t> h265_rbsp_from_nalu(const uint8_t *data, size_t size
     return out;
 }
 
+// 大端按位读取器（MSB first），越界一律抛异常，由上层 parse_* 的 catch 统一转成 false。
+// read_ue/read_se 为 Exp-Golomb 无符号/有符号解码：前导 z 个 0 + 1 + z 位后缀，值 = 2^z - 1 + 后缀。
 struct H265BS {
     const uint8_t *buf;
     size_t size;
@@ -100,6 +104,8 @@ struct H265BS {
     }
 
     // profile_tier_level(profilePresentFlag, maxNumSubLayersMinus1)
+    // 结构：general 部分固定 88 bit(profile) + 8 bit(level)；随后每个子层 2 个 present flag，
+    // 当子层数 >0 时用 reserved_zero_2bits 补齐到 8 组；再按 flag 跳过各子层的 profile(88 bit)/level(8 bit)。
     void skip_profile_tier_level(bool profilePresentFlag, uint32_t maxNumSubLayersMinus1) {
         if (profilePresentFlag) {
             skip_bits(2 + 1 + 5); // profile_space + tier_flag + profile_idc
@@ -129,6 +135,7 @@ struct H265BS {
 } // anonymous namespace
 
 // ---- H265 VPS 解析（只提取帧率用的 timing info） ----
+// 帧率 = vps_time_scale / vps_num_units_in_tick。解析失败时 fps 保持调用前的值（只在全部成功后提交）。
 static bool parse_hevc_vps_fps(const uint8_t *data, size_t size, float &fps) {
     // data 为 NALU 原始数据（含 NAL header）
     if (size < 3 || size > kMaxParameterSetSize) return false;
@@ -188,6 +195,10 @@ static bool parse_hevc_vps_fps(const uint8_t *data, size_t size, float &fps) {
 }
 
 // ---- H265 SPS 解析（宽高 + 备用帧率） ----
+// 宽高 = pic_width/height_in_luma_samples 减去 conformance_window 裁剪（裁剪单位需乘色度子采样系数 SubWidthC/SubHeightC，
+// 如 4:2:0 下 1920x1080 常编码为 1920x1088 + 底部裁剪 4*2=8 行）。
+// 帧率要一路跳过 scaling_list、short/long-term RPS 等变长字段才能走到 VUI，所以中间字段虽不使用也必须逐个正确消费。
+// 传入的 fps 若已由 VPS 得出（>0），VUI 的 timing 不会覆盖它。
 static bool parse_hevc_sps(const uint8_t *data, size_t size,
                             int &width, int &height, float &fps) {
     if (size < 3 || size > kMaxParameterSetSize) return false;
@@ -310,6 +321,8 @@ static bool parse_hevc_sps(const uint8_t *data, size_t size,
         if (num_short_term_ref_pic_sets > 64) {
             return false;
         }
+        // st_ref_pic_set(i)：第 0 个之后可用 inter_ref_pic_set_prediction 从上一个 RPS 预测，
+        // 此时 flag 的个数取决于上一个 RPS 的 NumDeltaPocs，因此必须记录 prev_num_delta_pocs 才能正确跳过。
         uint32_t prev_num_delta_pocs = 0;
         for (uint32_t i = 0; i < num_short_term_ref_pic_sets; i++) {
             bool inter_ref = (i != 0) && bs.read_bits(1) != 0;
@@ -319,6 +332,7 @@ static bool parse_hevc_sps(const uint8_t *data, size_t size,
                 uint32_t n = prev_num_delta_pocs + 1;
                 uint32_t cnt = 0;
                 for (uint32_t j = 0; j < n; j++) {
+                    // used_by_curr_pic_flag 为 0 时才有 use_delta_flag；两者任一为 1 都计入新 RPS 的 delta POC 数
                     bool used = bs.read_bits(1) != 0;
                     bool use  = !used && bs.read_bits(1) != 0;
                     if (used || use) cnt++;
@@ -397,6 +411,8 @@ static bool parse_hevc_sps(const uint8_t *data, size_t size,
     }
 }
 
+// 对外接口（H265Track::update 以及其他模块会调用）：vps/sps 为不带起始码的 NALU。
+// VPS 解析失败不影响结果（只是拿不到 VPS 帧率），SPS 解析失败才返回 false。
 bool getHEVCInfo(const char *vps, size_t vps_len, const char *sps, size_t sps_len,
                  int &iVideoWidth, int &iVideoHeight, float &iVideoFps) {
     int parsed_width = 0;
@@ -427,6 +443,7 @@ bool getHEVCInfo(const string &strVps, const string &strSps, int &iVideoWidth, i
 
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
+// 由已知参数集构造（例如 SDP 的 sprop-vps/sps/pps），先剥掉起始码再保存，随即解析宽高帧率
 H265Track::H265Track(const string &vps,const string &sps, const string &pps,int vps_prefix_len, int sps_prefix_len, int pps_prefix_len) {
     _vps = vps.substr(vps_prefix_len);
     _sps = sps.substr(sps_prefix_len);
@@ -454,12 +471,20 @@ bool H265Track::ready() const {
     return !_vps.empty() && !_sps.empty() && !_pps.empty();
 }
 
+/*
+ * Track 入口（解复用器 -> Track）。
+ * 快速路径：已 ready 且不是参数集/SEI_PREFIX，认为是单个 NALU，直接处理。
+ * 慢速路径：参数集、前缀 SEI 或尚未 ready 时，有些源会把 VPS+SPS+PPS(+SEI)+IDR 拼在一个 buffer 里，
+ *          必须按起始码拆成多个 NALU 逐个处理，否则参数集会被当作一帧整体转发、Track 也拿不到 SPS。
+ */
 bool H265Track::inputFrame(const Frame::Ptr &frame) {
     int type = H265_TYPE(frame->data()[frame->prefixSize()]);
     if (!frame->configFrame() && type != H265Frame::NAL_SEI_PREFIX && ready()) {
         return inputFrame_l(frame);
     }
     bool ret = false;
+    // splitH264 只按 00 00 01 / 00 00 00 01 起始码切分，与编码无关，H265 可复用；
+    // FrameInternal 持有父 frame 的引用，子帧零拷贝指向父 buffer 内的一段
     splitH264(frame->data(), frame->size(), frame->prefixSize(), [&](const char *ptr, size_t len, size_t prefix) {
         using H265FrameInternal = FrameInternal<H265FrameNoCacheAble>;
         H265FrameInternal::Ptr sub_frame = std::make_shared<H265FrameInternal>(frame, (char *) ptr, len, prefix);
@@ -470,6 +495,7 @@ bool H265Track::inputFrame(const Frame::Ptr &frame) {
     return ret;
 }
 
+// 处理单个 NALU：参数集更新缓存，关键帧前按需补发参数集，然后统一下发给 VideoTrack（-> 各复用器）
 bool H265Track::inputFrame_l(const Frame::Ptr &frame) {
     int type = H265_TYPE(frame->data()[frame->prefixSize()]);
     bool was_ready = ready();
@@ -498,6 +524,7 @@ bool H265Track::inputFrame_l(const Frame::Ptr &frame) {
             if (frame->keyFrame() && !_latest_is_config_frame) {
                 insertConfigFrame(frame);
             }
+            // AUD/SEI 可能夹在参数集与 IDR 之间，它们不应打断“前面刚有参数集”的状态
             if (!frame->dropAble()) {
                 _latest_is_config_frame = false;
             }
@@ -514,6 +541,26 @@ bool H265Track::inputFrame_l(const Frame::Ptr &frame) {
     return ret;
 }
 
+/*
+ * 生成 HEVCDecoderConfigurationRecord（ISO/IEC 14496-15 8.3.3，即 MP4 的 hvcC / RTMP 的 sequence header 载荷）。
+ * 字节布局（简述）：
+ *   [0]      configurationVersion = 1
+ *   [1]      general_profile_space(2) | general_tier_flag(1) | general_profile_idc(5)
+ *   [2..5]   general_profile_compatibility_flags(32)
+ *   [6..11]  general_constraint_indicator_flags(48)
+ *   [12]     general_level_idc
+ *   [13..14] reserved(4)=1111 | min_spatial_segmentation_idc(12)
+ *   [15]     reserved(6) | parallelismType(2)
+ *   [16]     reserved(6) | chromaFormat(2)
+ *   [17]     reserved(5) | bitDepthLumaMinus8(3)
+ *   [18]     reserved(5) | bitDepthChromaMinus8(3)
+ *   [19..20] avgFrameRate(16)
+ *   [21]     constantFrameRate(2) | numTemporalLayers(3) | temporalIdNested(1) | lengthSizeMinusOne(2)
+ *   [22]     numOfArrays，随后每个 array：array_completeness(1)|reserved(1)|NAL_unit_type(6)、numNalus(16)、
+ *            每个 nalu：nalUnitLength(16) + NALU 数据（VPS/SPS/PPS 各一个 array）
+ * 这些字段大多要从 VPS/SPS 里解析，这里交给第三方 media-server 的 libmov(mpeg4-hevc) 完成，
+ * 所以必须开启 ENABLE_MP4，否则 RTMP/MP4 无法输出 H265。
+ */
 toolkit::Buffer::Ptr H265Track::getExtraData() const {
     CHECK(ready());
 #ifdef ENABLE_MP4
@@ -559,11 +606,17 @@ toolkit::Buffer::Ptr H265Track::getExtraData() const {
 #endif
 }
 
+/*
+ * getExtraData 的逆过程：RTMP sequence header / MP4 hvcC -> 解析出 VPS/SPS/PPS。
+ * 先 load 成 mpeg4_hevc_t，再 to_nalu 转为带 4 字节起始码的 Annex-B 串，最后拆开逐个喂给 inputFrame_l，
+ * 复用参数集截获逻辑（同时也会把参数集下发给 VideoTrack）。
+ */
 void H265Track::setExtraData(const uint8_t *data, size_t bytes) {
 #ifdef ENABLE_MP4
     struct mpeg4_hevc_t hevc;
     memset(&hevc, 0, sizeof(hevc));
     if (mpeg4_hevc_decoder_configuration_record_load(data, bytes, &hevc) > 0) {
+        // hvcC 中每个 NALU 的 2 字节长度会被替换为 4 字节起始码，输出不会比输入大太多，2 倍空间足够
         std::vector<uint8_t> config(bytes * 2);
         int size = mpeg4_hevc_to_nalu(&hevc, config.data(), bytes * 2);
         if (size > 4) {
@@ -582,6 +635,7 @@ bool H265Track::update() {
     return getHEVCInfo(_vps, _sps, _width, _height, _fps);
 }
 
+// 供新加入的消费者/复用器在首帧前补齐参数集；时间戳为 0
 std::vector<Frame::Ptr> H265Track::getConfigFrames() const {
     if (!ready()) {
         return {};
@@ -595,6 +649,8 @@ Track::Ptr H265Track::clone() const {
     return std::make_shared<H265Track>(*this);
 }
 
+// 关键帧前补发 VPS/SPS/PPS：时间戳与关键帧 dts 一致，保证 HLS/MP4 切片、GOP 缓存都从完整参数集开始。
+// 很多推流端（尤其 RTMP）只在开头发一次参数集，不补发的话中途切入的播放器无法解码。
 void H265Track::insertConfigFrame(const Frame::Ptr &frame) {
     if (!_vps.empty()) {
         VideoTrack::inputFrame(createConfigFrame<H265Frame>(_vps, frame->dts(), frame->getIndex()));
@@ -607,6 +663,8 @@ void H265Track::insertConfigFrame(const Frame::Ptr &frame) {
     }
 }
 
+// ---- 以下工具仅用于生成 SDP fmtp 的 profile-id/level-id/tier-flag（RFC 7798 7.1） ----
+// 与上面的 H265BS 功能重叠，是另一套更简单的实现；注意它们不在匿名命名空间里，具有外部链接。
 class BitReader {
 public:
     BitReader(const uint8_t* data, size_t size) : _data(data), _size(size), _bitPos(0) {}
@@ -657,6 +715,10 @@ std::vector<uint8_t> removeEmulationPrevention(const uint8_t *data, size_t size)
 }
 
 // 从 VPS 或 SPS 里提取 profile/level/tier 信息
+// 注意：下面的字段偏移是按 SPS 布局写的（id(4)+max_sub_layers(3)+nesting(1) 后紧接 profile_tier_level）；
+// VPS 在 PTL 前还有 reserved/max_layers/0xffff 等 24 bit，实际调用方也只传 SPS。
+// 只读 general 部分，不需要遍历子层，因此 max_sub_layers_minus1 读出后未使用。
+// BitReader 越界会抛 std::runtime_error，本函数不捕获。
 HevcProfileInfo parse_hevc_profile_tier_level(const uint8_t *nalu, size_t size) {
     // 去掉起始码 (00 00 01 或 00 00 00 01)
     size_t offset = 0;
@@ -742,6 +804,8 @@ public:
         }
         _printer << "a=rtpmap:" << payload_type << " " << getCodecName(CodecH265) << "/" << 90000 << "\r\n";
 
+        // fmtp（RFC 7798 7.1）：profile/level/tier 让对端判断能否解码；sprop-vps/sps/pps 为 base64 的参数集，
+        // 对端（如 H265Track getTrackBySdp）可直接据此建 Track，无需等待带内参数集
         auto info = parse_hevc_profile_tier_level((uint8_t *)strSPS.data(), strSPS.size());
         _printer << "a=fmtp:" << payload_type << " level-id=" << info.level_id << "; profile-id=" << info.profile_id << "; tier-flag=" << info.tier_flag << "; ";
         _printer << "sprop-vps=";
@@ -758,10 +822,12 @@ private:
     _StrPrinter _printer;
 };
 
+// getBitRate() 单位 bit/s，>>10 近似换算成 SDP b=AS 要求的 kbit/s
 Sdp::Ptr H265Track::getSdp(uint8_t payload_type) const {
     return std::make_shared<H265Sdp>(_vps, _sps, _pps, payload_type, getBitRate() >> 10);
 }
 
+// ---- CodecPlugin 各回调：Factory 按 CodecId / SDP 查表后调用这些函数创建 Track、RTP/RTMP 编解码器、Frame ----
 namespace {
 
 CodecId getCodec() {
@@ -805,12 +871,14 @@ RtmpCodec::Ptr getRtmpDecoderByTrack(const Track::Ptr &track) {
     return std::make_shared<H265RtmpDecoder>(track);
 }
 
+// 零拷贝包装外部 Annex-B 数据（如 C API 输入），自动识别 3/4 字节起始码
 Frame::Ptr getFrameFromPtr(const char *data, size_t bytes, uint64_t dts, uint64_t pts) {
     return std::make_shared<H265FrameNoCacheAble>((char *)data, bytes, dts, pts, prefixSize(data, bytes));
 }
 
 } // namespace
 
+// 由 src/Extension/Factory.cpp 中 REGISTER_CODEC(h265_plugin) 注册；字段顺序须与 CodecPlugin 定义一致
 CodecPlugin h265_plugin = { getCodec,
                             getTrackByCodecId,
                             getTrackBySdp,

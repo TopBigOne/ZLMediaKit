@@ -18,6 +18,7 @@ using namespace toolkit;
 
 namespace mediakit {
 
+// DefaultSdp：a=rtpmap:<pt> L16/<采样率>/<声道>，RTP 时钟 = 采样率（每采样 +1，与声道数无关）
 Sdp::Ptr L16Track::getSdp(uint8_t payload_type) const {
     return std::make_shared<DefaultSdp>(payload_type, *this);
 }
@@ -40,14 +41,19 @@ Track::Ptr getTrackBySdp(const SdpTrack::Ptr &track) {
     return std::make_shared<L16Track>(track->_samplerate, track->_channel);
 }
 
+// PCM 无帧结构，通用 RTP 打包即可：超 MTU 按字节切分，同一帧的各包共用一个时间戳。
+// 注意按字节切分可能把一个 16bit 采样拆到两个包里（MTU 为偶数时不会发生）
 RtpCodec::Ptr getRtpEncoderByCodecId(uint8_t pt) {
     return std::make_shared<CommonRtpEncoder>();
 }
+
+// 解码：同一 RTP 时间戳的包拼成一帧，时间戳变化时输出上一帧
 
 RtpCodec::Ptr getRtpDecoderByCodecId() {
     return std::make_shared<CommonRtpDecoder>(CodecL16);
 }
 
+// FLV 只有 Linear PCM 平台字节序(0)/小端(3)，与 L16 的大端不符，因此不支持 RTMP
 RtmpCodec::Ptr getRtmpEncoderByTrack(const Track::Ptr &track) {
     WarnL << "Unsupported L16 rtmp encoder";
     return nullptr;

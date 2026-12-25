@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 430" width="960" height="430" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .rail { stroke: #8c959f; stroke-width: 1.2; fill: none; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="430" fill="#ffffff"/>
+
+  <!-- 协议层 -->
+  <rect class="lane" x="10" y="10" width="940" height="92" rx="8"/>
+  <text class="h" x="20" y="30">协议层（src/、webrtc/、api/）：只认识 CodecId，不认识具体编码</text>
+  <rect class="box" x="20" y="42" width="176" height="50" rx="6"/>
+  <text class="tm" x="30" y="62">RTSP / WebRTC</text>
+  <text class="sm" x="30" y="80">RtspDemuxer/RtspMuxer</text>
+  <rect class="box" x="206" y="42" width="176" height="50" rx="6"/>
+  <text class="tm" x="216" y="62">RTMP / FLV</text>
+  <text class="sm" x="216" y="80">RtmpDemuxer/RtmpMuxer</text>
+  <rect class="box" x="392" y="42" width="176" height="50" rx="6"/>
+  <text class="tm" x="402" y="62">GB28181 / TS / PS</text>
+  <text class="sm" x="402" y="80">DecoderImp(src/Rtp)</text>
+  <rect class="box" x="578" y="42" width="176" height="50" rx="6"/>
+  <text class="tm" x="588" y="62">MP4 点播 / 录制</text>
+  <text class="sm" x="588" y="80">MP4Demuxer</text>
+  <rect class="box" x="764" y="42" width="176" height="50" rx="6"/>
+  <text class="tm" x="774" y="62">C API / DevChannel</text>
+  <text class="sm" x="774" y="80">mk_media / mk_frame</text>
+  <path class="rail" d="M108,92 L108,108 M294,92 L294,108 M480,92 L480,108 M666,92 L666,108 M852,92 L852,108 M108,108 L852,108"/>
+  <path class="lnb" d="M170,108 L170,143"/>
+  <text class="s" x="178" y="132">调用 Factory::getXxx(codec, …)</text>
+
+  <!-- src/Extension -->
+  <rect class="lane" x="10" y="116" width="940" height="104" rx="8"/>
+  <text class="h" x="480" y="134">src/Extension/ 等：抽象基类与按 CodecId 分派</text>
+  <rect class="key" x="20" y="145" width="300" height="66" rx="6"/>
+  <text class="tm" x="30" y="164">Factory（Factory.h / .cpp）</text>
+  <text class="sm" x="30" y="182">getTrackBySdp / getRtpEncoder…</text>
+  <text class="s" x="30" y="200">插件表：CodecId → const CodecPlugin *</text>
+  <rect class="box" x="335" y="145" width="190" height="66" rx="6"/>
+  <text class="tm" x="345" y="164">Frame / Track</text>
+  <text class="s" x="345" y="182">帧接口、轨道参数与分发</text>
+  <text class="sm" x="345" y="200">src/Extension/</text>
+  <rect class="box" x="535" y="145" width="190" height="66" rx="6"/>
+  <text class="tm" x="545" y="164">RtpCodec / RtmpCodec</text>
+  <text class="s" x="545" y="182">打包器基类，持有输出环形缓冲</text>
+  <text class="sm" x="545" y="200">src/Rtsp/  src/Rtmp/</text>
+  <rect class="box" x="735" y="145" width="205" height="66" rx="6"/>
+  <text class="tm" x="745" y="164">CommonRtp / CommonRtmp</text>
+  <text class="s" x="745" y="182">通用实现：没插件、或插件</text>
+  <text class="s" x="745" y="200">直接复用（G711/Opus/L16 等）</text>
+
+  <path class="lnb" d="M170,211 L170,262"/>
+  <text class="s" x="178" y="244">函数指针分派</text>
+  <path class="ln" d="M430,262 L430,213"/>
+  <path class="ln" d="M630,262 L630,213"/>
+  <text class="s" x="438" y="244">继承 / 实现虚函数</text>
+  <path class="ln" d="M837,262 L837,213"/>
+  <text class="s" x="845" y="244">复用</text>
+
+  <!-- ext-codec -->
+  <rect class="lane" x="10" y="228" width="940" height="128" rx="8"/>
+  <text class="h" x="20" y="252">ext-codec/ → libext-codec.a：13 种编码、14 个 CodecPlugin（每个文件组 = Xxx + XxxRtp [+ XxxRtmp]）</text>
+  <rect class="ring" x="20" y="264" width="125" height="36" rx="6"/>
+  <text class="tm" x="30" y="287">h264_plugin</text>
+  <rect class="ring" x="151" y="264" width="125" height="36" rx="6"/>
+  <text class="tm" x="161" y="287">h265_plugin</text>
+  <rect class="ring" x="282" y="264" width="125" height="36" rx="6"/>
+  <text class="tm" x="292" y="287">aac_plugin</text>
+  <rect class="ring" x="413" y="264" width="125" height="36" rx="6"/>
+  <text class="tm" x="423" y="287">g711a_plugin</text>
+  <rect class="ring" x="544" y="264" width="125" height="36" rx="6"/>
+  <text class="tm" x="554" y="287">g711u_plugin</text>
+  <rect class="ring" x="675" y="264" width="125" height="36" rx="6"/>
+  <text class="tm" x="685" y="287">opus_plugin</text>
+  <rect class="ring" x="806" y="264" width="134" height="36" rx="6"/>
+  <text class="tm" x="816" y="287">l16_plugin</text>
+  <rect class="ring" x="20" y="308" width="125" height="36" rx="6"/>
+  <text class="tm" x="30" y="331">mp3_plugin</text>
+  <rect class="ring" x="151" y="308" width="125" height="36" rx="6"/>
+  <text class="tm" x="161" y="331">mp2a_plugin</text>
+  <rect class="ring" x="282" y="308" width="125" height="36" rx="6"/>
+  <text class="tm" x="292" y="331">vp8_plugin</text>
+  <rect class="ring" x="413" y="308" width="125" height="36" rx="6"/>
+  <text class="tm" x="423" y="331">vp9_plugin</text>
+  <rect class="ring" x="544" y="308" width="125" height="36" rx="6"/>
+  <text class="tm" x="554" y="331">av1_plugin</text>
+  <rect class="ring" x="675" y="308" width="125" height="36" rx="6"/>
+  <text class="tm" x="685" y="331">jpeg_plugin</text>
+  <rect class="ring" x="806" y="308" width="134" height="36" rx="6"/>
+  <text class="tm" x="816" y="331">mp2v_plugin</text>
+
+  <path class="ln" d="M480,356 L480,378"/>
+  <!-- 3rdpart -->
+  <rect class="lane" x="10" y="364" width="940" height="58" rx="8"/>
+  <rect class="box" x="20" y="380" width="920" height="34" rx="6"/>
+  <text class="tm" x="30" y="401">3rdpart/media-server</text>
+  <text class="s" x="200" y="401">mpeg4-avc / mpeg4-hevc / mpeg4-aac（需 ENABLE_MP4）· aom-av1 · webm-vpx · opus-head · riff-acm：extradata 的读写</text>
+</svg>

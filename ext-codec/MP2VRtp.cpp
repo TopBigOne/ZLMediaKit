@@ -19,10 +19,19 @@ MP2VRtpDecoder::MP2VRtpDecoder() {
     obtainFrame();
 }
 
+// 每输出一帧就换一个新对象（从对象池取），因为旧帧已交给下游异步持有
 void MP2VRtpDecoder::obtainFrame() {
     _frame = FrameImp::create<MP2VFrame>();
 }
 
+/**
+ * 外层负责 GOP 级丢包管理：
+ *   - 先 decodeRtp 拼帧（其返回值 = 本包是否结束了一个 I 帧）；
+ *   - 再检查 seq 连续性，不连续则把 _gop_dropped 置位，此后直到下一个 I 帧前的帧都不输出；
+ *   - 返回值告诉上层（RtpReceiver / RtpRing）这是否是可作为 GOP 起点的位置，
+ *     用调用前的 _gop_dropped 判断，保证"恢复后的第一个 I 帧"不会被误报。
+ * _last_seq == 0 被当作"尚未初始化"跳过检测（seq 恰好回绕到 0 时会漏检一次）。
+ */
 bool MP2VRtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
     auto seq = rtp->getSeq();
     auto last_gop_dropped = _gop_dropped;
@@ -57,6 +66,11 @@ bool MP2VRtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
  * BFC: backward_f_code (3 bits)
  * FFV: full_pel_forward_vector (1 bit)
  * FFC: forward_f_code (3 bits)
+ *
+ * 解码只用到 T（决定头长）和 P（帧类型），其余字段对重组 ES 无影响，故注释掉。
+ * 帧边界两种判定：
+ *   1. 时间戳变化：上一帧 marker 包丢了也能切帧（先把旧帧输出，再开始新帧）；
+ *   2. marker 位：正常的帧结束，立即输出，减少一帧延迟。
  */
 bool MP2VRtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
     auto payload_size = rtp->getPayloadSize();
@@ -65,16 +79,17 @@ bool MP2VRtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
         return false;
     }
     auto payload = rtp->getPayload();
-    auto stamp = rtp->getStampMS();
+    auto stamp = rtp->getStampMS(); // 90kHz RTP 时间戳换算成毫秒，作为 pts
     auto seq = rtp->getSeq();
 
     // 解析 RFC 2250 MPEG Video-specific header
+    // byte0 = MBZ(5) | T(1) | TR 高 2 位，T 在 bit2
     bool t_bit = (payload[0] >> 2) & 0x01;
     // uint16_t temporal_ref = ((payload[0] & 0x03) << 8) | payload[1];
     // bool seq_header_present = (payload[2] >> 5) & 0x01;
     // bool begin_of_slice = (payload[2] >> 4) & 0x01;
     // bool end_of_slice = (payload[2] >> 3) & 0x01;
-    uint8_t picture_type = (payload[2] & 0x07);
+    uint8_t picture_type = (payload[2] & 0x07); // byte2 = AN|N|S|B|E|P(3)
 
     // 如果 T bit 置位，还有 4 字节的 MPEG-2 扩展头需要跳过
     size_t header_size = kMP2VHeaderSize + (t_bit ? 4 : 0);
@@ -91,6 +106,8 @@ bool MP2VRtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
         outputFrame(rtp);
     }
 
+    // 注意：下方 seq 跳变分支会 clear buffer，导致同一帧的后续分片也会走进这里被当作"新帧开始"，
+    // 从而 _drop_flag 被复位，残缺的帧尾仍会被拼接（最终靠 keyFrame/GOP 丢弃逻辑兜底）
     if (_frame->_buffer.empty()) {
         // 新帧开始
         _frame->_pts = stamp;
@@ -115,12 +132,17 @@ bool MP2VRtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
     // RTP mark bit 标识帧结束
     if (rtp->getHeader()->mark) {
         outputFrame(rtp);
-        return _picture_type == 1; // I-Picture
+        return _picture_type == 1; // I-Picture；用 RTP 头的 P 字段判断，不重新扫描 ES
     }
 
     return false;
 }
 
+/**
+ * 输出当前拼好的帧：推算 dts -> 判定是否 I 帧（扫描 ES 中的 picture header）
+ * -> 若处于 GOP 丢弃状态，遇到 I 帧才解除；丢弃状态下的帧直接扔掉。
+ * rtp 参数仅用于打日志。
+ */
 void MP2VRtpDecoder::outputFrame(const RtpPacket::Ptr &rtp) {
     if (_frame->_buffer.empty()) {
         return;
@@ -152,6 +174,18 @@ bool MP2VRtpEncoder::hasSequenceHeader(const uint8_t *data, size_t size) {
     return false;
 }
 
+/**
+ * 从帧内第一个 picture header 提取 RFC 2250 头所需字段。
+ * picture_header 起始码后的位布局（以 data[i+4] 的最高位为 bit0）：
+ *   bit0~9   temporal_reference
+ *   bit10~12 picture_coding_type
+ *   bit13~28 vbv_delay
+ *   bit29    full_pel_forward_vector  （仅 P/B）
+ *   bit30~32 forward_f_code           （仅 P/B）
+ *   bit33    full_pel_backward_vector （仅 B）
+ *   bit34~36 backward_f_code          （仅 B）
+ * 注：MPEG-2 中这些 f_code 字段固定为 full_pel=0/f_code=7，真实值在 picture_coding_extension。
+ */
 void MP2VRtpEncoder::parsePictureInfo(const uint8_t *data, size_t size) {
     _temporal_ref = 0;
     _picture_type = 0;
@@ -170,6 +204,8 @@ void MP2VRtpEncoder::parsePictureInfo(const uint8_t *data, size_t size) {
 
             // 解析 motion vector codes (vbv_delay 之后)
             // picture header: temporal_reference(10) + picture_coding_type(3) + vbv_delay(16)
+            // 按上面的位布局，full_pel_forward_vector 位于 bit29，即 data[i+7] 的 (>>2)&1；
+            // 下面代码从 data[i+8] 开始取，整体偏后了一个字节（疑似问题，未修改）
             if (i + 8 < size) {
                 uint8_t extra_byte = data[i + 8];
                 if (_picture_type == 2 /* P */ || _picture_type == 3 /* B */) {
@@ -198,6 +234,7 @@ void MP2VRtpEncoder::buildMpvHeader(uint8_t *buf, const uint8_t *data, size_t si
     // RFC 2250 Section 3.4
     // Byte 0: MBZ(5) + T(1) + TR high 2 bits
     // T = 0 (不发送 MPEG-2 扩展头)
+    // data/size 参数当前未使用：头字段都来自 parsePictureInfo 缓存的整帧信息
     buf[0] = (_temporal_ref >> 8) & 0x03;
 
     // Byte 1: TR low 8 bits
@@ -222,6 +259,12 @@ void MP2VRtpEncoder::buildMpvHeader(uint8_t *buf, const uint8_t *data, size_t si
     buf[3] = ((_fbv & 0x01) << 7) | ((_bfc & 0x07) << 4) | ((_ffv & 0x01) << 3) | (_ffc & 0x07);
 }
 
+/**
+ * 编码入口：一帧 -> N 个 RTP 包。
+ *   - 首片置 B 位（负载以 header/slice 开头），末片置 E 位与 RTP marker；中间片 B=E=0（slice 被拆开）；
+ *   - 所有分片共用帧的 pts 作为 RTP 时间戳（makeRtp 内部换算成 90kHz）；
+ *   - 关键帧的首片以 key_pos=true 送入 RtpCodec，供 RTP 环形缓存标记 GOP 起点（秒开用）。
+ */
 bool MP2VRtpEncoder::inputFrame(const Frame::Ptr &frame) {
     auto ptr = (const uint8_t *)frame->data() + frame->prefixSize();
     auto size = frame->size() - frame->prefixSize();

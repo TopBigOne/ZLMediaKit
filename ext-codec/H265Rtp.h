@@ -28,6 +28,10 @@ namespace mediakit {
  
  * [AUTO-TRANSLATED:24e7e278]
  */
+// 数据流：RtspSession/RtpProcess 等收到 RTP -> inputRtp() -> 按 RFC 7798 拆/拼出完整 NALU
+//        -> outputFrame() 生成 dts -> RtpCodec::inputFrame() -> H265Track。
+// 支持三种载荷：单 NALU(type<48)、AP 聚合包(48)、FU 分片(49)；PACI(50) 不支持。
+// 返回值语义：inputRtp 返回 true 表示该 RTP 是一个 GOP 起点，供上层 RTP 环形缓存定位 GOP。
 class H265RtpDecoder : public RtpCodec {
 public:
     using Ptr = std::shared_ptr<H265RtpDecoder>;
@@ -56,13 +60,13 @@ private:
     void outputFrame(const RtpPacket::Ptr &rtp, const H265Frame::Ptr &frame);
 
 private:
-    bool _is_gop = false;
-    bool _using_donl_field = false;
-    bool _gop_dropped = false;
-    bool _fu_dropped = true;
+    bool _is_gop = false;           // 上一个 RTP 是否属于 GOP 起点，用于只在 GOP 第一个包返回 true
+    bool _using_donl_field = false; // sprop-max-don-diff>0 时 AP/FU 会携带 DONL，目前恒为 false（未从 SDP 解析）
+    bool _gop_dropped = false;      // 检测到丢包后置 true，丢弃后续帧直到下一个关键帧，避免花屏
+    bool _fu_dropped = true;        // 当前 FU 是否不完整；初始 true 表示必须先收到 S 位分片
     uint16_t _last_seq = 0;
-    H265Frame::Ptr _frame;
-    DtsGenerator _dts_generator;
+    H265Frame::Ptr _frame;          // 正在组装/待输出的帧，输出后换新对象
+    DtsGenerator _dts_generator;    // RTP 只有 pts(=时间戳)，B 帧场景需根据 pts 排序推算 dts
 };
 
 /**
@@ -71,6 +75,11 @@ private:
  
  * [AUTO-TRANSLATED:4b3f96fe]
  */
+// 数据流：H265Track -> inputFrame(单个 NALU) -> 小于 MTU 走单 NALU 包，否则 FU 分片
+//        -> RtpCodec::inputRtp() -> RTP 环形缓存（RtspMediaSource 等）。
+// 参数集不直接发送，而是缓存起来，在每个关键帧前插入（VPS->SPS->PPS），使 GOP 缓存自包含。
+// marker 位：标记一个访问单元(一帧画面)的最后一个 RTP 包。非低延迟模式下缓存一帧，
+//           看下一帧 pts 是否变化来决定当前 NALU 是不是该帧的最后一个（多 slice 同 pts）。
 class H265RtpEncoder : public RtpCodec {
 public:
     using Ptr = std::shared_ptr<H265RtpEncoder>;
@@ -103,7 +112,7 @@ private:
     Frame::Ptr _sps;
     Frame::Ptr _pps;
     Frame::Ptr _vps;
-    Frame::Ptr _last_frame;
+    Frame::Ptr _last_frame; // 非低延迟模式下延迟一帧输出，用于判定 marker 位
 };
 
 }//namespace mediakit

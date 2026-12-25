@@ -23,6 +23,15 @@ void G711RtpEncoder::setOpt(int opt, const toolkit::Any &param) {
     }
 }
 
+/*
+ * 重新切包 + 时间戳推算：
+ *  - _buffer 中残留的是上一帧尾部数据，它们在时间上早于当前帧，
+ *    因此本次第一包的起始时间 = 当前帧 pts - 残留字节对应的时长；
+ *  - 之后每出一包 in_pts += _pkt_dur_ms；
+ *  - 实际写入 RTP 的时间戳再向上对齐到 _pkt_dur_ms 的整数倍，使输出时间戳落在 20ms 网格上
+ *    （输入 pts 抖动较大时，相邻包可能对齐到同一值或跳过一格）。
+ *  - mark 恒为 false，音频连续流不需要 mark。
+ */
 bool G711RtpEncoder::inputFrame(const Frame::Ptr &frame) {
     auto ptr = frame->data() + frame->prefixSize();
     auto size = frame->size() - frame->prefixSize();
@@ -30,6 +39,7 @@ bool G711RtpEncoder::inputFrame(const Frame::Ptr &frame) {
     if (!_pkt_bytes) {
         in_pts = frame->pts();
         // G711压缩率固定是2倍
+        // 例：20ms * 1ch * 2B * 8000 / 1000 / 2 = 160 字节
         _pkt_bytes = _pkt_dur_ms * _channels * (_sample_bit / 8) * _sample_rate / 1000 / 2;
     } else {
         in_pts = frame->pts() - _buffer.size() * _pkt_dur_ms / _pkt_bytes;

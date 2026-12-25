@@ -20,6 +20,15 @@ using namespace toolkit;
 
 namespace mediakit {
 
+/*
+ * Enhanced RTMP 视频头（kEnhancedRtmpHeaderSize = 5 字节，见 RtmpVideoHeaderEnhanced）：
+ *   byte0: IsExHeader(1)=1 | FrameType(3) | PacketType(4)
+ *   byte1..4: FourCC = 'h''v''c''1'
+ *   PacketType: 0=SequenceStart(载荷为 hvcC) 1=CodedFrames(载荷前带 SI24 CTS) 3=CodedFramesX(无 CTS) ...
+ * 国内扩展 CodecID=12 头（5 字节）：
+ *   byte0: FrameType(4) | CodecID(4)=12；byte1: AVCPacketType(0=config,1=nalu)；byte2..4: SI24 CTS
+ * 时间戳：RTMP 消息时间戳为 dts，pts = dts + CTS（CTS 为有符号 24 位）。
+ */
 void H265RtmpDecoder::inputRtmp(const RtmpPacket::Ptr &pkt) {
     if (_info.codec == CodecInvalid) {
         // 先判断是否为增强型rtmp  [AUTO-TRANSLATED:86c4f86a]
@@ -30,6 +39,7 @@ void H265RtmpDecoder::inputRtmp(const RtmpPacket::Ptr &pkt) {
     if (_info.is_enhanced) {
         // 增强型rtmp  [AUTO-TRANSLATED:d7d72114]
         // Enhanced rtmp
+        // 每包都要重新解析：PacketType/FrameType 逐包变化
         parseVideoRtmpPacket((uint8_t *)pkt->data(), pkt->size(), &_info);
         if (!_info.is_enhanced || _info.codec != CodecH265) {
             throw std::invalid_argument("Invalid enhanced-rtmp hevc packet!");
@@ -49,6 +59,7 @@ void H265RtmpDecoder::inputRtmp(const RtmpPacket::Ptr &pkt) {
                 CHECK_RET(size > 3);
                 if (RtmpPacketType::PacketTypeCodedFrames == _info.video.pkt_type) {
                     // SI24 = [CompositionTime Offset]
+                    // (+0xff800000)^0xff800000 是 24 位有符号数符号扩展到 32 位的位技巧
                     int32_t cts = (((data[0] << 16) | (data[1] << 8) | (data[2])) + 0xff800000) ^ 0xff800000;
                     pts += cts;
                     data += 3;
@@ -65,12 +76,14 @@ void H265RtmpDecoder::inputRtmp(const RtmpPacket::Ptr &pkt) {
 
     // 国内扩展(12) H265 rtmp  [AUTO-TRANSLATED:ba272139]
     // Domestic extension (12) H265 rtmp
+    // AVCPacketType==0：sequence header，跳过 5 字节头后为 hvcC
     if (pkt->isConfigFrame()) {
         CHECK_RET(pkt->size() > 5);
         getTrack()->setExtraData((uint8_t *)pkt->data() + 5, pkt->size() - 5);
         return;
     }
 
+    // 至少要有 5 字节头 + 4 字节 NALU 长度
     CHECK_RET(pkt->size() > 9);
     uint8_t *cts_ptr = (uint8_t *)(pkt->buffer.data() + 2);
     int32_t cts = (((cts_ptr[0] << 16) | (cts_ptr[1] << 8) | (cts_ptr[2])) + 0xff800000) ^ 0xff800000;
@@ -78,6 +91,7 @@ void H265RtmpDecoder::inputRtmp(const RtmpPacket::Ptr &pkt) {
     splitFrame((uint8_t *)pkt->data() + 5, pkt->size() - 5, pkt->time_stamp, pts);
 }
 
+// 按 AVCC 格式拆包：[4 字节大端长度][NALU]...；长度越界即停止（丢弃残余）。同一 tag 内所有 NALU 共用 dts/pts
 void H265RtmpDecoder::splitFrame(const uint8_t *data, size_t size, uint32_t dts, uint32_t pts) {
     auto end = data + size;
     while (data + 4 < end) {
@@ -103,13 +117,19 @@ inline void H265RtmpDecoder::outputFrame(const char *data, size_t size, uint32_t
 
 ////////////////////////////////////////////////////////////////////////
 
+// 传 nullptr 让 FrameMerger 把缓存中的最后一帧强制输出
 void H265RtmpEncoder::flush() {
     inputFrame(nullptr);
 }
 
+/*
+ * FrameMerger 在检测到新一帧开始（dts 变化/遇到新的 decodeAble 帧）时，回调输出上一帧；
+ * NALU 数据已以 AVCC 格式直接追加到 _rtmp_packet->buffer 头部预留区之后，回调里只需回填视频头和 CTS。
+ */
 bool H265RtmpEncoder::inputFrame(const Frame::Ptr &frame) {
     if (!_rtmp_packet) {
         _rtmp_packet = RtmpPacket::create();
+        // 预留视频头：enhanced 为 5 字节头 + 3 字节 CTS（CodedFrames 类型带 CTS）；国内扩展为 2 字节 + 3 字节 CTS
         GET_CONFIG(bool, enhanced, Rtmp::kEnhanced);
         _rtmp_packet->buffer.resize((enhanced ? RtmpPacketInfo::kEnhancedRtmpHeaderSize : 2) + 3);
     }
@@ -128,6 +148,7 @@ bool H265RtmpEncoder::inputFrame(const Frame::Ptr &frame) {
                 _rtmp_packet->buffer[1] = (uint8_t)RtmpH264PacketType::h264_nalu;
             }
 
+            // CTS = pts - dts，有 B 帧时为正；按 24 位大端写入头部之后
             int32_t cts = pts - dts;
             // cts
             set_be24(&_rtmp_packet->buffer[enhanced ? 5 : 2], cts);
@@ -139,10 +160,14 @@ bool H265RtmpEncoder::inputFrame(const Frame::Ptr &frame) {
             // 输出rtmp packet  [AUTO-TRANSLATED:d72e89a7]
             // Output rtmp packet
             RtmpCodec::inputRtmp(_rtmp_packet);
+            // 置空，下次 inputFrame 会新建并重新预留头部
             _rtmp_packet = nullptr;
         }, &_rtmp_packet->buffer);
 }
 
+// 生成 sequence header（时间戳 0）：enhanced 用 PacketTypeSequenceStart + 'hvc1'（无 CTS 字段），
+// 国内扩展用 CodecID=12 + AVCPacketType=0 + 3 字节 0 CTS；载荷都是 hvcC。
+// extra_data 为空（参数集未就绪或未开 ENABLE_MP4）时 CHECK 会抛异常。
 void H265RtmpEncoder::makeConfigPacket() {
     auto pkt = RtmpPacket::create();
     GET_CONFIG(bool, enhanced, Rtmp::kEnhanced);

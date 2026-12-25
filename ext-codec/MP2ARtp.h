@@ -27,6 +27,12 @@ namespace mediakit {
 // MBZ: Must Be Zero (16 bits)
 // Frag_offset: Byte offset into the audio frame for the data in this packet (16 bits)
 
+//
+// 要点：
+// - RTP 时钟固定 90kHz（与采样率无关），makeRtp/getStampMS 均按 Sdp 中的 90000 换算；
+// - 一个 RTP 包只装一个完整 MPEG 音频帧，或一个帧的一个分片（Frag_offset 为该片在帧内偏移）；
+//   RFC 也允许一包多帧，本实现编码时不聚合，解码时直接把负载当作一帧/一片处理。
+// - mark 位在本实现中标记“帧的最后一个分片”，解码端据此立即出帧。
 static constexpr size_t kMP2AHeaderSize = 4;
 
 /**
@@ -77,9 +83,9 @@ private:
     void flushData();
 
 private:
-    uint16_t _last_seq = 0;
-    uint32_t _last_stamp = 0;
-    FrameImp::Ptr _frame;
+    uint16_t _last_seq = 0;     // 用于检测分片之间的丢包
+    uint32_t _last_stamp = 0;   // 仅记录，当前逻辑未使用
+    FrameImp::Ptr _frame;       // 正在拼装的 MPEG 音频帧
 };
 
 } // namespace mediakit

@@ -17,6 +17,11 @@
 
 namespace mediakit {
 
+/*
+ * MP3 的 RTP 封装，使用 RFC 2250 3.5 的 4 字节 MPEG Audio-specific header（MBZ + Frag_offset）。
+ * 编码：每个输入 Frame 当作一帧，超出 MTU 时按 Frag_offset 分片，最后一片置 mark；
+ *      与 MP2ARtpEncoder 不同，这里不会把一个 Frame 中的多个 MP3 帧拆开。
+ */
 class MP3RtpEncoder : public RtpCodec {
 public:
     using Ptr = std::shared_ptr<MP3RtpEncoder>;
@@ -34,6 +39,9 @@ private:
 };
 
 
+/*
+ * 解码：去掉 4 字节头后每个 RTP 包直接输出为一帧，不处理 Frag_offset 分片重组。
+ */
 class MP3RtpDecoder : public RtpCodec {
 public:
     using Ptr = std::shared_ptr<MP3RtpDecoder>;

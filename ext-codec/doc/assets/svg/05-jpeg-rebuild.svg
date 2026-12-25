@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 420" width="960" height="420" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .rail { stroke: #8c959f; stroke-width: 1.2; fill: none; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="420" fill="#ffffff"/>
+
+  <rect class="lane" x="10" y="10" width="940" height="168" rx="8"/>
+  <text class="h" x="20" y="30">① RTP/JPEG 负载（RFC 2435）：只传扫描数据和少量参数，接收端自己重建 JFIF 头</text>
+  <rect class="key" x="20" y="42" width="110" height="28" rx="4"/>
+  <text class="sm" x="30" y="60">主头 off=0</text>
+  <rect class="box" x="134" y="42" width="110" height="28" rx="4"/>
+  <text class="sm" x="144" y="60">Restart 4B</text>
+  <rect class="ring" x="248" y="42" width="170" height="28" rx="4"/>
+  <text class="sm" x="258" y="60">量化表头 + 表</text>
+  <rect class="box" x="422" y="42" width="300" height="28" rx="4"/>
+  <text class="sm" x="432" y="60">扫描数据 ……</text>
+  <text class="s" x="734" y="60">首包；Restart 头仅 type 64~127</text>
+  <rect class="key" x="20" y="78" width="110" height="28" rx="4"/>
+  <text class="sm" x="30" y="96">主头 off=N</text>
+  <rect class="box" x="134" y="78" width="588" height="28" rx="4"/>
+  <text class="sm" x="144" y="96">扫描数据 ……</text>
+  <text class="s" x="734" y="96">中间包；量化表只在首包</text>
+  <rect class="key" x="20" y="114" width="110" height="28" rx="4"/>
+  <text class="sm" x="30" y="132">主头 off=M</text>
+  <rect class="box" x="134" y="114" width="300" height="28" rx="4"/>
+  <text class="sm" x="144" y="132">扫描数据</text>
+  <text class="s" x="734" y="132">末包：RTP marker = 1</text>
+  <text class="s" x="20" y="166">主头 8 字节：Type-specific | Fragment Offset(24bit) | Type | Q | 宽/8 | 高/8 —— 不传 SOI/APP0/DQT(Q&lt;128 时)/DHT/SOF/SOS/EOI</text>
+
+  <rect class="lane" x="10" y="188" width="610" height="222" rx="8"/>
+  <text class="h" x="20" y="208">② jpeg_parse_packet（移植自 FFmpeg rtpdec_jpeg）</text>
+  <rect class="ring" x="20" y="220" width="290" height="104" rx="6"/>
+  <text class="tm" x="30" y="240">off == 0：定量化表</text>
+  <text class="s" x="30" y="258">Q 1~99：create_default_qtables</text>
+  <text class="s" x="30" y="276">　　　　按质量因子缩放标准表</text>
+  <text class="s" x="30" y="294">Q 128~254：用带内表，或沿用缓存</text>
+  <text class="s" x="30" y="312">Q 255：必须带内表，不缓存</text>
+  <rect class="key" x="320" y="220" width="290" height="104" rx="6"/>
+  <text class="tm" x="330" y="240">jpeg_create_header</text>
+  <text class="sm" x="330" y="258">SOI APP0 [DRI] DQT</text>
+  <text class="sm" x="330" y="276">DHT×4 SOF0 SOS</text>
+  <text class="s" x="330" y="294">type 0 = 4:2:2，1 = 4:2:0</text>
+  <text class="s" x="330" y="312">决定 SOF0 里 Y 的采样因子</text>
+  <rect class="box" x="20" y="336" width="590" height="64" rx="6"/>
+  <text class="tm" x="30" y="356">后续分片：时间戳相同 且 off == 已收扫描数据长度 才追加</text>
+  <text class="s" x="30" y="374">否则判定丢包、丢掉本帧，等下一个 off == 0 的包重新同步；</text>
+  <text class="s" x="30" y="392">上一帧没等到 marker 包就来了新首包，旧帧直接清空</text>
+  <path class="ln" d="M310,272 L318,272"/>
+
+  <rect class="lane" x="630" y="188" width="320" height="222" rx="8"/>
+  <text class="h" x="640" y="208">③ 出帧</text>
+  <rect class="box" x="640" y="220" width="300" height="50" rx="6"/>
+  <text class="tm" x="650" y="240">marker = 1</text>
+  <text class="s" x="650" y="258">追加 FF D9（EOI），返回 0 表示完整</text>
+  <rect class="key" x="640" y="280" width="300" height="60" rx="6"/>
+  <text class="tm" x="650" y="300">JPEGRtpDecoder::inputRtp</text>
+  <text class="s" x="650" y="318">JPEGFrame(type, buffer, 时间戳/90)</text>
+  <text class="s" x="650" y="334">→ RtpCodec::inputFrame</text>
+  <rect class="box" x="640" y="350" width="300" height="50" rx="6"/>
+  <text class="tm" x="650" y="370">JPEGTrack</text>
+  <text class="s" x="650" y="388">SOF0 取宽高，两帧 dts 差得 fps 才 ready</text>
+  <path class="ln" d="M790,270 L790,278"/>
+  <path class="ln" d="M790,340 L790,348"/>
+  <path class="lnb" d="M610,368 C624,368 622,245 638,245"/>
+</svg>

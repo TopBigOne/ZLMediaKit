@@ -30,6 +30,15 @@ constexpr int kTBit = 0x20;
 constexpr int kKBit = 0x10;
 constexpr int kYBit = 0x20;
 constexpr int kFailedToParse = 0;
+// 字段含义(RFC 7741 4.2)：
+//   X: 是否有扩展控制字节(第二字节)
+//   N: 非参考帧(可丢弃)，接收端/SFU 可据此丢包而不影响后续解码
+//   S: 本包是某个 VP8 partition 的起始包
+//   PID: partition 序号(0~7)，S=1 且 PID=0 即整帧的第一个包
+//   I/L/T/K: 后面是否依次跟 PictureID / TL0PICIDX / TID+KEYIDX
+//   M: PictureID 是 15bit(两字节) 还是 7bit(一字节)
+//   PictureID: 帧序号，用于丢包检测和参考关系判断
+//   TL0PICIDX: 时域基础层(TID=0)帧计数；TID: 时域层号；Y: 层同步帧；KEYIDX: 关键帧计数
 // VP8 payload descriptor
 // https://datatracker.ietf.org/doc/html/rfc7741#section-4.2
 //
@@ -47,6 +56,7 @@ constexpr int kFailedToParse = 0;
 //      +-+-+-+-+-+-+-+-+
 // T/K: |TID|Y| KEYIDX  | (OPTIONAL)
 //      +-+-+-+-+-+-+-+-+
+// payload descriptor 的内存表示及读写(移植自 WebRTC 的 RTPVideoHeaderVP8)
 struct RTPVideoHeaderVP8 {
     void InitRTPVideoHeaderVP8();
     
@@ -86,6 +96,7 @@ void RTPVideoHeaderVP8::InitRTPVideoHeaderVP8() {
     beginningOfPartition = false;
 }
 
+// 计算 descriptor 长度：首字节 + (有扩展时)X 字节 + 各可选字段；没有任何可选字段时只有 1 字节
 int RTPVideoHeaderVP8::Size() const {
     bool tid_present = this->temporalIdx != kNoTemporalIdx;
     bool keyid_present = this->keyIdx != kNoKeyIdx;
@@ -101,6 +112,7 @@ int RTPVideoHeaderVP8::Size() const {
     return ret == 2 ? 1 : ret;
 }
 
+// 序列化 descriptor，返回写入字节数；总是置 S 位(按帧首包写)，PID 固定为 0。参数 size 未做越界检查
 int RTPVideoHeaderVP8::Write(uint8_t *data, int size) const {
     int ret = 0;
     bool tid_present = this->temporalIdx != kNoTemporalIdx;
@@ -132,6 +144,7 @@ int RTPVideoHeaderVP8::Write(uint8_t *data, int size) const {
     data[ret++] = x_field;
     if (pid_present) {
         const uint16_t pic_id = static_cast<uint16_t>(this->pictureId);
+        // 总是用 M=1 的 15bit 形式
         data[ret++] = (0x80 | ((pic_id >> 8) & 0x7F));
         data[ret++] = (pic_id & 0xFF);
     }
@@ -153,6 +166,11 @@ int RTPVideoHeaderVP8::Write(uint8_t *data, int size) const {
     return ret;
 }
 
+/**
+ * 解析 descriptor，返回其长度(即 VP8 数据在 payload 中的偏移)，失败返回 0(kFailedToParse)。
+ * 按 X → I(→M) → L → T/K 的顺序逐字段读取，每读一个字段前检查剩余长度，防止越界。
+ * 注意：只写入出现的字段，未出现字段保持原值，调用方需自行初始化(解码器只用到 S/PID)。
+ */
 int RTPVideoHeaderVP8::Read(const uint8_t *data, int data_length) {
     // RTC_DCHECK_GT(data_length, 0);
     int parsed_bytes = 0;
@@ -238,6 +256,8 @@ void VP8RtpDecoder::obtainFrame() {
     _frame = FrameImp::create<VP8Frame>();
 }
 
+// 先解码(decodeRtp 内部用旧的 _last_seq 判断帧内连续性)，再做 GOP 级丢包检测并更新 _last_seq；
+// 返回值为"是否关键帧首包"，供 RTSP GOP 缓存定位
 bool VP8RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool key_pos) {
     auto seq = rtp->getSeq();
     bool ret = decodeRtp(rtp);
@@ -265,6 +285,7 @@ bool VP8RtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
         //_frame_drop = true;
         return false;
     }
+    // S=1 且 PID=0：新帧开始，丢弃之前未完成的残帧
     bool start = info.isFirstPacket();
     if (start) {
         _frame->_pts = stamp;
@@ -294,6 +315,7 @@ bool VP8RtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
         outputFrame(rtp);
     }
 
+    // 关键帧首包判断：帧首包里 VP8 数据第一个字节的 bit0 即 frame tag 的 P 位(0=关键帧)
     return (info.isFirstPacket() && (size_t)offset < payload_size && (payload[offset] & 0x01) == 0);
 }
 
@@ -308,6 +330,7 @@ void VP8RtpDecoder::outputFrame(const RtpPacket::Ptr &rtp) {
         _dts_generator.getDts(_frame->_pts, _frame->_dts);
     }
 
+    // 丢包后只有等到关键帧才能恢复，期间的帧都不输出
     if (_frame->keyFrame() && _gop_dropped) {
         _gop_dropped = false;
         InfoL << "new gop received, rtp:\r\n" << rtp->dumpString();
@@ -320,12 +343,18 @@ void VP8RtpDecoder::outputFrame(const RtpPacket::Ptr &rtp) {
 
 ////////////////////////////////////////////////////////////////////////
 
+/**
+ * 打包一帧：descriptor 只生成一次(首包带 S=1)，后续包仅清 S 位复用；
+ * 每包 payload 上限 = MTU - descriptor，末包 marker=1，时间戳用 pts；key_pos 只标关键帧首包。
+ */
 bool VP8RtpEncoder::inputFrame(const Frame::Ptr &frame) {
     RTPVideoHeaderVP8 info;
     info.InitRTPVideoHeaderVP8();
     info.beginningOfPartition = true;
+    // 注意：VP8Frame::dropAble() 恒为 false，这里会让每个包都带 N=1(非参考帧)，语义疑似取反
     info.nonReference = !frame->dropAble();
     uint8_t header[20];
+    // 未设置 PictureID 等可选字段，descriptor 只有 1 字节
     int header_size = info.Write(header, sizeof(header));
 
     int pdu_size = getRtpInfo().getMaxSize() - header_size;

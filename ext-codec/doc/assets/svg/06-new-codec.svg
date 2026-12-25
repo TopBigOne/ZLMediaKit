@@ -1,0 +1,76 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 400" width="960" height="400" font-family="-apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif">
+  <defs>
+    <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrb" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#1a6fd1"/>
+    </marker>
+    <style>
+      .lane { fill: #fbfcfd; stroke: #d0d7de; stroke-width: 1; stroke-dasharray: 5 4; }
+      .box  { fill: #f6f7f9; stroke: #d0d7de; stroke-width: 1; }
+      .key  { fill: #e8f1fc; stroke: #1a6fd1; stroke-width: 1.5; }
+      .ring { fill: #fff8e1; stroke: #bf8700; stroke-width: 1.5; }
+      .tm   { font-family: Menlo, Consolas, monospace; font-size: 11.5px; font-weight: 600; fill: #1f2328; }
+      .s    { font-size: 11px; fill: #57606a; }
+      .sm   { font-family: Menlo, Consolas, monospace; font-size: 11px; fill: #57606a; }
+      .h    { font-size: 12px; fill: #57606a; font-weight: 600; }
+      .ln   { stroke: #8c959f; stroke-width: 1.2; fill: none; marker-end: url(#arr); }
+      .lnb  { stroke: #1a6fd1; stroke-width: 1.5; fill: none; marker-end: url(#arrb); }
+      .rail { stroke: #8c959f; stroke-width: 1.2; fill: none; }
+    </style>
+  </defs>
+  <rect x="0" y="0" width="960" height="400" fill="#ffffff"/>
+
+  <rect class="lane" x="10" y="10" width="370" height="380" rx="8"/>
+  <text class="h" x="20" y="30">必须改（以新编码 Foo 为例）</text>
+  <rect class="key" x="20" y="42" width="350" height="70" rx="6"/>
+  <text class="tm" x="30" y="62">① src/Extension/Frame.h：CODEC_MAP</text>
+  <text class="sm" x="30" y="80">XX(CodecFoo, TrackVideo, 24, "FOO", …)</text>
+  <text class="s" x="30" y="100">枚举值、SDP 编码名、TS/PS 与 MP4 的 id 一处定义</text>
+  <rect class="ring" x="20" y="124" width="350" height="88" rx="6"/>
+  <text class="tm" x="30" y="144">② ext-codec/Foo.h、Foo.cpp</text>
+  <text class="s" x="30" y="162">FooFrameHelper：keyFrame / configFrame / dropAble</text>
+  <text class="s" x="30" y="180">FooTrack：ready / getSdp / getExtraData / clone</text>
+  <text class="s" x="30" y="198">匿名命名空间里的 8 个回调 + CodecPlugin foo_plugin</text>
+  <rect class="ring" x="20" y="224" width="350" height="70" rx="6"/>
+  <text class="tm" x="30" y="244">③ ext-codec/FooRtp.h、FooRtp.cpp</text>
+  <text class="s" x="30" y="262">RtpCodec 子类：Encoder 重写 inputFrame，</text>
+  <text class="s" x="30" y="280">Decoder 重写 inputRtp；简单格式可直接用 CommonRtp</text>
+  <rect class="key" x="20" y="306" width="350" height="74" rx="6"/>
+  <text class="tm" x="30" y="326">④ src/Extension/Factory.cpp</text>
+  <text class="sm" x="30" y="344">REGISTER_CODEC(foo_plugin);</text>
+  <text class="s" x="30" y="364">不写这行，链接器不会拉入插件的 .o</text>
+
+  <rect class="key" x="400" y="150" width="160" height="100" rx="6"/>
+  <text class="tm" x="410" y="172">Factory</text>
+  <text class="s" x="410" y="192">首次查找时注册</text>
+  <text class="s" x="410" y="210">CodecFoo → foo_plugin</text>
+  <text class="s" x="410" y="228">各协议自动可用</text>
+  <path class="lnb" d="M370,343 C388,343 384,232 398,232"/>
+  <path class="ln" d="M370,168 C388,168 384,190 398,190"/>
+  <path class="ln" d="M370,77 C390,77 386,170 398,170"/>
+
+  <rect class="lane" x="580" y="10" width="370" height="380" rx="8"/>
+  <text class="h" x="590" y="30">按需改（决定哪些协议能用）</text>
+  <rect class="box" x="590" y="42" width="350" height="88" rx="6"/>
+  <text class="tm" x="600" y="62">⑤ RTMP / FLV</text>
+  <text class="s" x="600" y="80">FooRtmp.h/.cpp，或复用 CommonRtmp / VpxRtmp</text>
+  <text class="s" x="600" y="98">Factory.cpp：getAmfByCodecId、getVideoCodecIdByAmf</text>
+  <text class="sm" x="600" y="118">Rtmp.h：RTMP_CODEC_MAP（FourCC）</text>
+  <rect class="box" x="590" y="142" width="350" height="54" rx="6"/>
+  <text class="tm" x="600" y="162">⑥ src/Rtsp/Rtsp.h：RTP_PT_MAP</text>
+  <text class="s" x="600" y="182">只有静态 payload type（&lt;96）的编码才需要</text>
+  <rect class="box" x="590" y="208" width="350" height="70" rx="6"/>
+  <text class="tm" x="600" y="228">⑦ 3rdpart/media-server</text>
+  <text class="s" x="600" y="246">TS / PS / MP4 封装要认识 CODEC_MAP 里</text>
+  <text class="s" x="600" y="264">填的 PSI_STREAM_xxx / MOV_OBJECT_xxx</text>
+  <rect class="box" x="590" y="290" width="350" height="90" rx="6"/>
+  <text class="tm" x="600" y="310">⑧ C API</text>
+  <text class="s" x="600" y="328">mk_frame.cpp 由 CODEC_MAP 自动生成</text>
+  <text class="sm" x="600" y="346">const int MKCodecFoo</text>
+  <text class="s" x="600" y="366">mk_frame.h 的 extern 声明要手动补</text>
+  <path class="ln" d="M588,86 C572,86 576,180 562,180"/>
+  <path class="ln" d="M588,169 C574,169 576,200 562,200"/>
+  <path class="ln" d="M588,243 C574,243 576,220 562,220"/>
+</svg>

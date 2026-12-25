@@ -31,6 +31,7 @@ H265RtpDecoder::H265RtpDecoder() {
     _frame = obtainFrame();
 }
 
+// 从对象池取帧；RTP 载荷不带起始码，输出时统一补 4 字节 00 00 00 01
 H265Frame::Ptr H265RtpDecoder::obtainFrame() {
     auto frame = FrameImp::create<H265Frame>();
     frame->_prefix_size = 4;
@@ -41,6 +42,7 @@ H265Frame::Ptr H265RtpDecoder::obtainFrame() {
     ((((const uint8_t*)(x))[0] << 8) |          \
       ((const uint8_t*)(x))[1])
 
+// 长度不足即视为损坏包：告警、标记 GOP 丢弃（等下一个关键帧恢复），并从当前函数返回 ret
 #define CHECK_SIZE(total, size, ret) \
         if (total < size) {     \
             WarnL << "invalid rtp data size:" << total << " < " << size << ",rtp:\r\n" << rtp->dumpString(); _gop_dropped = true;  return ret; \
@@ -70,6 +72,9 @@ H265Frame::Ptr H265RtpDecoder::obtainFrame() {
 |                               :    ...OPTIONAL RTP padding    |
 +-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+-+
 */
+// AP：一个 RTP 装多个小 NALU（常见于 VPS+SPS+PPS 打包在一起）。
+// 结构为 PayloadHdr(2) 后重复 [DONL/DOND(可选,2)] + NALU size(2, 大端) + NALU(含自身 2 字节 header)。
+// 每个子 NALU 共用同一个 RTP 时间戳，逐个交给 singleFrame 输出；任一子 NALU 为关键/配置帧即返回 true。
 bool H265RtpDecoder::unpackAp(const RtpPacket::Ptr &rtp, const uint8_t *ptr, ssize_t size, uint64_t stamp){
     bool have_key_frame = false;
     // 忽略PayloadHdr  [AUTO-TRANSLATED:9868ddb5]
@@ -121,6 +126,12 @@ bool H265RtpDecoder::unpackAp(const RtpPacket::Ptr &rtp, const uint8_t *ptr, ssi
 +---------------+
 */
 
+// FU：大 NALU 被拆成多个 RTP。PayloadHdr 的 Type=49，其 F/LayerId/TID 沿用原 NALU；
+// FU header 的 S/E 标记首/尾分片，FuType 为原 nal_unit_type。原始 NALU header 不随载荷传输，
+// 需在首分片时用 PayloadHdr 的 F/LayerId/TID + FuType 重建：
+//   byte0 = (FuType << 1) | (PayloadHdr[0] & 0x81)   // 0x81 = F 位 + LayerId 最高位
+//   byte1 = PayloadHdr[1]                            // LayerId 低 5 位 + TID
+// 丢包处理：中间分片 seq 必须连续，否则整帧作废并等待下一个 S 分片。
 bool H265RtpDecoder::mergeFu(const RtpPacket::Ptr &rtp, const uint8_t *ptr, ssize_t size, uint64_t stamp, uint16_t seq){
     CHECK_SIZE(size, 4, false);
     auto s_bit = ptr[2] >> 7;
@@ -172,6 +183,7 @@ bool H265RtpDecoder::mergeFu(const RtpPacket::Ptr &rtp, const uint8_t *ptr, ssiz
     if (!e_bit) {
         // 非末尾包  [AUTO-TRANSLATED:2e43ac3c]
         // Non-end packet
+        // 首分片时已能从重建的 header 判断是否关键帧，返回 true 让 GOP 起点落在该帧第一个 RTP 包上
         return s_bit ? (_frame->keyFrame() || _frame->configFrame()) : false;
     }
 
@@ -184,6 +196,8 @@ bool H265RtpDecoder::mergeFu(const RtpPacket::Ptr &rtp, const uint8_t *ptr, ssiz
     return false;
 }
 
+// 解码入口。除 FU 内部的连续性检查外，这里再做全局 seq 连续性检查：
+// 任何丢包都进入 _gop_dropped，直到 outputFrame 遇到关键帧才恢复输出（_last_seq==0 视为首包，不检查）。
 bool H265RtpDecoder::inputRtp(const RtpPacket::Ptr &rtp, bool) {
     auto seq = rtp->getSeq();
     auto last_is_gop = _is_gop;
@@ -206,8 +220,10 @@ bool H265RtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
         return false;
     }
     auto frame = rtp->getPayload();
+    // 90kHz RTP 时间戳换算成毫秒（内部统一用 ms），作为帧 pts
     auto stamp = rtp->getStampMS();
     auto seq = rtp->getSeq();
+    // RTP 载荷首 2 字节 PayloadHdr 与 NALU header 格式相同，Type 字段决定载荷结构
     int nal = H265_TYPE(frame[0]);
 
     switch (nal) {
@@ -236,6 +252,7 @@ bool H265RtpDecoder::decodeRtp(const RtpPacket::Ptr &rtp) {
     }
 }
 
+// 单 NALU 包：载荷就是完整 NALU（含 2 字节 header），补上起始码即可输出
 bool H265RtpDecoder::singleFrame(const RtpPacket::Ptr &rtp, const uint8_t *ptr, ssize_t size, uint64_t stamp){
     _frame->_buffer.assign("\x00\x00\x00\x01", 4);
     _frame->_buffer.append((char *) ptr, size);
@@ -256,10 +273,12 @@ void H265RtpDecoder::outputFrame(const RtpPacket::Ptr &rtp, const H265Frame::Ptr
         _dts_generator.getDts(frame->_pts, frame->_dts);
     }
 
+    // 丢包后遇到关键帧即恢复输出
     if (frame->keyFrame() && _gop_dropped) {
         _gop_dropped = false;
         InfoL << "new gop received, rtp:\r\n" << rtp->dumpString();
     }
+    // 丢包期间仍放行参数集：它们自身完整，让 Track 能及时更新 VPS/SPS/PPS
     if (!_gop_dropped || frame->configFrame()) {
         RtpCodec::inputFrame(frame);
     }
@@ -268,6 +287,12 @@ void H265RtpDecoder::outputFrame(const RtpPacket::Ptr &rtp, const H265Frame::Ptr
 
 ////////////////////////////////////////////////////////////////////////
 
+/*
+ * FU 分片打包（RFC 7798 4.4.3）。ptr 指向不带起始码的 NALU。
+ * 每个分片 = PayloadHdr(2) + FU header(1) + 分片数据，所以单包数据最多 MaxSize-3；
+ * 原 NALU 的 2 字节 header 不发送（offset 从 2 开始），接收端用 PayloadHdr + FuType 重建。
+ * 只有最后一片可能带 marker；只有第一片标记为 GOP 位置。
+ */
 void H265RtpEncoder::packRtpFu(const char *ptr, size_t len, uint64_t pts, bool is_mark, bool gop_pos){
     auto max_size = getRtpInfo().getMaxSize() - 3;
     auto nal_type = H265_TYPE(ptr[0]); //获取NALU的5bit 帧类型
@@ -300,13 +325,15 @@ void H265RtpEncoder::packRtpFu(const char *ptr, size_t len, uint64_t pts, bool i
             uint8_t *payload = rtp->getPayload();
             // FU 第1个字节，表明为FU  [AUTO-TRANSLATED:9cf07fda]
             // FU first byte, indicating FU
+            // Type=49；F 与 LayerId 最高位固定写 0（未从原 header 拷贝，nuh_layer_id 通常为 0）
             payload[0] = 49 << 1;
             // FU 第2个字节貌似固定为1  [AUTO-TRANSLATED:77983091]
             // FU second byte seems to be fixed to 1
+            // 实为原 NALU header 第 2 字节（LayerId 低位 + TID），常见值 0x01 即 TID=1，所以看起来“固定为1”
             payload[1] = ptr[1]; // 1;
             // FU 第3个字节  [AUTO-TRANSLATED:c627abd0]
             // FU third byte
-            payload[2] = s_e_flags;
+            payload[2] = s_e_flags; // S(1) | E(1) | FuType(6)
             // H265 数据  [AUTO-TRANSLATED:a2c3135f]
             // H265 data
             memcpy(payload + 3, ptr + offset, max_size);
@@ -342,6 +369,7 @@ void H265RtpEncoder::insertConfigFrame(uint64_t pts){
     packRtp(_pps->data() + _pps->prefixSize(), _pps->size() - _pps->prefixSize(), pts, false, false);
     
 }
+// 真正打包一帧：关键帧前先插入参数集（gop_pos 标在 VPS 上），帧本身 gop_pos=false
 bool H265RtpEncoder::inputFrame_l(const Frame::Ptr &frame, bool is_mark){
      if (frame->keyFrame()) {
         // 保证每一个关键帧前都有SPS PPS VPS  [AUTO-TRANSLATED:9189f8d7]
@@ -355,6 +383,8 @@ bool H265RtpEncoder::inputFrame(const Frame::Ptr &frame) {
     auto ptr = (uint8_t *) frame->data() + frame->prefixSize();
     auto nal_type = H265_TYPE(ptr[0]); //获取NALU的5bit 帧类型
 
+    // 参数集只缓存不发送，统一由 insertConfigFrame 在关键帧前发出；
+    // getCacheAbleFrame 保证 FrameFromPtr 这类不可缓存帧被深拷贝
     switch (nal_type) {
         case H265Frame::NAL_SPS: {
             _sps = Frame::getCacheAbleFrame(frame);
@@ -372,6 +402,7 @@ bool H265RtpEncoder::inputFrame(const Frame::Ptr &frame) {
     }
 
     GET_CONFIG(int,lowLatency,Rtp::kLowLatency);
+    // 低延迟模式：每个 NALU 立即发出并置 marker（多 slice 帧会出现多个 marker，换取不额外延迟一帧）
     if (lowLatency) { // 低延迟模式
         if (_last_frame) {
             flush();

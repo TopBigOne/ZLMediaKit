@@ -15,6 +15,13 @@
 #include "Rtmp/RtmpCodec.h"
 #include "Extension/Track.h"
 
+/*
+ * AAC 的 RTMP/FLV 封装（FLV spec AUDIODATA + AACAUDIODATA）：
+ *   byte0: SoundFormat(4bit,10=AAC) | SoundRate(2) | SoundSize(1) | SoundType(1)
+ *          对 AAC 这三项无意义，固定写 44k/16bit/stereo，真实参数以 ASC 为准
+ *   byte1: AACPacketType，0 = sequence header（后跟 AudioSpecificConfig），1 = raw（后跟一帧裸 AAC）
+ * RTMP 里的 AAC 不带 ADTS 头；时间戳单位为 ms，直接对应 Frame::dts()。
+ */
 namespace mediakit {
 /**
  * aac Rtmp转adts类
@@ -83,6 +90,7 @@ public:
     void makeConfigPacket() override;
 
 private:
+    // FLV 音频 tag 首字节，在 makeConfigPacket 中计算并缓存，后续每个 raw 包复用
     uint8_t _audio_flv_flags {0};
 };
 

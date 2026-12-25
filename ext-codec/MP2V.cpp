@@ -32,6 +32,14 @@ static const float s_mp2v_frame_rate_table[] = {
     60.0,    // 1000
 };
 
+/**
+ * sequence_header 起始码 00 00 01 B3 之后：
+ *   data[i+4..i+6] 共 24 bit = 宽 12 bit + 高 12 bit
+ *   data[i+7]      = aspect_ratio_information(高 4 bit) + frame_rate_code(低 4 bit)
+ * 注意这里只取 12 bit 基础值；MPEG-2 的 sequence_extension 还有 horizontal/vertical_size_extension
+ * 和 frame_rate_extension_n/d，超过 4095 像素或非标帧率时会不准（实际很少见）。
+ * frame_rate_code 9~15 为保留值，此时不设置帧率。
+ */
 void MP2VTrack::parseSequenceHeader(const uint8_t *data, size_t size) {
     // 查找 sequence header start code: 00 00 01 B3
     // Look for sequence header start code: 00 00 01 B3
@@ -54,6 +62,7 @@ void MP2VTrack::parseSequenceHeader(const uint8_t *data, size_t size) {
     }
 }
 
+// 与 JPEGTrack 不同，这里不吞帧：无论是否解析到 sequence header 都交给 VideoTrackImp 继续分发
 bool MP2VTrack::inputFrame(const Frame::Ptr &frame) {
     if (!_seq_header_parsed) {
         parseSequenceHeader((const uint8_t *)frame->data() + frame->prefixSize(),
@@ -62,10 +71,12 @@ bool MP2VTrack::inputFrame(const Frame::Ptr &frame) {
     return VideoTrackImp::inputFrame(frame);
 }
 
+// MPV 在 RTP 中通常用静态 payload type 32（RFC 3551，90kHz），无需 fmtp
 Sdp::Ptr MP2VTrack::getSdp(uint8_t pt) const {
     return std::make_shared<DefaultSdp>(pt, *this);
 }
 
+// CodecPlugin 工厂函数，供 Factory 按 CodecId 分发
 namespace {
 
 CodecId getCodec() {

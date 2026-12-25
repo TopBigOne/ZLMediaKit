@@ -19,6 +19,11 @@ using namespace toolkit;
 
 namespace mediakit {
 
+/*
+ * 使用 DefaultSdp：RTP 时钟 = track 采样率；PT<96 时不输出 rtpmap。
+ * 注意与 RFC 3551 的差异：静态 PT 14 (MPA) 规定时钟为 90000，而 zl 的 Rtsp.h 把 PT 14 映射成 CodecMP3/44100，
+ * 两端都是 zl 时能自洽，但对接按标准实现的第三方接收端时时间戳会按 90k 解释。动态 PT 时 rtpmap 名称为 "MP3"（非标准名）。
+ */
 Sdp::Ptr MP3Track::getSdp(uint8_t payload_type) const {
     return std::make_shared<DefaultSdp>(payload_type, *this);
 }
@@ -41,6 +46,7 @@ Track::Ptr getTrackBySdp(const SdpTrack::Ptr &track) {
     return std::make_shared<MP3Track>(track->_samplerate, track->_channel);
 }
 
+// 编码器构造参数取默认值，实际未参与打包逻辑（时钟由 RtpInfo/Sdp 决定）
 RtpCodec::Ptr getRtpEncoderByCodecId(uint8_t pt) {
     return std::make_shared<MP3RtpEncoder>();
 }
@@ -49,6 +55,7 @@ RtpCodec::Ptr getRtpDecoderByCodecId() {
     return std::make_shared<MP3RtpDecoder>();
 }
 
+// FLV 原生支持 MP3（SoundFormat=2），通用封装：1 字节音频头 + 原始 MP3 帧
 RtmpCodec::Ptr getRtmpEncoderByTrack(const Track::Ptr &track) {
     return std::make_shared<CommonRtmpEncoder>(track);
 }

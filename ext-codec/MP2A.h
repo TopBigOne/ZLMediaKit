@@ -14,6 +14,12 @@
 #include "Extension/Frame.h"
 #include "Extension/Track.h"
 
+/*
+ * MP2A = MPEG-1/2 Audio（Layer I/II，也兼容 Layer III 帧头解析），对应 SDP 中的 "MPA"。
+ * 与 MP3.h 的 CodecMP3 区别：MP2A 按 RFC 2250/3551 走 90kHz RTP 时钟并逐帧打包，
+ * 主要服务于 TS/PS 里 stream_type 0x03/0x04 的音频转 RTSP。
+ * MPEG Audio 帧自带同步字和完整参数，没有 extradata，track 参数直接从首帧帧头解析。
+ */
 namespace mediakit {
 
 /**
@@ -31,6 +37,7 @@ public:
         this->_codec_id = CodecMP2A;
     }
 
+    // 音频帧之间无依赖，不存在关键帧/配置帧概念
     bool keyFrame() const override { return false; }
     bool configFrame() const override { return false; }
 };
@@ -68,9 +75,11 @@ class MP2ATrack : public AudioTrackImp {
 public:
     using Ptr = std::shared_ptr<MP2ATrack>;
 
+    // 构造参数只是初值：从 SDP 创建时 sample_rate 实为 RTP 时钟 90000，收到首帧后会被帧头里的真实值覆盖
     MP2ATrack(int sample_rate = 44100, int channels = 2)
         : AudioTrackImp(CodecMP2A, sample_rate, channels, 16) {}
 
+    // 首次收到能解析的帧头时，用其中的采样率/声道修正 track 参数（只做一次）
     bool inputFrame(const Frame::Ptr &frame) override;
 
 private:
